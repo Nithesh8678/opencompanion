@@ -16,6 +16,7 @@ enum WorkspacePalette {
 /// while the reader remains near the live edge; a new user turn follows itself.
 struct CompanionTranscriptView: View {
   @ObservedObject var model: AppModel
+  var drawsBackground = true
   @State private var followsLiveEdge = true
   @State private var settlingScroll = false
   @State private var scrollGeneration = 0
@@ -27,7 +28,7 @@ struct CompanionTranscriptView: View {
   var body: some View {
     GeometryReader { geometry in
       ZStack {
-        WorkspaceDotField()
+        if drawsBackground { WorkspaceDotField() }
         if model.messages.isEmpty {
           emptyConversation
         } else {

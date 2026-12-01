@@ -67,6 +67,7 @@ private enum ShellPalette {
 
 @MainActor private final class ShellPresentation: ObservableObject {
   @Published var state = NotchPresentationState()
+  @Published var paintingClosingPage = false
   var expanded: Bool { state.exposure == .interactive }
   var peeked: Bool { state.exposure == .hover }
   var destination: NotchDestination { state.destination }
@@ -97,6 +98,7 @@ private final class ResidentCompanionPanel: NSPanel {
   private var activity = NotchActivityState()
   private var surfaceHost: ShellSurfaceHost?
   private var screen: NSScreen?
+  private var displayLayouts: [(screen: NSScreen, layout: NotchLayout)] = []
   private var previousApplication: NSRunningApplication?
   private var subscriptions: Set<AnyCancellable> = []
   private var captureExpectation: ShellCaptureExpectation?
@@ -158,6 +160,7 @@ private final class ResidentCompanionPanel: NSPanel {
       .sink { [weak self] _ in
         Task { @MainActor in
           guard let self else { return }
+          self.refreshDisplayLayouts()
           self.screen = nil
           self.position(animated: false)
         }
@@ -198,6 +201,7 @@ private final class ResidentCompanionPanel: NSPanel {
 
   func show(anchor: CompanionAnchor = .notch) {
     presentation.anchor = anchor
+    refreshDisplayLayouts()
     screen = preferredScreen()
     position(animated: false)
     panel.orderFrontRegardless()
@@ -215,6 +219,7 @@ private final class ResidentCompanionPanel: NSPanel {
   }
 
   var motionStatistics: NotchMotionStatistics { motion.statistics }
+  var isPaintingClosingPage: Bool { presentation.paintingClosingPage }
 
   private var surface: NotchSurface {
     if presentation.state.exposure == .tucked {
@@ -228,10 +233,15 @@ private final class ResidentCompanionPanel: NSPanel {
   }
   private var layout: NotchLayout? {
     guard let display = screen ?? preferredScreen() else { return nil }
-    return NotchLayout(
+    return displayLayouts.first(where: { $0.screen == display })?.layout
+  }
+  private func refreshDisplayLayouts() {
+    displayLayouts = NSScreen.screens.map { display in
+      (display, NotchLayout(
       display: display.frame, visible: display.visibleFrame,
       safeTop: display.safeAreaInsets.top, left: display.auxiliaryTopLeftArea,
-      right: display.auxiliaryTopRightArea)
+      right: display.auxiliaryTopRightArea))
+    }
   }
   private func preferredScreen() -> NSScreen? {
     NSScreen.screens.first(where: {
@@ -288,7 +298,23 @@ private final class ResidentCompanionPanel: NSPanel {
 
   func pointerMoved(to location: CGPoint) {
     lastPointer = location
-    guard presentation.anchor == .notch, let layout else { return }
+    guard presentation.anchor == .notch else { return }
+    if displayLayouts.count > 1, let current = screen,
+      let hovered = displayLayouts.first(where: { candidate in
+        candidate.screen != current && candidate.layout.containsPointer(
+          location, surface: .tucked, displayedFrame: .zero)
+      })
+    {
+      hoverTransition?.cancel()
+      hoverTransitionID = nil
+      hoverAction = .none
+      hoverPolicy.suppressedUntilExit = false
+      screen = hovered.screen
+      // Relocate the attached surface in one frame. A spring between global
+      // origins would sweep a window across the intervening desktop.
+      position(animated: false)
+    }
+    guard let layout else { return }
     let action = hoverPolicy.action(
       pointer: location, layout: layout, surface: surface,
       displayedFrame: panel.frame)
@@ -372,6 +398,7 @@ private final class ResidentCompanionPanel: NSPanel {
     hoverAction = .none
     guard presentation.expanded || presentation.peeked else { return }
     if model.windowPickerHost == .notch { model.cancelWindowPicker() }
+    presentation.paintingClosingPage = true
     presentation.state.tuck()
     panel.permitsKeyboard = false
     panel.resignKey()
@@ -745,6 +772,10 @@ private final class ResidentCompanionPanel: NSPanel {
     }
     origin.y = max(bounds.minY + 6, origin.y)
     let frame = CGRect(origin: origin, size: size)
+    let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    if !animate || surface != .tucked {
+      presentation.paintingClosingPage = false
+    }
     if !surface.isCompact {
       let contentSize = CGSize(
         width: size.width - (presentation.hasCutout ? 14 : 0), height: size.height)
@@ -753,12 +784,16 @@ private final class ResidentCompanionPanel: NSPanel {
     }
     surfaceHost?.configureActivity(
       frame: notch.frame(for: .activity), cutoutWidth: notch.cutout?.width ?? 0,
-      compact: surface.isCompact, attached: presentation.hasCutout)
+      compact: surface.isCompact, paintingClosingPage: presentation.paintingClosingPage,
+      attached: presentation.hasCutout)
     surfaceHost?.updateActivity(
       phase: surface == .activity ? activity.phase : .idle, level: model.microphoneLevel)
-    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    if animated && !reduceMotion {
-      motion.move(panel, to: frame)
+    if animate {
+      motion.move(panel, to: frame) { [weak self] in
+        guard let self, self.presentation.paintingClosingPage else { return }
+        self.presentation.paintingClosingPage = false
+        self.surfaceHost?.finishClosingPage()
+      }
     } else {
       motion.stop()
       panel.setFrame(frame, display: true)
@@ -810,14 +845,20 @@ private final class ResidentCompanionPanel: NSPanel {
     needsLayout = true
   }
 
-  func configureActivity(frame: CGRect, cutoutWidth: CGFloat, compact: Bool, attached: Bool) {
+  func configureActivity(
+    frame: CGRect, cutoutWidth: CGFloat, compact: Bool, paintingClosingPage: Bool, attached: Bool
+  ) {
     activityFrame = frame
     self.cutoutWidth = cutoutWidth
     self.compact = compact
     self.attached = attached
-    hosting.isHidden = compact
+    hosting.isHidden = compact && !paintingClosingPage
     activityView.isHidden = !compact
     needsLayout = true
+  }
+
+  func finishClosingPage() {
+    hosting.isHidden = compact
   }
 
   func updateActivity(phase: NotchActivityPhase, level: Double) {
@@ -918,6 +959,7 @@ private final class ResidentCompanionPanel: NSPanel {
   private var width = NotchSpring(0), height = NotchSpring(0)
   private var lastTick = 0.0
   private var target = CGRect.zero
+  private var onArrival: (() -> Void)?
   private var intervals: [Double] = []
   private var retargets = 0
 
@@ -933,7 +975,7 @@ private final class ResidentCompanionPanel: NSPanel {
       retargetsWhileMoving: retargets)
   }
 
-  func move(_ window: NSWindow, to frame: CGRect) {
+  func move(_ window: NSWindow, to frame: CGRect, onArrival: @escaping () -> Void) {
     if link != nil { retargets += 1 }
     if self.window !== window || link == nil {
       let current = window.frame
@@ -942,13 +984,15 @@ private final class ResidentCompanionPanel: NSPanel {
       width = NotchSpring(current.width)
       height = NotchSpring(current.height)
     }
+    let starting = link == nil
     self.window = window
+    self.onArrival = onArrival
     target = frame
     x.target = frame.minX
     y.target = frame.minY
     width.target = frame.width
     height.target = frame.height
-    lastTick = ProcessInfo.processInfo.systemUptime
+    if starting { lastTick = ProcessInfo.processInfo.systemUptime }
     if link == nil, let view = window.contentView {
       let displayLink = view.displayLink(target: self, selector: #selector(tick(_:)))
       displayLink.add(to: .main, forMode: .common)
@@ -979,12 +1023,15 @@ private final class ResidentCompanionPanel: NSPanel {
       display: true)
     if settled {
       window.invalidateShadow()
+      let finish = onArrival
       stop()
+      finish?()
     }
   }
   func stop() {
     link?.invalidate()
     link = nil
+    onArrival = nil
   }
 }
 
@@ -1014,6 +1061,7 @@ private struct CompanionShellView: View {
   @FocusState private var inputFocused: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var visible: Bool { presentation.state.exposure != .tucked }
+  private var paintsPage: Bool { visible || presentation.paintingClosingPage }
   private var active: Bool {
     model.busy || model.listening || model.pushToTalkActive || model.state == "Speaking"
       || model.voice.hasPendingSpeech
@@ -1022,12 +1070,17 @@ private struct CompanionShellView: View {
 
   var body: some View {
     ZStack(alignment: .top) {
+      if paintsPage && presentation.destination != .settings {
+        WorkspaceDotField()
+          .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+          .padding(.horizontal, 4).padding(.bottom, 4).padding(.top, headerHeight)
+      }
       home.frame(
         width: presentation.contentSize.width,
         height: presentation.contentSize.height - headerHeight
       )
       .clipped().padding(.top, headerHeight)
-      .opacity(visible && presentation.destination == .home ? 1 : 0)
+      .opacity(paintsPage && presentation.destination == .home ? 1 : 0)
       .allowsHitTesting(visible && presentation.destination == .home)
       .accessibilityHidden(!visible || presentation.destination != .home)
       chat.frame(
@@ -1035,7 +1088,7 @@ private struct CompanionShellView: View {
         height: presentation.contentSize.height - headerHeight
       )
       .clipped().padding(.top, headerHeight)
-      .opacity(visible && presentation.destination == .chat ? 1 : 0)
+      .opacity(paintsPage && presentation.destination == .chat ? 1 : 0)
       .allowsHitTesting(visible && presentation.destination == .chat)
       .disabled(!visible || presentation.destination != .chat)
       .accessibilityHidden(!visible || presentation.destination != .chat)
@@ -1045,13 +1098,13 @@ private struct CompanionShellView: View {
           height: max(0, presentation.contentSize.height - headerHeight - 12)
         )
         .clipped().padding(.top, headerHeight + 12)
-        .opacity(visible && presentation.destination == .settings ? 1 : 0)
+        .opacity(paintsPage && presentation.destination == .settings ? 1 : 0)
         .allowsHitTesting(visible && presentation.destination == .settings)
         .disabled(!visible || presentation.destination != .settings)
         .accessibilityHidden(!visible || presentation.destination != .settings)
       header.frame(width: presentation.contentSize.width, height: headerHeight)
-        .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
-      if !presentation.hasCutout && !visible {
+        .opacity(paintsPage ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+      if !presentation.hasCutout && !paintsPage {
         Button(action: expand) {
           HStack(spacing: 10) {
             CompanionMote(state: model.state, active: active).frame(width: 28, height: 28)
@@ -1237,7 +1290,7 @@ private struct CompanionShellView: View {
 
   private var chat: some View {
     VStack(spacing: 0) {
-      CompanionTranscriptView(model: model).padding(.horizontal, 20)
+      CompanionTranscriptView(model: model, drawsBackground: false).padding(.horizontal, 20)
       if model.guidanceProgressTitle != nil {
         GuidanceProgressView(model: model)
           .padding(.horizontal, 18).padding(.bottom, 8)

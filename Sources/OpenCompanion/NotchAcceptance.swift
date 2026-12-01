@@ -114,8 +114,23 @@ enum NotchAcceptance {
     }
     try await shell.exportLiveSnapshot(to: output.appendingPathComponent("notch-peek.png"))
     shell.pointerMoved(to: outside)
-    try await Task.sleep(for: .milliseconds(500))
-    guard shell.geometry.surface == "tucked", model.input == "An unsent draft stays here." else {
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let deadline = ContinuousClock.now + .seconds(2)
+      while ContinuousClock.now < deadline {
+        if shell.isPaintingClosingPage && shell.geometry.frame.height < peek.frame.height - 4 {
+          break
+        }
+        try await Task.sleep(for: .milliseconds(8))
+      }
+      guard shell.isPaintingClosingPage, shell.geometry.frame.height > initial.frame.height,
+        shell.geometry.surface == "tucked", !shell.geometry.expanded else {
+        throw Failure.message("The outgoing page disappeared before the closing viewport clipped it.")
+      }
+      try await shell.exportLiveSnapshot(to: output.appendingPathComponent("notch-closing.png"))
+    }
+    try await Task.sleep(for: .milliseconds(700))
+    guard shell.geometry.surface == "tucked", !shell.isPaintingClosingPage,
+      model.input == "An unsent draft stays here." else {
       throw Failure.message("Pointer exit did not tuck or preserve the draft.")
     }
     // A second pass catches a stale delayed hover action that can stick after

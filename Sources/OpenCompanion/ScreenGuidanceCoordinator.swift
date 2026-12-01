@@ -62,9 +62,9 @@ struct ManualGuidanceVoiceContinuation: Sendable {
       foregroundPID == step.evidence.foregroundPID,
       now.isFinite, now >= 0, step.expiresAt.isFinite, step.request.expires.isFinite,
       now < step.expiresAt, step.expiresAt <= step.request.expires,
-      step.expiresAt - now <= ScreenGuidancePolicy.markedTargetLifetime,
+      step.expiresAt <= now + ScreenGuidancePolicy.markedTargetLifetime,
       step.request.expires > now,
-      step.request.expires - now <= ScreenGuidancePolicy.maximumRequestLifetime,
+      step.request.expires <= now + ScreenGuidancePolicy.maximumRequestLifetime,
       ScreenGuidancePolicy.permitsContinuation(step: step.request.step)
     else { return nil }
     return ScreenGuidanceRequest(
@@ -147,7 +147,7 @@ enum ScreenGuidancePolicy {
   ) -> Bool {
     (0..<maximumChecks).contains(step) && now.isFinite && began.isFinite && requestExpires.isFinite
       && began >= 0 && now >= began && requestExpires > now
-      && requestExpires - began <= maximumRequestLifetime
+      && requestExpires <= began + maximumRequestLifetime
   }
 }
 

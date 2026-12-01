@@ -308,6 +308,24 @@ import Testing
     #expect(coordinator.manualStep == nil && fixture.receipts.isEmpty)
   }
 
+  @Test func manualLeaseCreatedAtFractionalUptimeKeepsItsExactDeadline() throws {
+    let fixture = ManualGuidanceFixture()
+    let now = 19.00002
+    let request = ScreenGuidanceRequest(prompt: "Continue the guide", step: 1, expires: now + 180)
+    let expires = now + 45
+    func continuation(at deadline: TimeInterval) -> ScreenGuidanceRequest? {
+      let step = ManualGuidanceStep(
+        id: UUID(), label: "Title", instruction: "Enter a title",
+        evidence: ScreenEvidenceIdentity(fixture.evidence), generation: 42,
+        request: request, targetRect: CGRect(x: 0, y: 0, width: 10, height: 10), expiresAt: deadline)
+      return ManualGuidanceVoiceContinuation(step: step, inputGeneration: 42).nextRequest(
+        transcript: "continue", generation: 42, evidence: fixture.evidence,
+        foregroundPID: fixture.foregroundPID, now: now)
+    }
+    #expect(continuation(at: expires)?.step == 2)
+    #expect(continuation(at: expires.nextUp) == nil)
+  }
+
   @Test(arguments: [
     "Continue", "  CONTINUE.  ", "please continue", "Continue please!", "done", "all done",
     "I'm done.", "I’m done!", "I am done", "next step", "the next step", "Next step please?",

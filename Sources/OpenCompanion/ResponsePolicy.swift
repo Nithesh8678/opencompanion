@@ -36,6 +36,8 @@ struct ResponsePolicy: Sendable, Equatable {
       case .notebook:
         if requiredVisual == .diagram2D, !includesExistingNotebook {
           "Deliver the requested 2D drawing in scene units, with visible geometry inside the canvas. Use short labels for the parts they explain. No retained notebook is authorized for editing. Do not output screen targets."
+        } else if requiredVisual == .spatial3D {
+          "Deliver the requested 3D scene with visible, spatially positioned geometry. Use the supplied document for an authorized edit and preserve its other parts. Do not output screen targets."
         } else if includesExistingNotebook {
           "The user requested an edit to the current notebook. Use its supplied stable IDs and preserve unrelated content. Use text and scene units only as needed; a scene is permitted, never mandatory. Do not output screen targets."
         } else {

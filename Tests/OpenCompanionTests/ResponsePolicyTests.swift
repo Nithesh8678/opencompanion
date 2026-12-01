@@ -80,17 +80,31 @@ struct ResponsePolicyTests {
     "Could you sketch a circuit?",
     "Show me a flowchart of this algorithm",
     "Explain gravity with a diagram",
-    "Explain this visually",
-    "Create a notebook about planetary orbits",
     "I want a diagram of the water cycle",
     "Draw a diagram of what is happening",
     "Draw a diagram labeled ‘text only’",
+  ])
+  func explicitDrawingRequestsRequireCanvasGeometry(_ text: String) {
+    let result = policy(text, hasNotebook: true)
+    #expect(result.requiredVisual == .diagram2D)
+    #expect(!result.includesExistingNotebook)
+  }
+
+  @Test(arguments: [
     "Create a small interactive 3D cutaway lesson explaining a brushed DC motor",
     "Create a small interactive 3D ball-and-stick explanation of a water molecule",
     "Create a small interactive 3D ball-and-stick explanation of a water molecule. Show one oxygen atom, two hydrogen atoms and the two bonds in a bent arrangement, with short labels attached to the atoms. Explain that the sizes and bond lengths are illustrative. Build it progressively.",
     "Show me a 3D model of a bicycle",
   ])
-  func explicitVisualRequestsPermitButDoNotRequireANotebook(_ text: String) {
+  func explicitSpatialRequestsRequireSpatialGeometry(_ text: String) {
+    let result = policy(text, hasNotebook: true)
+    #expect(result.requiredVisual == .spatial3D)
+    #expect(!result.includesExistingNotebook)
+    #expect(result.instructions.contains("requested 3D scene"))
+  }
+
+  @Test(arguments: ["Explain this visually", "Create a notebook about planetary orbits"])
+  func openEndedVisualRequestsPermitAnOptionalScene(_ text: String) {
     let result = policy(text, hasNotebook: true)
     #expect(result.route == .notebook)
     #expect(result.allowsNotebook)

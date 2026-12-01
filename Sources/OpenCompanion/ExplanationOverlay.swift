@@ -373,7 +373,7 @@ enum ExplanationOverlayLayout {
     return panel
   }
 
-  private static func basePanel(frame: CGRect) -> AnnotationPanel {
+  static func basePanel(frame: CGRect) -> AnnotationPanel {
     let panel = AnnotationPanel(
       contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
       defer: false)

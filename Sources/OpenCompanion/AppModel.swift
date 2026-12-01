@@ -43,6 +43,9 @@ struct ResponseInputPlan: Sendable {
     evidence: ScreenEvidence?, explicitManualEvidence: ScreenEvidenceIdentity?,
     selectedContextIsScreenDerived: Bool = false
   ) -> Self {
+    if policy.route == .picture {
+      return .init(requiresFreshGuidanceCapture: false, context: "", image: nil, evidenceIdentity: nil)
+    }
     if !policy.permitsScreenEvidence {
       return .init(
         requiresFreshGuidanceCapture: false,
@@ -76,6 +79,10 @@ struct ResponseInputPlan: Sendable {
   @Published var section = "Companion"
   @Published var input = ""
   @Published var messages: [ChatLine] = []
+  @Published private(set) var nextStepPreferences = FollowUpPreferences()
+  @Published private var followUpRow: FollowUpRow?
+  private var shownFollowUpID: UUID?
+  private let nextStepDefaults: UserDefaults?
   private(set) var conversationID = UUID().uuidString
   @Published var state = "Ready"
   @Published var error: String?
@@ -141,7 +148,7 @@ struct ResponseInputPlan: Sendable {
   let runner = JobRunner()
   let browser = BrowserBridge()
   let voice: VoiceService
-  let overlay = OverlayHost()
+  let overlay: OverlayHost
   let guidanceSession = GuidanceSessionController()
   @Published private(set) var guidanceModeArmed = false
   @Published private(set) var guidanceRuntime = ActiveGuidanceRuntime()
@@ -157,14 +164,17 @@ struct ResponseInputPlan: Sendable {
   private var liveRuntimeSerial: UInt64 = 0
   private var liveVisualRechecks = 0
   private var liveVisualProofTask: Task<Void, Never>?
+  private let scrollPreview: GuidanceScrollPreview
   private var displayedGuidanceMark:
     (
       target: ProviderTarget, evidence: ScreenEvidence,
       generation: UInt64, request: ScreenGuidanceRequest?
     )?
   private var livePreferenceSubscription: AnyCancellable?
-  private lazy var liveObserver = ActiveGuidanceScreenObserver(
-    observeSystemEvents: observesGuidanceSceneChanges
+  private(set) lazy var liveObserver = ActiveGuidanceScreenObserver(
+    observeSystemEvents: observesGuidanceSceneChanges,
+    now: guidanceObservationClock,
+    onFrame: { [weak self] scope, frame in self?.scrollPreview.offer(frame, scope: scope) }
   ) { [weak self] scope, event in
     self?.receiveGuidanceObservation(scope: scope, event: event)
   }
@@ -199,6 +209,7 @@ struct ResponseInputPlan: Sendable {
   private var guidanceWorkflowCapture:
     (workflowID: UUID, selectedScope: ScreenGuidanceCaptureScope?)?
   private let observesGuidanceSceneChanges: Bool
+  private let guidanceObservationClock: @MainActor () -> TimeInterval
   private(set) var guidanceSceneScope: GuidanceSceneScope?
   private var guidanceSceneExpiryTask: Task<Void, Never>?
   private lazy var guidanceSceneObserver = GuidanceSceneObserver(
@@ -288,6 +299,8 @@ struct ResponseInputPlan: Sendable {
   private var badge: NSPanel?
   var onOpen: (() -> Void)?
   var onCompanionRequested: (() -> Void)?
+  var onGeneratedImage: ((GeneratedPicture) -> Bool)?
+  var onDismissGeneratedImage: (() -> Void)?
   var onSceneReady: (() -> Void)?
   /// Native presentation owns visibility and document identity. A sidebar or
   /// an unrelated utility window cannot authorize edits to a retained scene.
@@ -300,6 +313,8 @@ struct ResponseInputPlan: Sendable {
     guidanceForegroundPID: @escaping @MainActor () -> pid_t? = {
       NSWorkspace.shared.frontmostApplication?.processIdentifier
     },
+    presentGuidancePanel: @escaping @MainActor (AnnotationPanel) -> Void = { $0.orderFrontRegardless() },
+    guidanceObservationClock: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     screenGuidanceEnabled: @escaping @MainActor () -> Bool = {
       CursorCompanionPreferences.load().screenGuidanceEnabled
     },
@@ -312,6 +327,10 @@ struct ResponseInputPlan: Sendable {
       GuidanceSelectedWindowCheck.permits(evidence: $0, targetRect: $1)
     }
   ) {
+    nextStepDefaults = acceptanceMode ? nil : .standard
+    overlay = OverlayHost(foregroundPID: guidanceForegroundPID, presentPanel: presentGuidancePanel)
+    self.guidanceObservationClock = guidanceObservationClock
+    scrollPreview = GuidanceScrollPreview(now: guidanceObservationClock, presentPanel: presentGuidancePanel)
     self.voice = suppliedVoice ?? VoiceService()
     self.store = store
     self.observesGuidanceSceneChanges = observeGuidanceSceneChanges ?? !acceptanceMode
@@ -321,6 +340,9 @@ struct ResponseInputPlan: Sendable {
     self.automaticGuidanceCapture = automaticGuidanceCapture
     self.responseStream = responseStream
     self.selectedWindowVisibility = selectedWindowVisibility
+    if let data = nextStepDefaults?.data(forKey: FollowUpPreferences.key),
+      let saved = try? JSONDecoder().decode(FollowUpPreferences.self, from: data)
+    { nextStepPreferences = saved }
     if !acceptanceMode {
       if store == nil {
         do {
@@ -447,6 +469,7 @@ struct ResponseInputPlan: Sendable {
         MainActor.assumeIsolated {
           guard let self, let pid, pid != ProcessInfo.processInfo.processIdentifier else { return }
           self.lastExternalPID = pid
+          self.scrollPreview.stop()
           self.overlay.clear()
         }
       }
@@ -527,14 +550,75 @@ struct ResponseInputPlan: Sendable {
   }
 
   func send() { send(textOverride: nil, voiceOnly: false, speakAloud: false) }
+
+  var availableFollowUps: FollowUpRow? {
+    guard let row = followUpRow, row.generation == generation,
+      row.id == messages.last?.id, messages.last?.role == "assistant",
+      nextStepPreferences.allows(at: Date()), responsePolicy.route == .conversation,
+      !busy, !listening, !pushToTalkActive, !presentingExplanation, !presentingGuidance,
+      !voice.hasPendingSpeech, !guidanceRuntime.isActive, error == nil, input.isEmpty,
+      !showingWindowPicker, selectedContext.isEmpty, explicitManualEvidence == nil
+    else { return nil }
+    return row
+  }
+
+  func didShowFollowUps(_ id: UUID) {
+    if availableFollowUps?.id == id { shownFollowUpID = id }
+  }
+
+  func chooseFollowUp(_ question: String, rowID: UUID) {
+    guard let row = availableFollowUps, row.id == rowID, row.questions.contains(question) else {
+      return
+    }
+    clearFollowUps()
+    nextStepPreferences.reset(enabled: true)
+    saveNextStepPreferences()
+    send(textOverride: question, voiceOnly: false, speakAloud: false)
+  }
+
+  func setNextStepsEnabled(_ enabled: Bool) {
+    clearFollowUps()
+    nextStepPreferences.reset(enabled: enabled)
+    saveNextStepPreferences()
+  }
+
+  private func clearFollowUps(countUntapped: Bool = false) {
+    if countUntapped, let shownFollowUpID, followUpRow?.id == shownFollowUpID {
+      nextStepPreferences.recordUntappedRow(at: Date())
+      saveNextStepPreferences()
+    }
+    if followUpRow != nil { followUpRow = nil }
+    shownFollowUpID = nil
+  }
+
+  private func saveNextStepPreferences() {
+    if let nextStepDefaults, let data = try? JSONEncoder().encode(nextStepPreferences) {
+      nextStepDefaults.set(data, forKey: FollowUpPreferences.key)
+    }
+  }
+
   private func send(
     textOverride: String?, voiceOnly: Bool, speakAloud: Bool,
     guidanceRequest: ScreenGuidanceRequest? = nil,
     expectedGuidanceForegroundPID: pid_t? = nil,
-    transcriptText: String? = nil, continuingWorkflow: Bool = false
+    transcriptText: String? = nil, continuingWorkflow: Bool = false,
+    automaticSceneRecheck: Bool = false
   ) {
     let text = (textOverride ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
+    if guidanceRequest == nil, let enabled = FollowUpPreferences.requestedSetting(text) {
+      setNextStepsEnabled(enabled)
+      if textOverride == nil { input = "" }
+      let confirmation = enabled ? "Next-step suggestions are on." : "Next-step suggestions are off."
+      notice = confirmation
+      if voiceOnly { voiceNotice = confirmation }
+      if !busy, !presentingExplanation, !presentingGuidance, !guidanceRuntime.isActive {
+        messages.append(ChatLine(role: "user", text: text))
+        messages.append(ChatLine(role: "assistant", text: confirmation))
+        Task { await persistConversation() }
+      }
+      return
+    }
     let guidanceEnabled = screenGuidanceEnabled()
     guard guidanceRequest == nil || guidanceEnabled else {
       notice = "Screen guidance is disabled. Enable it before continuing this guide."
@@ -621,7 +705,9 @@ struct ResponseInputPlan: Sendable {
       guidanceRuntime.check()
       if continuingWorkflow { guidanceSession.pause() }
     }
-    cancelActiveTurn(preservingLiveGuidance: liveTurn)
+    let continuingScroll = automaticSceneRecheck && liveTurn && continuingWorkflow
+      && scrollPreview.scope != nil && scrollPreview.scope == liveObservationScope
+    cancelActiveTurn(preservingLiveGuidance: liveTurn, preservingScrollPreview: continuingScroll)
     var workflowToken: GuidanceTurnToken?
     if let request = declaredGuidance {
       do {
@@ -648,7 +734,11 @@ struct ResponseInputPlan: Sendable {
     generation += 1
     let current = generation
     activeGuidanceRequest = declaredGuidance
-    configureResponseOutput(policy)
+    var outputPolicy = policy
+    outputPolicy.requestsNextSteps =
+      policy.route == .conversation && nextStepPreferences.allows(at: Date())
+    let turnPolicy = outputPolicy
+    configureResponseOutput(turnPolicy)
     record("response.route.\(policy.route.rawValue)")
     acceptedGuidanceTarget = false
     guidanceNarration = nil
@@ -692,6 +782,33 @@ struct ResponseInputPlan: Sendable {
     turn = Task { [weak self] in
       guard let self else { return }
       do {
+        if policy.route == .picture {
+          guard turnProviderMode == "ChatGPT via Codex" else {
+            throw ProviderError.message("Select ChatGPT via Codex in Settings to generate an image.")
+          }
+          let adapter = CodexProvider()
+          self.codex = adapter
+          let prompt = GeneratedPicture.prompt(current: text, previous: self.messages.dropLast().last { $0.role == "user" }?.text)
+          let picture = try await adapter.generatePicture(
+            executable: turnCodexPath, model: turnCodexModel, prompt: prompt, title: text,
+            onStage: { [weak self] stage in
+              await self?.acceptPictureStage(stage, generation: current)
+            })
+          try Task.checkCancellation()
+          guard current == self.generation else { throw CancellationError() }
+          guard self.onGeneratedImage?(picture) == true else {
+            throw ProviderError.message("The image was generated, but the image panel could not be shown.")
+          }
+          self.record("picture.presented")
+          let receipt = "Your image is ready."
+          self.messages.append(ChatLine(role: "assistant", text: receipt))
+          self.busy = false
+          self.state = "Ready"
+          self.speakNarration(receipt)
+          self.updateBadge()
+          await self.persistConversation()
+          return
+        }
         let turnContext: String
         let turnImage: Data?
         let turnEvidence: ScreenEvidenceIdentity?
@@ -747,7 +864,7 @@ struct ResponseInputPlan: Sendable {
         self.setGuidanceStage(.provider, generation: current)
         let reasoningInput = ReasoningTurnInput(
           messages: history, context: turnContext, image: turnImage, scene: activeScene,
-          responsePolicy: policy)
+          responsePolicy: turnPolicy)
         if let responseStream = self.responseStream {
           try await responseStream(reasoningInput, handler, preview)
         } else if turnProviderMode == "ChatGPT via Codex" {
@@ -793,6 +910,7 @@ struct ResponseInputPlan: Sendable {
           guard drawable else { throw ProviderError.message(required.missingResultMessage) }
         }
         if liveTurn {
+          if !self.acceptedGuidanceTarget { self.scrollPreview.stop() }
           if self.guidanceSession.workflow?.phase == .modelReportedComplete {
             self.endActiveGuidanceRuntime()
           } else {
@@ -831,6 +949,11 @@ struct ResponseInputPlan: Sendable {
         self.finishTurnFailure(error: error, generation: current, policy: policy)
       }
     }
+  }
+
+  private func acceptPictureStage(_ stage: PictureGenerationStage, generation: UInt64) {
+    guard generation == self.generation, responsePolicy.route == .picture else { return }
+    record("picture." + stage.rawValue)
   }
 
   private func acceptModelRouting(
@@ -1020,6 +1143,7 @@ struct ResponseInputPlan: Sendable {
   /// speech, notebook content, or a retry. Stale work cannot alter a newer turn.
   func finishTurnFailure(error: Error, generation: UInt64, policy: ResponsePolicy) {
     guard generation == self.generation else { return }
+    clearFollowUps()
     if error is CancellationError, guidanceRuntime.isActive, guidanceRuntime.isDirty {
       busy = false
       record("guidance.live.obsoleteTurn")
@@ -1044,20 +1168,21 @@ struct ResponseInputPlan: Sendable {
     updateBadge()
     let cancelled = error is CancellationError
     let showGuidanceFailure = policy.route == .screenGuidance && !cancelled
-    cursorFailureGeneration = showGuidanceFailure ? generation : nil
+    let showCursorFailure = showGuidanceFailure || (policy.route == .picture && !cancelled)
+    cursorFailureGeneration = showCursorFailure ? generation : nil
     if !cancelled { showError(error) }
     if showGuidanceFailure {
       record("guidance.failed.\((guidanceTurnStage ?? .prepare).rawValue)")
     }
     guidanceTurnStage = nil
     record(cancelled ? "turn.cancelled" : "turn.failed")
-    if showGuidanceFailure {
+    if showCursorFailure {
       onCursorResponseStarted?(generation, false)
       guard generation == self.generation, cursorFailureGeneration == generation else { return }
       _ = onCursorTextPreview?(
         generation,
         ProviderTextPreview(
-          unitID: 0, text: Self.guidanceFailureText(error.localizedDescription), isComplete: true))
+          unitID: 0, text: Self.cursorFailureText(error.localizedDescription, route: policy.route), isComplete: true))
     } else {
       onCursorCancelled?(generation)
     }
@@ -1069,8 +1194,8 @@ struct ResponseInputPlan: Sendable {
     record("guidance.stage.\(stage.rawValue)")
   }
 
-  private static func guidanceFailureText(_ message: String) -> String {
-    let fallback = "Screen guidance could not continue. Try again."
+  private static func cursorFailureText(_ message: String, route: ResponsePolicy.Route) -> String {
+    let fallback = route == .picture ? "Image generation could not finish. Try again." : "Screen guidance could not continue. Try again."
     let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
     var result = ""
     var count = 0
@@ -1443,6 +1568,7 @@ struct ResponseInputPlan: Sendable {
     let oldID = guidanceRuntime.id ?? (preservingPrewarm ? nil : preparedGuidanceID)
     // Revoke synchronously before any actor/process cleanup can suspend.
     guidanceRuntime.stop()
+    scrollPreview.stop()
     liveVisualProofTask?.cancel()
     liveVisualProofTask = nil
     displayedGuidanceMark = nil
@@ -1481,6 +1607,7 @@ struct ResponseInputPlan: Sendable {
     {
       return
     }
+    scrollPreview.stop()
     liveObservationTask?.cancel()
     liveObserver.stop()
     liveObservationSequence = 0
@@ -1523,6 +1650,21 @@ struct ResponseInputPlan: Sendable {
       event.sequence > liveObservationSequence
     else { return }
     liveObservationSequence = event.sequence
+    if event.reason == .scroll, scrollPreview.scope == nil,
+      let session = guidanceRuntime.id, let mark = displayedGuidanceMark,
+      let request = mark.request, mark.generation == generation,
+      ScreenEvidenceIdentity(mark.evidence).matches(evidence),
+      hasGuidanceInteractionHandoff?() != true, !guidanceRuntime.hasHardChange
+    {
+      scrollPreview.begin(
+        scope: scope, target: mark.target, evidence: mark.evidence, after: event.timestamp,
+        expires: min(request.expires, mark.evidence.capturedAt + ScreenGuidancePolicy.markedTargetLifetime)
+      ) { [weak self] in
+        guard let self else { return false }
+        return self.guidanceRuntime.id == session && self.liveObservationScope == scope
+          && self.guidanceModeArmed && self.guidanceForegroundPID() == scope.foregroundPID
+      }
+    }
     if event.reason == .foregroundChanged
       || (scope.windowID != nil && [.windowChanged, .geometryChanged].contains(event.reason))
     {
@@ -1557,6 +1699,10 @@ struct ResponseInputPlan: Sendable {
 
   private func receiveLiveGuidanceDirty(reason: String) {
     guard let id = guidanceRuntime.id else { return }
+    let keepScrollPreview = scrollPreview.scope != nil
+      && (reason == GuidanceObservationEvent.Reason.scroll.rawValue
+        || reason == GuidanceObservationEvent.Reason.visualChange.rawValue)
+    if !keepScrollPreview { scrollPreview.stop() }
     liveEventSequence &+= 1
     guard
       guidanceRuntime.change(
@@ -1600,7 +1746,7 @@ struct ResponseInputPlan: Sendable {
       turn?.cancel()
       onGuidanceVisualsRevoked?(generation)
     } else {
-      cancelActiveTurn(preservingLiveGuidance: true)
+      cancelActiveTurn(preservingLiveGuidance: true, preservingScrollPreview: keepScrollPreview)
     }
     scheduleLiveGuidanceRefresh(sessionID: id)
   }
@@ -1661,7 +1807,8 @@ struct ResponseInputPlan: Sendable {
             "The active screen changed. Verify the actual current state before offering the next step. Do not assume a click, typing, or previous instruction succeeded. Continue this original goal: "
             + runtime.goal,
           voiceOnly: true, speakAloud: runtime.speakAloud, guidanceRequest: request,
-          transcriptText: "Check changed screen", continuingWorkflow: true)
+          transcriptText: "Check changed screen", continuingWorkflow: true,
+          automaticSceneRecheck: true)
         return
       }
     }
@@ -1969,6 +2116,13 @@ struct ResponseInputPlan: Sendable {
       throw CancellationError()
     }
     switch unit.type {
+    case "nextSteps":
+      guard responsePolicy.route == .conversation, responsePolicy.requestsNextSteps, busy,
+        nextStepPreferences.allows(at: Date()), followUpRow == nil,
+        let last = messages.last, last.role == "assistant", !last.text.isEmpty,
+        let questions = unit.nextSteps?.values, !questions.isEmpty
+      else { return }
+      followUpRow = FollowUpRow(id: last.id, generation: generation, questions: questions)
     case "guidanceStatus":
       guard responsePolicy.route == .screenGuidance, !guidanceStatusReceived,
         let assessment = unit.guidance,
@@ -2006,6 +2160,7 @@ struct ResponseInputPlan: Sendable {
       if explanationPlaybackEnabled {
         try explanationPlayback.checkCapacity(document: nil, narration: text)
       }
+      if followUpRow != nil { clearFollowUps() }
       messages.append(ChatLine(role: "assistant", text: text))
       if responsePolicy.route == .screenGuidance { guidanceNarration = text }
       record("semantic.text.accepted")
@@ -2088,9 +2243,8 @@ struct ResponseInputPlan: Sendable {
       }
       let resolved = try evidence.resolvingTarget(payload)
       let target = GuidanceTargetPresentation.styled(resolved)
-      let cursorPreferences = CursorCompanionPreferences.load()
       if let request = activeGuidanceRequest {
-        guard cursorPreferences.screenGuidanceEnabled,
+        guard screenGuidanceEnabled(),
           ProcessInfo.processInfo.systemUptime < request.expires
         else { throw CancellationError() }
       }
@@ -2125,6 +2279,7 @@ struct ResponseInputPlan: Sendable {
         record("guidance.window.admission.accepted")
       }
       try overlay.validate(target: target, evidence: evidence)
+      scrollPreview.stop()
       let layout = overlay.makeLayout(target: target, evidence: evidence, showInstruction: true)
       let introDelay =
         onCursorTargetPlanned?(generation, target, evidence, layout)
@@ -2407,7 +2562,12 @@ struct ResponseInputPlan: Sendable {
     cancelActiveTurn()
   }
 
-  private func cancelActiveTurn(preservingLiveGuidance: Bool = false) {
+  private func cancelActiveTurn(
+    preservingLiveGuidance: Bool = false, preservingScrollPreview: Bool = false
+  ) {
+    onDismissGeneratedImage?()
+    clearFollowUps(countUntapped: true)
+    if !preservingScrollPreview { scrollPreview.stop() }
     if !preservingLiveGuidance { endActiveGuidanceRuntime() }
     liveVisualProofTask?.cancel()
     liveVisualProofTask = nil
@@ -2658,6 +2818,7 @@ struct ResponseInputPlan: Sendable {
   /// Display rearrangement changes the coordinate authority even if an older
   /// screenshot is young and its former foreground application is still active.
   func invalidateScreenEvidence() {
+    scrollPreview.stop()
     if let scope = guidanceSceneScope {
       guidanceSceneDidChange(scope: scope, reason: .displayChanged)
       record("capture.displayTopologyInvalidated")
@@ -2677,6 +2838,7 @@ struct ResponseInputPlan: Sendable {
     record("capture.displayTopologyInvalidated")
   }
   @discardableResult private func beginContextSelection() -> UInt64 {
+    scrollPreview.stop()
     if activeGuidanceRequest?.selectedScope != nil
       || voiceGuidanceContinuation?.step.request.selectedScope != nil
     {

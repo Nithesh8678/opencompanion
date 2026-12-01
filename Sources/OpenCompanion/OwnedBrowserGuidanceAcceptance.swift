@@ -1,0 +1,377 @@
+import AppKit
+import CryptoKit
+@preconcurrency import WebKit
+
+/// An opt-in, disposable public browser with real screenshot inference and
+/// native marks. Its DOM is available to the independent action oracle only.
+@MainActor enum OwnedBrowserGuidanceAcceptance {
+  private static let fixtureDigest =
+    "e0e50ddcb3a5fa9a55bc100d3640bab061c6715971d398d0f90923b28ceef965"
+  // A virtual foreground lease for the fixture, never passed to AX, CGEvent or ScreenCaptureKit.
+  fileprivate static let scopeID = pid_t.max
+  private struct Admission {
+    let target: ProviderTarget
+    let frame: ScreenEvidence
+    let generation: UInt64
+  }
+
+  static func run(output: URL, fixture: URL, executable: String) async throws {
+    let fm = FileManager.default
+    guard output.isFileURL, fixture.isFileURL else { throw failure("Local paths required") }
+    try fm.createDirectory(
+      at: output, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    guard try fm.contentsOfDirectory(atPath: output.path).isEmpty else {
+      throw failure("Use an empty output directory")
+    }
+    let began = ProcessInfo.processInfo.systemUptime
+    var steps: [[String: Any]] = []
+    var receipt: [String: Any] = [
+      "sourceRevision": Bundle.main.object(forInfoDictionaryKey: "OpenCompanionSourceRevision")
+        as? String ?? "development",
+      "capture": "WKWebView.takeSnapshot of the pinned, app-owned public form only",
+      "input": "DOM hit-test and activation plus injected coordinator down/up or manual Continue",
+      "observation":
+        "Virtual foreground lease; no OS event monitors, global input, AX, microphone or desktop capture",
+      "provider":
+        "Authenticated Codex app-server; real image inputs with no DOM or ground-truth coordinates supplied",
+    ]
+    func write(_ passed: Bool, _ result: String) throws {
+      receipt["passed"] = passed
+      receipt["result"] = result
+      receipt["steps"] = steps
+      receipt["elapsedMS"] = (ProcessInfo.processInfo.systemUptime - began) * 1_000
+      try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys, .prettyPrinted])
+        .write(to: output.appendingPathComponent("owned-browser-guidance.json"), options: .atomic)
+    }
+    do {
+      let properties = try fixture.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+      guard properties.isRegularFile == true, let size = properties.fileSize,
+        (1...16_384).contains(size)
+      else {
+        throw failure("Expected the repository's GuidancePublicPage.html")
+      }
+      let handle = try FileHandle(forReadingFrom: fixture)
+      defer { try? handle.close() }
+      guard let source = try handle.read(upToCount: 16_385), source.count == size,
+        digest(source) == fixtureDigest, let html = String(data: source, encoding: .utf8)
+      else {
+        throw failure("The input does not match the pinned public HTML fixture")
+      }
+      let page = try PublicPage(output: output)
+      defer { page.window.close() }
+      try await page.load(html)
+      let fixturePID = scopeID
+      let model = AppModel(
+        acceptanceMode: true, observeGuidanceSceneChanges: false,
+        guidanceForegroundPID: { fixturePID },
+        presentGuidancePanel: { $0.order(.above, relativeTo: page.window.windowNumber) },
+        screenGuidanceEnabled: { true }, scopedGuidanceRefresh: { _ in try await page.capture() },
+        automaticGuidanceCapture: { _, generation, _, _ in
+          try await page.capture(generation: generation)
+        })
+      let coordinator = ScreenGuidanceCoordinator(
+        model: model, observeInput: false, foregroundPID: { fixturePID })
+      defer {
+        receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
+        receipt["scopedCaptureCount"] = page.captureCount
+        coordinator.shutdown()
+        model.stop()
+      }
+      var pending: Admission?
+      model.onScreenGuidanceTargetAccepted = { target, frame, generation, request in
+        coordinator.accept(
+          target: target, evidence: frame, generation: generation, request: request)
+        if target.advanceOn == "click" || (target.advanceOn == "manual" && target.awaitUser == true)
+        {
+          pending = Admission(target: target, frame: frame, generation: generation)
+        }
+      }
+      model.providerMode = "ChatGPT via Codex"
+      model.codexPath = executable
+      model.guidanceModelPreference = .terra
+      model.configuration.speechEnabled = false
+      model.setGuidanceModeArmed(true)
+      model.input =
+        "Help me name this public project Release QA, turn off Protect data, and save it. Guide me one step at a time and check the page afterward."
+      model.send()
+      guard let workflowID = model.guidanceSession.workflow?.id, model.guidanceRuntime.isActive
+      else { throw failure("Active guidance did not start") }
+      let controls = ["name", "protect", "save"]
+      var previousGeneration: UInt64?
+      var actionIDs = Set<UUID>()
+      var modelFrames = Set<UUID>()
+      var modelPixels = Set<String>()
+      while ProcessInfo.processInfo.systemUptime - began < 175 {
+        try Task.checkCancellation()
+        if let error = model.error { throw failure(String(error.prefix(480))) }
+        let generation = model.taskGeneration
+        guard let workflow = model.guidanceSession.workflow, workflow.id == workflowID,
+          model.scene == nil
+        else { throw failure("Guide ownership changed") }
+        if !model.busy, previousGeneration != generation {
+          let trace = model.diagnosticEvents.filter { $0["generation"] == String(generation) }
+            .compactMap { $0["event"] }
+          guard trace.contains("guidance.model.terraGuidance"),
+            trace.contains("generation.completed"),
+            let submitted = page.submissions[generation],
+            modelFrames.insert(submitted.frameID).inserted,
+            modelPixels.insert(submitted.digest).inserted
+          else {
+            throw failure(
+              "Missing distinct screenshot or confirmed Terra turn: \(model.guidanceProviderStatus)"
+            )
+          }
+          receipt["model"] = model.guidanceProviderStatus
+          receipt["freshModelScreenshots"] = modelFrames.count
+          receipt["totalScopedCaptures"] = page.captureCount
+          if steps.count == controls.count {
+            let final = try await page.state()
+            guard pending == nil, workflow.phase == .modelReportedComplete,
+              workflow.checks.last?.outcome == .goalComplete, final == "saved",
+              workflow.actions.count == controls.count
+            else {
+              throw failure(
+                "Expected a final model assessment and saved DOM state, got \(workflow.phase.rawValue) / \(final)"
+              )
+            }
+            receipt["finalDOM"] = [
+              "projectName": "Release QA", "protected": false, "status": "Saved public project",
+            ]
+            receipt["finalModelAssessment"] = "goalComplete"
+            receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
+            try write(
+              true, "Verified three grounded native marks, form effects, and the saved result")
+            return
+          }
+          guard let admitted = pending, admitted.generation == generation,
+            ScreenEvidenceIdentity(admitted.frame).matches(model.evidence),
+            let action = workflow.currentAction, actionIDs.insert(action.id).inserted,
+            let mark = model.overlay.presentationDiagnostics.first(where: {
+              $0.ownerGeneration == generation && $0.frameID == admitted.frame.frameID
+            }), mark.panelVisible, mark.viewMounted, mark.panelIgnoresMouseEvents, !mark.viewHidden,
+            let global = ScreenGuidancePolicy.targetRect(
+              admitted.target, in: admitted.frame.screenRect)
+          else {
+            throw failure("No newly admitted, mounted primary mark for step \(steps.count + 1)")
+          }
+          let index = steps.count
+          let control = controls[index]
+          guard try await page.state() == control else {
+            throw failure("Unexpected public form state")
+          }
+          let raster = try model.overlay.renderMark(id: mark.id)
+          let pixels = try ManualGuidanceLiveAcceptance.annotationRasterMetrics(
+            raster, expectedTarget: mark.targetRect, shape: mark.shape)
+          guard pixels.verified,
+            let png = NSBitmapImageRep(cgImage: raster.image).representation(
+              using: .png, properties: [:])
+          else { throw failure("The native mark raster was incomplete") }
+          try png.write(
+            to: output.appendingPathComponent("mark-\(index + 1).png"), options: .withoutOverwriting
+          )
+          pending = nil
+          previousGeneration = generation
+          let point = CGPoint(x: global.midX, y: global.midY)
+          let manual = coordinator.manualStep?.id
+          let click = coordinator.clickObservationLeaseID
+          guard manual != nil || click != nil else {
+            throw failure("The action did not arm its coordinator lease")
+          }
+          let target = mark.targetRect
+          receipt["lastAttempt"] =
+            [
+              "control": control, "generation": generation,
+              "instruction": String(admitted.target.instruction.prefix(480)),
+              "modelTarget": [target.minX, target.minY, target.width, target.height],
+            ] as [String: Any]
+          let hit = try await page.activate(control: control, target: target)
+          let resulting = try await page.state()
+          guard resulting == (index + 1 == controls.count ? "saved" : controls[index + 1]) else {
+            throw failure("Control did not cause the intended DOM state change")
+          }
+          if let manual {
+            coordinator.continueManualStep(id: manual)
+          } else if let click {
+            coordinator.receiveMouseDown(
+              at: point, timestamp: ProcessInfo.processInfo.systemUptime,
+              eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
+            coordinator.receiveMouseUp(
+              at: point, timestamp: ProcessInfo.processInfo.systemUptime,
+              eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
+          }
+          steps.append([
+            "control": control, "generation": generation,
+            "frameID": admitted.frame.frameID.uuidString,
+            "modelFrameID": submitted.frameID.uuidString, "modelScreenshotSHA256": submitted.digest,
+            "modelTarget": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
+            "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
+            "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
+            "nativeOutlinePixels": pixels.opaqueOutlinePixels,
+          ])
+        }
+        try await Task.sleep(for: .milliseconds(75))
+      }
+      throw failure("The public browser workflow timed out")
+    } catch {
+      try write(false, String(error.localizedDescription.prefix(600)))
+      throw error
+    }
+  }
+
+  fileprivate static func failure(_ message: String) -> ProviderError { .message(message) }
+  fileprivate static func digest(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+}
+
+@MainActor private final class PublicPage {
+  struct Submission {
+    let frameID: UUID
+    let digest: String
+    let began: TimeInterval
+  }
+  let window: NSPanel
+  private let view: WKWebView
+  private let output: URL
+  private let displayID: CGDirectDisplayID
+  private(set) var captureCount = 0
+  private(set) var submissions: [UInt64: Submission] = [:]
+
+  init(output: URL) throws {
+    guard let screen = NSScreen.main,
+      let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    else { throw OwnedBrowserGuidanceAcceptance.failure("An app-owned window requires a display") }
+    self.output = output
+    displayID = display.uint32Value
+    let area = screen.visibleFrame
+    let width = min(900, floor(area.width))
+    let height = min(690, floor(area.height))
+    guard width >= 720, height >= 590 else {
+      throw OwnedBrowserGuidanceAcceptance.failure("The public viewport is too small")
+    }
+    let frame = CGRect(
+      x: floor(area.midX - width / 2), y: floor(area.midY - height / 2), width: width,
+      height: height)
+    window = AnnotationPanel(
+      contentRect: frame, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered,
+      defer: false)
+    window.isReleasedWhenClosed = false
+    window.hidesOnDeactivate = false
+    window.ignoresMouseEvents = true
+    window.level = .floating
+    let configuration = WKWebViewConfiguration()
+    configuration.websiteDataStore = .nonPersistent()
+    view = WKWebView(frame: CGRect(origin: .zero, size: frame.size), configuration: configuration)
+    window.contentView = view
+    window.orderFrontRegardless()
+  }
+
+  func load(_ html: String) async throws {
+    view.loadHTMLString(html, baseURL: nil)
+    let deadline = ProcessInfo.processInfo.systemUptime + 12
+    repeat {
+      try await Task.sleep(for: .milliseconds(80))
+      if !view.isLoading, (try? await state()) == "name" { return }
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    throw OwnedBrowserGuidanceAcceptance.failure("The isolated public form failed to load")
+  }
+
+  func capture(generation: UInt64? = nil) async throws -> ScreenEvidence {
+    let began = ProcessInfo.processInfo.systemUptime
+    guard captureCount < 12, view.window === window, window.isVisible else {
+      throw OwnedBrowserGuidanceAcceptance.failure(
+        "Scoped browser capture budget or window identity changed")
+    }
+    let config = WKSnapshotConfiguration()
+    config.rect = view.bounds
+    config.afterScreenUpdates = true
+    let snapshot = try await view.takeSnapshot(configuration: config)
+    guard let cgImage = snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil),
+      cgImage.width <= 4096, cgImage.height <= 4096,
+      let jpeg = NSBitmapImageRep(cgImage: cgImage).representation(
+        using: .jpeg, properties: [.compressionFactor: 0.8])
+    else { throw OwnedBrowserGuidanceAcceptance.failure("The isolated browser snapshot failed") }
+    try Task.checkCancellation()
+    captureCount += 1
+    let frameID = UUID()
+    let width = cgImage.width
+    let height = cgImage.height
+    let context = CaptureGroundingContext.make(
+      frameID: frameID, foregroundName: "Public browser", imageWidth: width, imageHeight: height,
+      accessibility: .init(candidates: [], status: "Screenshot only."), ocr: [])
+    if let generation {
+      guard submissions[generation] == nil else {
+        throw OwnedBrowserGuidanceAcceptance.failure("A model check reused its generation")
+      }
+      submissions[generation] = .init(
+        frameID: frameID, digest: OwnedBrowserGuidanceAcceptance.digest(jpeg), began: began)
+    }
+    try jpeg.write(
+      to: output.appendingPathComponent("public-frame-\(captureCount).jpg"),
+      options: .withoutOverwriting)
+    return ScreenEvidence(
+      frameID: frameID, revision: UInt64(captureCount), capturedAt: began,
+      displayID: displayID, foregroundPID: OwnedBrowserGuidanceAcceptance.scopeID,
+      foregroundName: "Public browser",
+      screenRect: window.frame, image: jpeg, semanticText: context.text, imageWidth: width,
+      imageHeight: height)
+  }
+
+  // This oracle's answers are never included in any model input. Only the
+  // pinned form and its normal event handlers live in this web content world.
+  func state() async throws -> String {
+    let result = try await view.callAsyncJavaScript(
+      """
+      const form = document.querySelector('#project');
+      if (document.title !== 'OpenCompanion Public Guide' || !form) return 'unavailable';
+      const name = form.querySelector('#name').value;
+      const protect = form.querySelector('#protect').checked;
+      const saved = form.querySelector('#saved').textContent;
+      if (!name && protect && !saved) return 'name';
+      if (name === 'Release QA' && protect && !saved) return 'protect';
+      if (name === 'Release QA' && !protect && !saved) return 'save';
+      if (name === 'Release QA' && !protect && saved === 'Saved public project') return 'saved';
+      return 'unexpected';
+      """, contentWorld: .page)
+    return result as? String ?? "unavailable"
+  }
+
+  func activate(control: String, target: CGRect) async throws -> [String: Any] {
+    let result = try await view.callAsyncJavaScript(
+      """
+      const form = document.querySelector('#project');
+      const expected = control === 'save' ? form.querySelector('button[type=submit]') : form.querySelector('#' + control);
+      const hit = document.elementFromPoint(x, y);
+      if (!expected || !hit || (hit !== expected && hit.closest('label')?.control !== expected)) return null;
+      const own = expected.getBoundingClientRect();
+      let region = own;
+      if (hit !== expected) {
+        const label = hit.closest('label');
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        region = range.getBoundingClientRect();
+      }
+      const contains = (r, a, b) => a >= r.left && a < r.right && b >= r.top && b < r.bottom;
+      if (!contains(region, x, y) || w > Math.max(region.width, own.width) * 1.65 + 24 ||
+          h > Math.max(region.height, own.height) * 1.65 + 20) return null;
+      hit.click();
+      if (control === 'name') {
+        expected.focus();
+        expected.value = 'Release QA';
+        expected.dispatchEvent(new Event('input', { bubbles: true }));
+        expected.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return { tag: hit.tagName, actualControl: control, hitPoint: [x,y],
+               nativeCSSBounds: [own.x, own.y, own.width, own.height] };
+      """,
+      arguments: [
+        "control": control, "x": target.midX, "y": target.midY,
+        "w": target.width, "h": target.height,
+      ], contentWorld: .page)
+    guard let details = result as? [String: Any] else {
+      throw OwnedBrowserGuidanceAcceptance.failure(
+        "The model's target missed the \(control) control")
+    }
+    return details
+  }
+}

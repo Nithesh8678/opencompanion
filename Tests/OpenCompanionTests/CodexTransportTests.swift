@@ -151,6 +151,7 @@ import UniformTypeIdentifiers
     defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
     let prompt: String
     switch route {
+    case .picture: prompt = "Generate an image of a lighthouse"
     case .screenGuidance: prompt = "how to create a new chat in ChatGPT"
     case .conversation: prompt = "What is a prime number?"
     case .notebook: prompt = "Change the selected label in this notebook"

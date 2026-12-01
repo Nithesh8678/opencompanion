@@ -131,6 +131,10 @@ import SwiftUI
   private var general: some View {
     VStack(alignment: .leading, spacing: 18) {
       settingsGroup("Companion") {
+        Toggle("Suggest next steps", isOn: Binding(
+          get: { model.nextStepPreferences.enabled }, set: model.setNextStepsEnabled))
+          .accessibilityIdentifier("companion.settings.suggestNextSteps")
+        rowDivider
         HStack {
           VStack(alignment: .leading, spacing: 5) {
             Text("At home in your notch").fontWeight(.medium)

@@ -179,6 +179,9 @@ actor CodexProvider {
       ?? ResponsePolicy.resolve(
         text: messages.last(where: { $0.role == "user" })?.text ?? "",
         screenGuidanceEnabled: image != nil, inNotebook: scene != nil, hasNotebook: scene != nil)
+    guard requestPolicy.route != .picture else {
+      throw ProviderError.message("Image requests require the dedicated image generation channel.")
+    }
     let permittedImage = requestPolicy.permitsScreenEvidence ? image : nil
     try outputMode.validate(
       policy: requestPolicy, hasImage: permittedImage != nil, hasScene: scene != nil)
@@ -496,13 +499,165 @@ actor CodexProvider {
     }
   }
 
+  /// An explicit, independent picture uses an ephemeral managed ChatGPT thread.
+  /// It grants one built-in image generation and carries no desktop/file input.
+  func generatePicture(
+    executable: String, model: String, prompt: String, title: String,
+    onStage: (@Sendable (PictureGenerationStage) async -> Void)? = nil
+  )
+    async throws -> GeneratedPicture
+  {
+    guard !prompt.isEmpty, prompt.utf8.count <= 32_000 else {
+      throw ProviderError.message("The image description must fit in 32 KB.")
+    }
+    let requestID = UUID()
+    let session = try acquire(
+      executable: executable, guidanceSessionID: nil, requestID: requestID, imageGeneration: true
+    ).session
+    defer { release(session: session, requestID: requestID, keepWarm: false) }
+    return try await withTaskCancellationHandler {
+      var events = session.messages.makeAsyncIterator()
+      let account = try await Self.bootstrap(
+        session: session, requestID: requestID, snapshot: bootstrapSnapshot(session: session),
+        rpcBase: 0, needsCatalog: true, timing: CodexTimingReporter(onEvent: nil), iterator: &events
+      )
+      await onStage?(.accountVerified)
+      let routing = try CodexModelRouting.select(
+        configuredModel: model, policy: .init(route: .picture, includesExistingNotebook: false),
+        preference: .conversation, catalog: account.models)
+      try session.send(method: "modelProvider/capabilities/read", id: 3, params: .object([:]))
+      let capabilities = try await Self.response(id: 3, iterator: &events, session: session)
+      guard capabilities["imageGeneration"]?.boolean == true else {
+        throw ProviderError.message(
+          "Image generation is unavailable with the current Codex provider.")
+      }
+      await onStage?(.capabilityVerified)
+      try session.send(
+        method: "config/read", id: 4, params: .object(["includeLayers": .bool(true)]))
+      let snapshot = try await Self.response(id: 4, iterator: &events, session: session)
+      let config = try Self.hardenedConfiguration(snapshot, bounded: true, imageGeneration: true)
+      try requireActive(session: session, requestID: requestID)
+      try session.send(
+        method: "thread/start", id: 5,
+        params: .object([
+          "model": .string(routing.model), "modelProvider": .string("openai"),
+          "ephemeral": .bool(true),
+          "cwd": .string(session.workingDirectory.path), "sandbox": .string("read-only"),
+          "approvalPolicy": .string("never"), "dynamicTools": .array([]), "config": config,
+          "serviceName": .string("opencompanion"),
+          "baseInstructions": .string(
+            "Generate one new image using the built-in image generation tool. The user supplies its subject. Produce the actual image. No file inputs, shell, search, web, plugins or other tools are authorized."
+          ),
+        ]))
+      let started = try await Self.response(id: 5, iterator: &events, session: session)
+      guard let threadID = started["thread"]?["id"]?.string, !threadID.isEmpty,
+        threadID.utf8.count <= 256
+      else { throw ProviderError.message("Codex could not open the image thread.") }
+      await onStage?(.threadStarted)
+      guard session.metadataEpoch == account.metadataEpoch else { throw CancellationError() }
+      try requireActive(session: session, requestID: requestID)
+      try session.send(
+        method: "turn/start", id: 6,
+        params: .object([
+          "threadId": .string(threadID), "model": .string(routing.model),
+          "approvalPolicy": .string("never"),
+          "input": .array([.object(["type": .string("text"), "text": .string(prompt)])]),
+        ]))
+      let accepted = try await Self.response(id: 6, iterator: &events, session: session)
+      guard let turnID = accepted["turn"]?["id"]?.string, !turnID.isEmpty, turnID.utf8.count <= 256
+      else {
+        throw ProviderError.message("Codex could not start the image request.")
+      }
+      session.setTurn(threadID: threadID, turnID: turnID)
+      await onStage?(.turnAccepted)
+      var itemID: String?
+      var picture: GeneratedPicture?
+      while let event = try await events.next() {
+        try requireActive(session: session, requestID: requestID)
+        guard session.metadataEpoch == account.metadataEpoch else { throw CancellationError() }
+        if event["id"] != nil, event["method"] != nil {
+          try session.rejectToolRequest(event)
+          throw ProviderError.message("The image request attempted an unrelated action.")
+        }
+        guard let params = event["params"], params["threadId"]?.string == threadID else { continue }
+        if event["method"]?.string == "turn/completed", params["turn"]?["id"]?.string == turnID {
+          guard params["turn"]?["status"]?.string == "completed", let picture else {
+            throw ProviderError.message("Codex finished without a generated image.")
+          }
+          await onStage?(.turnCompleted)
+          try Task.checkCancellation()
+          return picture
+        }
+        guard params["turnId"]?.string == turnID, let item = params["item"],
+          let method = event["method"]?.string, ["item/started", "item/completed"].contains(method)
+        else { continue }
+        guard let kind = item["type"]?.string,
+          [
+            "imageGeneration", "agentMessage", "reasoning", "userMessage", "plan",
+            "contextCompaction",
+          ].contains(kind)
+        else { throw ProviderError.message("The image request attempted an unrelated action.") }
+        guard kind == "imageGeneration" else { continue }
+        guard let id = item["id"]?.string, !id.isEmpty, id.utf8.count <= 256 else {
+          throw ProviderError.message("The generated image had no valid item identity.")
+        }
+        if method == "item/started" {
+          guard itemID == nil else {
+            throw ProviderError.message("Codex attempted an additional image generation.")
+          }
+          itemID = id
+          await onStage?(.toolStarted)
+          continue
+        }
+        guard itemID == id, picture == nil, item["failure"] == nil || item["failure"] == .null,
+          item["status"]?.string == "completed",
+          item["inputImages"] == nil || item["inputImages"] == .array([])
+        else {
+          throw ProviderError.message("Codex could not complete the requested image generation.")
+        }
+        let bytes: Data
+        if item["fileId"] == nil, let result = item["result"]?.string, !result.isEmpty {
+          guard result.utf8.count <= ((GeneratedPicture.maximumEncodedBytes + 2) / 3) * 4,
+            let decoded = Data(base64Encoded: result)
+          else {
+            throw ProviderError.message(
+              "The generated image data exceeded its limit or could not be decoded.")
+          }
+          bytes = decoded
+        } else if let path = item["savedPath"]?.string,
+          item["fileId"] == nil
+            || item["fileId"]?.string.map({ !$0.isEmpty && $0.utf8.count <= 512 }) == true
+        {
+          let environment = ProcessInfo.processInfo.environment
+          let home =
+            environment["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+          bytes = try GeneratedPicture.readGeneratedFile(
+            path: path, threadID: threadID, codexHome: home)
+        } else {
+          throw ProviderError.message(
+            "Codex returned an image reference without accessible pixels.")
+        }
+        try Task.checkCancellation()
+        picture = try GeneratedPicture(encoded: bytes, title: title)
+        await onStage?(.rasterDecoded)
+      }
+      // AsyncThrowingStream may return nil when the consuming task is
+      // cancelled, even if the transport also finishes with CancellationError.
+      try Task.checkCancellation()
+      throw ProviderError.message("The image request ended before Codex confirmed completion.")
+    } onCancel: {
+      session.close(requestID: requestID)
+    }
+  }
+
   private struct Acquired: Sendable {
     let session: CodexRPCSession
     let rpcBase: Int
     let reused: Bool
   }
 
-  private func acquire(executable: String, guidanceSessionID: UUID?, requestID: UUID) throws
+  private func acquire(executable: String, guidanceSessionID: UUID?, requestID: UUID, imageGeneration: Bool = false) throws
     -> Acquired
   {
     try Task.checkCancellation()
@@ -551,7 +706,7 @@ actor CodexProvider {
     } else {
       guidanceConnection?.session.close()
       guidanceConnection = nil
-      session = try CodexRPCSession(executable: executable)
+      session = try CodexRPCSession(executable: executable, imageGeneration: imageGeneration)
       rpcBase = 0
       reused = false
     }
@@ -731,7 +886,7 @@ actor CodexProvider {
     return .init(models: models, metadataEpoch: accountEpoch)
   }
 
-  private static func hardenedConfiguration(_ result: JSONValue, bounded: Bool) throws -> JSONValue
+  private static func hardenedConfiguration(_ result: JSONValue, bounded: Bool, imageGeneration: Bool = false) throws -> JSONValue
   {
     let layers = result["layers"]?.array ?? []
     if bounded, result["layers"]?.array == nil || layers.count > 32 {
@@ -772,7 +927,7 @@ actor CodexProvider {
       "features": .object([
         "shell_tool": .bool(false), "apply_patch_freeform": .bool(false),
         "unified_exec": .bool(false), "multi_agent": .bool(false), "apps": .bool(false),
-        "hooks": .bool(false),
+        "hooks": .bool(false), "image_generation": .bool(imageGeneration),
       ]),
       "apps": .object(["_default": .object(["enabled": .bool(false)])]),
     ])
@@ -906,7 +1061,7 @@ private final class CodexRPCSession: @unchecked Sendable {
   var isOpen: Bool { lock.withLock { !closed } }
   var metadataEpoch: UInt64 { lock.withLock { currentMetadataEpoch } }
 
-  init(executable: String) throws {
+  init(executable: String, imageGeneration: Bool = false) throws {
     guard executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable) else {
       throw ProviderError.message("Choose the absolute path to an installed Codex CLI executable.")
     }
@@ -922,6 +1077,9 @@ private final class CodexRPCSession: @unchecked Sendable {
       "app-server", "--listen", "stdio://", "-c", "mcp_servers={}", "-c",
       "features.shell_tool=false", "-c", "features.apps=false", "-c", "web_search=\"disabled\"",
     ]
+    if imageGeneration {
+      child.arguments?.append(contentsOf: ["-c", "features.image_generation=true", "-c", "model_provider=\"openai\""])
+    }
     child.currentDirectoryURL = directory
     let pipeWriter = stdin.fileHandleForWriting
     // A peer can close stdin while keeping stdout/process alive. Suppress
@@ -952,11 +1110,18 @@ private final class CodexRPCSession: @unchecked Sendable {
     let output = stdout.fileHandleForReading
     let ownedContinuation = continuation
     Task.detached(priority: .utility) { [weak self] in
-      var framer = JSONLineFramer(maximumFrameBytes: 2_097_152)
+      var framer = JSONLineFramer(maximumFrameBytes: imageGeneration ? GeneratedPicture.maximumFrameBytes : 2_097_152)
+      var pictureWireBytes = 0
       do {
         while true {
           let data = output.availableData
           if data.isEmpty { break }
+          if imageGeneration {
+            pictureWireBytes += data.count
+            guard pictureWireBytes <= 64 * 1_024 * 1_024 else {
+              throw ProviderError.message("The image response exceeded its transport budget.")
+            }
+          }
           for frame in try framer.append(data) {
             let message = try JSONDecoder().decode(JSONValue.self, from: frame)
             self?.observeMetadata(message)

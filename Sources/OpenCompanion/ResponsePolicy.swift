@@ -5,7 +5,7 @@ import Foundation
 /// Provider content, retained history and a merely existing notebook cannot
 /// promote the route. Explicit artifact requests additionally bind the output format.
 struct ResponsePolicy: Sendable, Equatable {
-  enum Route: String, Sendable { case conversation, screenGuidance, notebook }
+  enum Route: String, Sendable { case conversation, screenGuidance, notebook, picture }
 
   static let maximumTextBytes = 32_000
   let route: Route
@@ -13,6 +13,7 @@ struct ResponsePolicy: Sendable, Equatable {
   let permitsScreenEvidence: Bool
   let requiredVisual: RequestedVisual?
   var allowsNotebook: Bool { route == .notebook }
+  var requestsNextSteps = false
 
   init(
     route: Route, includesExistingNotebook: Bool, permitsScreenEvidence: Bool = true,
@@ -31,8 +32,10 @@ struct ResponsePolicy: Sendable, Equatable {
       switch route {
       case .conversation:
         "Respond conversationally using text units. Do not output scene units or open a notebook. Do not invent on-screen targets or request a screen capture."
+      case .picture:
+        "Generate one raster image of the requested subject. No screen context is authorized."
       case .screenGuidance:
-        "Analyze the supplied current screenshot for the user's task or screen question. For navigation, identify the next visible control, including a control that reveals the requested destination, and emit a grounded click target with a brief instruction. For a question about visible content or state, answer in the instruction of a grounded manual target marking the relevant element. Prefer an exact current actionable accessibility candidateID for a click; native code supplies its bounds. Otherwise emit pixelBounds for the control's full top-left bounds in the exact encoded image; native code normalizes them. Do not mix coordinate representations. Do not require its label to literally repeat the user's wording: infer its role from the page and visual context. Match the functional goal in the actual foreground app, using actual labels. For compact controls use ellipse; fields or large regions may use roundedRectangle. Inspect a fresh frame after user action before choosing a child. Never invent hidden controls, coordinates, or app switches. A specific clarification is appropriate only when a safe visible next target genuinely cannot be identified or the task is complete. Do not replace a visible grounded target with generic steps or a guessed shortcut. Do not output scene units or open a Notebook. You cannot perform desktop actions."
+        "Use the current screenshot for the user's goal. Emit a grounded target for visible controls or content. Do not output scene units or open a Notebook."
       case .notebook:
         if requiredVisual == .diagram2D, !includesExistingNotebook {
           "Deliver the requested 2D drawing in scene units, with visible geometry inside the canvas. Use short labels for the parts they explain. No retained notebook is authorized for editing. Do not output screen targets."
@@ -47,6 +50,9 @@ struct ResponsePolicy: Sendable, Equatable {
     return
       "Product capability: the native host can display typed 2D and 3D scenes when the current output policy permits them. A text-only or guidance turn is a per-turn restriction, not a missing viewer. Do not claim the application cannot render a model because a previous turn used text.\n"
       + turn
+      + (route == .conversation && requestsNextSteps
+        ? "\nAfter answering, optionally finish with one separate NDJSON object {\"type\":\"nextSteps\",\"nextSteps\":[\"...\",\"...\"]}. Predict two useful and distinct follow-up requests based on this specific answer: one to explore it further and one practical next step. Each is the user's entire visible request, ideally under 38 characters and never over 48. Omit if none fit or the user requests only an exact response. Never put suggestions in the answer text or perform them."
+        : "")
   }
 
   static func resolve(
@@ -70,6 +76,15 @@ struct ResponsePolicy: Sendable, Equatable {
       permitsScreenEvidence: permitsScreenEvidence)
     if tokens.textOnly { return conversation }
 
+    // Authorize a fresh raster only when the current user asks to make one.
+    // Quoted examples, definitions, how-to questions and negative instructions
+    // cannot enable a provider tool.
+    let positive = positiveRequest(afterPrivacyPreface: request)
+    let requestTokens = Tokens(positive.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    if !explicitGuidance, requestTokens.requestsPicture {
+      return Self(route: .picture, includesExistingNotebook: false, permitsScreenEvidence: false)
+    }
+
     // Resolve UI help before visual vocabulary: drawing a chart in an app can
     // be a request to guide its controls, rather than to manufacture a diagram.
     let guidance = explicitGuidance || GuidanceIntent.requestsScreenGuidance(text: request)
@@ -83,11 +98,7 @@ struct ResponsePolicy: Sendable, Equatable {
 
     // A privacy preface constrains capture, not an independent positive request
     // after it. Keep all opt-outs above scoped to the complete current input.
-    let positive = positiveRequest(afterPrivacyPreface: request)
-    let positiveWords = positive.lowercased().split { !$0.isLetter && !$0.isNumber }.map(
-      String.init)
-    guard !positiveWords.isEmpty else { return conversation }
-    let requestTokens = Tokens(positiveWords)
+    guard !requestTokens.words.isEmpty else { return conversation }
     if inNotebook, hasNotebook, requestTokens.requestsNotebookEdit {
       return Self(
         route: .notebook, includesExistingNotebook: true,
@@ -318,6 +329,32 @@ struct ResponsePolicy: Sendable, Equatable {
         "it", "this", "that",
       ]
       return requestLead && contains(edits) && contains(references) && !negates(edits)
+    }
+
+    var requestsPicture: Bool {
+      var phrase = words[...]
+      if phrase.first == "please" { phrase = phrase.dropFirst() }
+      if ["can", "could", "would"].contains(phrase.first ?? ""), phrase.dropFirst().first == "you" {
+        phrase = phrase.dropFirst(2)
+      }
+      if phrase.first == "please" { phrase = phrase.dropFirst() }
+      let verb = phrase.first ?? ""
+      guard ["generate", "create", "make", "draw", "paint", "render"].contains(verb),
+        !negates(["generate", "create", "make", "draw", "paint", "render", "image", "picture", "photo"])
+      else { return false }
+      phrase = phrase.dropFirst()
+      if phrase.first == "me" { phrase = phrase.dropFirst() }
+      if ["a", "an", "the", "one"].contains(phrase.first ?? "") { phrase = phrase.dropFirst() }
+      let modifiers: Set<String> = [
+        "new", "realistic", "photorealistic", "detailed", "stylized", "stylised", "digital",
+        "square", "portrait", "landscape", "color", "colour", "watercolor", "watercolour",
+      ]
+      while let word = phrase.first, modifiers.contains(word) { phrase = phrase.dropFirst() }
+      guard let noun = phrase.first, ["image", "picture", "photo", "photograph"].contains(noun) else {
+        return false
+      }
+      let rest = phrase.dropFirst()
+      return rest.isEmpty || ["of", "showing", "depicting", "that", "with", "for", "where", "illustrating", "to", "please"].contains(rest.first ?? "")
     }
 
     var requestsVisual: Bool {

@@ -22,6 +22,7 @@ import SwiftUI
   private var utilityWindow: NSWindow?
   private var explanationPanel: NSPanel?
   private var explanationOverlay: ExplanationOverlay?
+  private let generatedImageCard = GeneratedImageCard()
   private var explanationRequestDisplay: (generation: UInt64, displayID: CGDirectDisplayID)?
   private let hotkey = HotkeyService()
   private let captureHotkey = HotkeyService()
@@ -54,11 +55,13 @@ import SwiftUI
       "--guidance-latency-acceptance", "--guidance-observation-acceptance",
       "--guidance-active-workflow-acceptance",
       "--guidance-public-app-acceptance",
+      "--owned-browser-guidance-acceptance",
       "--guidance-manual-live-acceptance",
       "--guidance-manual-task-acceptance",
       "--spatial-scene-live-acceptance", "--explanation-overlay-acceptance",
       "--explanation-orbit-live-acceptance",
       "--explanation-narration-acceptance",
+      "--generated-picture-acceptance",
     ].contains(where: CommandLine.arguments.contains)
     model = AppModel(
       acceptanceMode: acceptanceMode,
@@ -69,12 +72,55 @@ import SwiftUI
       self?.shell?.open()
     }
     model.onSceneReady = { [weak self] in self?.showGeneratedExplanation() }
+    model.onGeneratedImage = { [weak self] picture in
+      guard let self, let screen = self.boundExplanationDisplay(),
+        let image = NSImage(data: picture.pngData) else { return false }
+      self.explanationOverlay?.dismiss()
+      return self.generatedImageCard.present(image: image, title: picture.title, on: screen)
+    }
+    model.onDismissGeneratedImage = { [weak self] in self?.generatedImageCard.dismiss() }
     model.isScenePresentationVisible = { [weak self] documentID in
       guard let self else { return false }
       return self.explanationOverlay?.isVisible(documentID: documentID) == true
         || self.notebookEditorCanvas()?.renderedDocumentID == documentID
     }
     installMenus(includeDeveloperChecks: !acceptanceMode)
+    if let index = CommandLine.arguments.firstIndex(of: "--owned-browser-guidance-acceptance") {
+      Task { @MainActor in
+        do {
+          guard CommandLine.arguments.indices.contains(index + 2) else {
+            throw ProviderError.message("Provide a fresh output folder and the public form fixture.")
+          }
+          try await OwnedBrowserGuidanceAcceptance.run(
+            output: URL(fileURLWithPath: CommandLine.arguments[index + 1]),
+            fixture: URL(fileURLWithPath: CommandLine.arguments[index + 2]),
+            executable: model.codexPath)
+          print("OWNED_BROWSER_GUIDANCE_PASSED")
+          NSApp.terminate(nil)
+        } catch {
+          print("OWNED_BROWSER_GUIDANCE_FAILED: \(error.localizedDescription)")
+          exit(1)
+        }
+      }
+      return
+    }
+    if let index = CommandLine.arguments.firstIndex(of: "--generated-picture-acceptance") {
+      Task { @MainActor in
+        do {
+          guard CommandLine.arguments.indices.contains(index + 1) else {
+            throw ProviderError.message("Provide a fresh local directory for the image result.")
+          }
+          try await GeneratedPictureAcceptance.run(
+            model: model, output: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+          print("GENERATED_PICTURE_ACCEPTANCE_PASSED")
+          NSApp.terminate(nil)
+        } catch {
+          print("GENERATED_PICTURE_ACCEPTANCE_FAILED: \(error.localizedDescription)")
+          exit(1)
+        }
+      }
+      return
+    }
     if CommandLine.arguments.contains("--keychain-acceptance") {
       let service = "org.opencompanion.acceptance.\(UUID().uuidString)"
       let credentials = CredentialStore()
@@ -262,6 +308,7 @@ import SwiftUI
       self.utilityWindow?.orderOut(nil)
       self.explanationPanel?.orderOut(nil)
       self.explanationOverlay?.dismiss()
+      self.generatedImageCard.dismiss()
       try await shell.prepareScreenGuidance(generation: generation, expectedPID: expectedPID)
     }
     model.onVoiceResponseSubmitted = { [weak self] source, destination in
@@ -526,6 +573,7 @@ import SwiftUI
           MainActor.assumeIsolated {
             self?.voiceShortcut.cancelActive(reason: .sessionInactive)
             self?.model.suspendGuidance()
+            self?.generatedImageCard.dismiss()
           }
         }.store(in: &voiceLifecycleSubscriptions)
       }
@@ -764,6 +812,7 @@ import SwiftUI
           listening: model.listening,
           pendingSpeech: model.voice.hasPendingSpeech,
           explanationVisible: model.presentingExplanation || explanationPanel?.isVisible == true
+            || generatedImageCard.isVisible
             || model.scene.map { explanationOverlay?.isVisible(documentID: $0.id) == true } == true,
           hasDraft: !model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
         mode: mode)
@@ -796,22 +845,24 @@ import SwiftUI
       ?? NSScreen.main ?? NSScreen.screens.first
   }
 
+  private func boundExplanationDisplay() -> NSScreen? {
+    if let binding = explanationRequestDisplay, binding.generation == model.taskGeneration {
+      return NSScreen.screens.first {
+        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+          == binding.displayID
+      }
+    }
+    return currentExplanationDisplay()
+  }
+
   private func showGeneratedExplanation() {
     guard let document = model.explanationDisplayDocument else { return }
     // An explicitly opened editor keeps its editing surface during same-doc
     // revisions. A newly generated document uses the passive presentation.
     if notebookEditorCanvas()?.renderedDocumentID == document.id { return }
+    guard let screen = boundExplanationDisplay() else { return }
+    generatedImageCard.dismiss()
     unmountNotebookEditor()
-    let screen: NSScreen?
-    if let binding = explanationRequestDisplay, binding.generation == model.taskGeneration {
-      screen = NSScreen.screens.first {
-        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-          == binding.displayID
-      }
-    } else {
-      screen = currentExplanationDisplay()
-    }
-    guard let screen else { return }
     if explanationOverlay == nil {
       explanationOverlay = ExplanationOverlay(model: model) { [weak self] in self?.model.stop() }
       explanationOverlay?.onSceneFocusPoint = { [weak self] authority, point in
@@ -916,6 +967,7 @@ import SwiftUI
     screenGuidance?.shutdown()
     manualGuidanceControls?.shutdown()
     explanationOverlay?.shutdown()
+    generatedImageCard.dismiss()
     shell?.shutdown()
     model.stop()
     model.runner.stop()

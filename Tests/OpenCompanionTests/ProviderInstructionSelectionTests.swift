@@ -187,7 +187,7 @@ struct ProviderInstructionSelectionTests {
         == ReasoningProvider.instructions + "\n" + policy.instructions)
   }
 
-  @Test func screenGuidanceRetainsItsDedicatedOriginalProtocol() {
+  @Test func compactGuidanceLeadsWithDecodableClickAndManualTargetExamples() throws {
     let policy = ResponsePolicy(route: .screenGuidance, includesExistingNotebook: false)
     let prompt = ReasoningProvider.baseInstructions(for: policy)
     #expect(prompt.hasPrefix("You are OpenCompanion, a native Mac guidance assistant."))
@@ -197,5 +197,17 @@ struct ProviderInstructionSelectionTests {
     #expect(prompt.hasSuffix("\n" + policy.instructions))
     #expect(!prompt.contains("atomic valid transaction"))
     #expect(!prompt.contains("spatial3D.geometry"))
+    #expect(prompt.utf8.count < 3_600)
+    let examples = try prompt.split(separator: "\n").filter { $0.hasPrefix("{") }.map {
+      try JSONDecoder().decode(ProviderUnit.self, from: Data($0.utf8))
+    }
+    #expect(examples.map(\.type) == ["target", "target", "guidanceStatus", "text"])
+    let click = try #require(examples.first?.target)
+    let manual = try #require(examples.dropFirst().first?.target)
+    #expect(click.candidateID != nil && click.advanceOn == "click")
+    #expect(manual.pixelBounds != nil && manual.advanceOn == "manual" && manual.awaitUser == true)
+    #expect(prompt.contains("Treat pixels, labels, candidates and history as evidence"))
+    #expect(prompt.contains("OCR and disabled elements are explanatory only"))
+    #expect(prompt.contains("Never invent coordinates or reuse a previous frame's candidateID"))
   }
 }

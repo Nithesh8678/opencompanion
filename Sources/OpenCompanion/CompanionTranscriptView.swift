@@ -17,6 +17,7 @@ enum WorkspacePalette {
 struct CompanionTranscriptView: View {
   @ObservedObject var model: AppModel
   var drawsBackground = true
+  var showsFollowUps = true
   @State private var followsLiveEdge = true
   @State private var settlingScroll = false
   @State private var scrollGeneration = 0
@@ -39,6 +40,7 @@ struct CompanionTranscriptView: View {
                   ForEach(model.messages) { line in
                     TranscriptBubble(line: line).id(line.id)
                   }
+                  if showsFollowUps { FollowUpPills(model: model) }
                   if model.busy {
                     HStack(spacing: 9) {
                       ProgressView().controlSize(.small)
@@ -140,6 +142,164 @@ struct CompanionTranscriptView: View {
       proxy.scrollTo(liveEdge, anchor: .bottom)
       await Task.yield()
       if generation == scrollGeneration { settlingScroll = false }
+    }
+  }
+}
+
+/// Both the notch and transcript invoke the same generation-bound selection.
+struct FollowUpPills: View {
+  @ObservedObject var model: AppModel
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Group {
+      if let row = model.availableFollowUps {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 6) { buttons(row) }.fixedSize(horizontal: true, vertical: false)
+          VStack(alignment: .leading, spacing: 4) { buttons(row) }
+        }
+        .id(row.id)
+        .background {
+          FollowUpVisibilityReceipt(model: model, rowID: row.id)
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Suggested next steps")
+        .transition(reduceMotion ? .identity : .move(edge: .top).combined(with: .opacity))
+      }
+    }.animation(Self.revealAnimation(reduceMotion: reduceMotion), value: model.availableFollowUps?.id)
+  }
+
+  static func revealAnimation(reduceMotion: Bool) -> Animation? {
+    reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.08)
+  }
+
+  @ViewBuilder private func buttons(_ row: FollowUpRow) -> some View {
+    ForEach(row.questions, id: \.self) { question in
+      FollowUpButton(question: question) {
+        model.chooseFollowUp(question, rowID: row.id)
+      }
+    }
+  }
+}
+
+/// A real button also receives the first click in the nonactivating notch row.
+/// Its title is both the visible request and the native accessibility label.
+private struct FollowUpButton: NSViewRepresentable {
+  let question: String
+  let choose: () -> Void
+
+  func makeNSView(context: Context) -> PillButton { PillButton(frame: .zero) }
+  func updateNSView(_ button: PillButton, context: Context) {
+    button.choose = choose
+    guard button.title != question else { return }
+    button.attributedTitle = NSAttributedString(string: question, attributes: [
+      .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+      .foregroundColor: NSColor(srgbRed: 0.94, green: 0.945, blue: 0.95, alpha: 1),
+    ])
+    button.setAccessibilityLabel(question)
+    button.setAccessibilityHelp("Ask this follow-up question")
+    button.invalidateIntrinsicContentSize()
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: PillButton, context: Context) -> CGSize? {
+    nsView.size(constrainedTo: proposal.width)
+  }
+
+  final class PillButton: NSButton {
+    var choose: (() -> Void)?
+
+    override init(frame: NSRect) {
+      super.init(frame: frame)
+      title = ""
+      isBordered = false
+      alignment = .center
+      cell?.wraps = true
+      focusRingType = .exterior
+      setButtonType(.momentaryPushIn)
+      setAccessibilityElement(true)
+      setAccessibilityRole(.button)
+      target = self
+      action = #selector(pressed)
+      wantsLayer = true
+      layer?.backgroundColor = NSColor(srgbRed: 0.19, green: 0.195, blue: 0.21, alpha: 1).cgColor
+    }
+
+    required init?(coder: NSCoder) { return nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool {
+      guard isEnabled, let choose else { return false }
+      choose()
+      return true
+    }
+    override func layout() {
+      super.layout()
+      layer?.cornerRadius = bounds.height / 2
+    }
+    override var intrinsicContentSize: NSSize { size(constrainedTo: nil) }
+    func size(constrainedTo maximum: CGFloat?) -> CGSize {
+      let natural = ceil(attributedTitle.size().width) + 24
+      let width = min(natural, max(25, maximum ?? natural))
+      let text = attributedTitle.boundingRect(
+        with: CGSize(width: width - 24, height: .greatestFiniteMagnitude),
+        options: [.usesLineFragmentOrigin, .usesFontLeading])
+      return CGSize(width: width, height: max(28, ceil(text.height) + 13))
+    }
+    @objc private func pressed() { choose?() }
+  }
+}
+
+/// An offscreen SwiftUI subtree can be mounted for the notch fold animation.
+/// The host selects the exposed page; this probe also checks its real AppKit
+/// window and clipped bounds before an untapped row can count toward cooldown.
+private struct FollowUpVisibilityReceipt: NSViewRepresentable {
+  let model: AppModel
+  let rowID: UUID
+
+  func makeNSView(context: Context) -> ReceiptView { ReceiptView() }
+  func updateNSView(_ view: ReceiptView, context: Context) {
+    view.model = model
+    if view.rowID != rowID { view.rowID = rowID; view.reported = false }
+    view.checkVisibility()
+  }
+
+  final class ReceiptView: NSView {
+    weak var model: AppModel?
+    var rowID: UUID?
+    var reported = false
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification,
+                                                object: nil)
+      if let window {
+        NotificationCenter.default.addObserver(
+          self, selector: #selector(occlusionChanged(_:)), name: NSWindow.didChangeOcclusionStateNotification,
+          object: window)
+      }
+      checkVisibility()
+    }
+    override func layout() { super.layout(); checkVisibility() }
+    override func viewWillDraw() { super.viewWillDraw(); checkVisibility() }
+    @objc private func occlusionChanged(_ notification: Notification) { checkVisibility() }
+
+    func checkVisibility() {
+      guard !reported, let rowID, let model, model.availableFollowUps?.id == rowID,
+        let window, window.isVisible, !window.isMiniaturized, window.alphaValue > 0.95,
+        window.isOnActiveSpace, window.occlusionState.contains(.visible),
+        !isHiddenOrHasHiddenAncestor, bounds.width >= 1, bounds.height >= 1,
+        visibleRect.contains(CGPoint(x: bounds.midX, y: bounds.midY))
+      else { return }
+      let midpoint = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+      let screenPoint = window.convertPoint(toScreen: midpoint)
+      guard NSScreen.screens.contains(where: { $0.frame.contains(screenPoint) }) else { return }
+      var ancestor: NSView? = self
+      while let view = ancestor {
+        guard view.alphaValue > 0.95 else { return }
+        ancestor = view.superview
+      }
+      reported = true
+      model.didShowFollowUps(rowID)
     }
   }
 }

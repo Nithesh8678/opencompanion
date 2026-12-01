@@ -101,6 +101,12 @@ struct ResponsePolicyTests {
     #expect(result.requiredVisual == .spatial3D)
     #expect(!result.includesExistingNotebook)
     #expect(result.instructions.contains("requested 3D scene"))
+    for mode in [CodexSceneStartMode.introductionFirst, .geometryFirst] {
+      let prompt = ReasoningProvider.baseInstructions(for: result, sceneStart: mode)
+      #expect(prompt.contains("Include the requested visible 3D model."))
+      #expect(!prompt.contains("never mandatory"))
+      #expect(!prompt.contains("If no useful scene is appropriate"))
+    }
   }
 
   @Test(arguments: ["Explain this visually", "Create a notebook about planetary orbits"])

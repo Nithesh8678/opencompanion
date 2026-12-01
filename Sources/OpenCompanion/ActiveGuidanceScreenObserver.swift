@@ -22,6 +22,7 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
   private let observesSystemEvents: Bool
   private let now: @MainActor () -> TimeInterval
   private let onChange: @MainActor (GuidanceObservationScope, GuidanceObservationEvent) -> Void
+  private let onFrame: @MainActor (GuidanceObservationScope, GuidanceObservationFrame) -> Void
   private(set) var scope: GuidanceObservationScope?
   private var runID: UUID?
   private var began: TimeInterval = 0
@@ -40,10 +41,12 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
   init(
     observeSystemEvents: Bool = true,
     now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    onFrame: @escaping @MainActor (GuidanceObservationScope, GuidanceObservationFrame) -> Void = { _, _ in },
     onChange: @escaping @MainActor (GuidanceObservationScope, GuidanceObservationEvent) -> Void
   ) {
     observesSystemEvents = observeSystemEvents
     self.now = now
+    self.onFrame = onFrame
     self.onChange = onChange
   }
 
@@ -200,6 +203,7 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
       changedFrames &+= 1
       receive(reason: .visualChange, scope: owner, timestamp: frame.receivedAt, run: run)
     }
+    if owns(owner, run: run) { onFrame(owner, frame) }
   }
 
   private func drain(

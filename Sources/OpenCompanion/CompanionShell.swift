@@ -95,6 +95,7 @@ private final class ResidentCompanionPanel: NSPanel {
   private let presentation = ShellPresentation()
   private let panel: ResidentCompanionPanel
   private let motion = ShellFrameMotion()
+  private let nextStepPanel = NotchFollowUpPanel()
   private var activity = NotchActivityState()
   private var surfaceHost: ShellSurfaceHost?
   private var screen: NSScreen?
@@ -151,6 +152,10 @@ private final class ResidentCompanionPanel: NSPanel {
     let host = ShellSurfaceHost(rootView: content)
     surfaceHost = host
     panel.contentView = host
+    motion.onFrame = { [weak self] in
+      guard let self else { return }
+      self.nextStepPanel.position(below: self.panel)
+    }
     NSApp.dockTile.contentView = dockArt
     NSApp.dockTile.display()
     model.objectWillChange.sink { [weak self] _ in
@@ -274,6 +279,7 @@ private final class ResidentCompanionPanel: NSPanel {
     pointerPolling?.stop()
     hoverTransition?.cancel()
     motion.stop()
+    nextStepPanel.dismiss()
     if let globalPointerMonitor { NSEvent.removeMonitor(globalPointerMonitor) }
     if let localPointerMonitor { NSEvent.removeMonitor(localPointerMonitor) }
     if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
@@ -315,6 +321,13 @@ private final class ResidentCompanionPanel: NSPanel {
       position(animated: false)
     }
     guard let layout else { return }
+    if !surface.isCompact, let row = nextStepPanel.visibleFrame,
+      row.insetBy(dx: -3, dy: -5).contains(location) {
+      hoverTransition?.cancel()
+      hoverTransitionID = nil
+      hoverAction = .none
+      return
+    }
     let action = hoverPolicy.action(
       pointer: location, layout: layout, surface: surface,
       displayedFrame: panel.frame)
@@ -684,6 +697,7 @@ private final class ResidentCompanionPanel: NSPanel {
   }
 
   func updateState() {
+    updateNextSteps()
     let previousActivity = activity.phase
     activity.update(
       generation: model.taskGeneration, inputPhase: model.voiceInputState,
@@ -798,6 +812,13 @@ private final class ResidentCompanionPanel: NSPanel {
       motion.stop()
       panel.setFrame(frame, display: true)
     }
+    updateNextSteps()
+  }
+
+  private func updateNextSteps() {
+    nextStepPanel.update(
+      model: model, anchor: panel, display: screen,
+      visible: presentation.anchor == .notch && (surface == .tucked || surface == .peek))
   }
 }
 
@@ -953,6 +974,7 @@ private final class ResidentCompanionPanel: NSPanel {
 /// One local display-synchronized clock, independent of inference or audio IO.
 /// The analytic spring preserves pose and velocity when retargeted.
 @MainActor private final class ShellFrameMotion: NSObject {
+  var onFrame: (() -> Void)?
   private var link: CADisplayLink?
   private weak var window: NSWindow?
   private var x = NotchSpring(0), y = NotchSpring(0)
@@ -1021,6 +1043,7 @@ private final class ResidentCompanionPanel: NSPanel {
         : CGRect(
           x: x.value, y: y.value, width: max(1, width.value), height: max(1, height.value)),
       display: true)
+    onFrame?()
     if settled {
       window.invalidateShadow()
       let finish = onArrival
@@ -1290,7 +1313,10 @@ private struct CompanionShellView: View {
 
   private var chat: some View {
     VStack(spacing: 0) {
-      CompanionTranscriptView(model: model, drawsBackground: false).padding(.horizontal, 20)
+      CompanionTranscriptView(
+        model: model, drawsBackground: false,
+        showsFollowUps: visible && presentation.destination == .chat
+      ).padding(.horizontal, 20)
       if model.guidanceProgressTitle != nil {
         GuidanceProgressView(model: model)
           .padding(.horizontal, 18).padding(.bottom, 8)

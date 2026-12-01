@@ -138,7 +138,9 @@ struct ProviderTextStreamDecoder: Sendable {
     }
     try Task.checkCancellation()
     try await onUnit(unit)
-    acceptedUnits += 1
+    // Suggestions decorate a completed answer. A suggestions-only stream
+    // cannot satisfy either provider's accepted-content completion check.
+    if unit.type != "nextSteps" { acceptedUnits += 1 }
   }
 }
 

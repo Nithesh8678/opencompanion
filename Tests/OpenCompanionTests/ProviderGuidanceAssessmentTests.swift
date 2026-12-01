@@ -67,11 +67,12 @@ struct ProviderGuidanceAssessmentTests {
       for: .resolve(
         text: "Show me where to click", screenGuidanceEnabled: true, explicitGuidance: true))
     #expect(guidance.contains(#""type":"guidanceStatus""#))
-    #expect(guidance.contains("at most one guidanceStatus object per turn"))
-    #expect(guidance.contains("loading plus a short text explanation and no target"))
+    #expect(guidance.contains("At most one optional guidanceStatus"))
+    #expect(guidance.contains("loading plus short text, no target"))
+    #expect(guidance.contains("complete plus short text, no target"))
     #expect(guidance.contains("not independent verification"))
     #expect(guidance.contains(#""awaitUser":true"#))
-    #expect(guidance.contains("No long preamble, future plan, scene or Notebook"))
+    #expect(guidance.contains("emit its target FIRST, before any text or assessment"))
     let conversation = ReasoningProvider.baseInstructions(
       for: .resolve(
         text: "Hello", screenGuidanceEnabled: false))

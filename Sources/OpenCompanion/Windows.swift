@@ -117,6 +117,18 @@ struct GuidanceMarkRaster {
   private var evidenceIdentity: ScreenEvidenceIdentity?
   private var generation: UInt64 = 0
   private var guidanceVisibilitySuspended = false
+  private let foregroundPID: @MainActor () -> pid_t?
+  private let presentPanel: @MainActor (AnnotationPanel) -> Void
+
+  init(
+    foregroundPID: @escaping @MainActor () -> pid_t? = {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier
+    },
+    presentPanel: @escaping @MainActor (AnnotationPanel) -> Void = { $0.orderFrontRegardless() }
+  ) {
+    self.foregroundPID = foregroundPID
+    self.presentPanel = presentPanel
+  }
 
   /// Hide retained marks while local authority is checked. Restoring changes
   /// only window opacity; mark identity, animation time and expiry are unchanged.
@@ -172,7 +184,7 @@ struct GuidanceMarkRaster {
         ?? makeLayout(target: target, evidence: evidence, showInstruction: showInstruction))
     panel.contentView = annotation
     panel.alphaValue = guidanceVisibilitySuspended ? 0 : 1
-    panel.orderFrontRegardless()
+    presentPanel(panel)
     annotation.animateAppearance(introDelay: introDelay)
     marks.append(
       Mark(
@@ -187,7 +199,7 @@ struct GuidanceMarkRaster {
       while !Task.isCancelled {
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled, let self, self.generation == token else { return }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != foregroundPID {
+        if self.foregroundPID() != foregroundPID {
           self.clear()
           return
         }
@@ -303,7 +315,7 @@ struct GuidanceMarkRaster {
       display.width > 0, display.height > 0, display.width <= 100_000, display.height <= 100_000,
       age.isFinite, age >= 0, age < 15,
       let shape = GuidanceAnnotationView.Shape(rawValue: shapeName),
-      NSWorkspace.shared.frontmostApplication?.processIdentifier == evidence.foregroundPID
+      foregroundPID() == evidence.foregroundPID
     else {
       throw ProviderError.message(
         "Screen target expired or was invalid. Capture again to refresh guidance.")

@@ -14,6 +14,8 @@ The publisher describes screenshot access as user-invoked. The new suggested-tas
 
 ## What the recordings show
 
+The installed Mac application also identifies itself as 1.1.7 (76). Passive inspection of its universal executable found symbols and labels for cursor body motion, flight resting angle and a settling generation. That is consistent with a glyph that can finish turning after its translation ends. The inspection did not measure the live heading curve. Executable SHA-256 `ff825ecc564af8d888c4b37bd5d19847dc61e7361967237fa5355ea931a8a539`. REA record `ev_fddb30a6a4f18cca63debaa5ad664e703e9bb06bcb9fa88ad93eca49167e32ab`.
+
 **Compact status motion.** The official camera-island animation contains 162 frames at a nominal 15 fps, 1200 × 333 pixels. Its closing movement is measurable. Across the horizontal line at image y=32, the left edge travels from x=396 to x=552. It moves furthest between the first few changing frames, then travels just one pixel beyond the resting edge before returning. An implementation can reproduce the impression of weight by matching the movement over time. The available frames cannot identify a unique spring or the native display frame rate. [Official camera-island animation](https://www.heyclicky.com/assets/changelog/heyclicky-1.1.4-island-bg.gif)
 
 | Encoded time (s) | 9.33 | 9.40 | 9.47 | 9.53 | 9.60 | 9.67 | 9.73 | 9.93 |

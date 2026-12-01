@@ -5,6 +5,52 @@ import Testing
 @testable import OpenCompanion
 
 struct CursorRetargetingTests {
+  @Test func headingTakesShortArcAndRetargetsWithItsPaintedAngularVelocity() {
+    var heading = CursorHeading()
+    let degree = CGFloat.pi / 180
+    for _ in 0..<120 {
+      heading.update(toward: 179 * degree, elapsed: 1.0 / 120, reduceMotion: false)
+    }
+    heading.update(toward: -179 * degree, elapsed: 1.0 / 120, reduceMotion: false)
+    #expect(heading.radians > 179 * degree && heading.radians < 181 * degree)
+    #expect(heading.radiansPerSecond > 0 && !heading.isSettled)
+    let painted = heading.radians
+    let velocity = heading.radiansPerSecond
+    heading.update(toward: 0, elapsed: 0, reduceMotion: false)
+    #expect(heading.radians == painted && heading.radiansPerSecond == velocity)
+    for _ in 0..<120 { heading.update(toward: 0, elapsed: 1.0 / 120, reduceMotion: false) }
+    #expect(heading.isSettled && heading.radians == 0 && heading.radiansPerSecond == 0)
+  }
+
+  @Test func headingIsCadenceIndependentAndReducedMotionClearsResidualSpin() {
+    var regular = CursorHeading()
+    var irregular = CursorHeading()
+    for _ in 0..<6 { regular.update(toward: -2, elapsed: 1.0 / 120, reduceMotion: false) }
+    for dt in [0.005, 0.030, 0.015] {
+      irregular.update(toward: -2, elapsed: dt, reduceMotion: false)
+    }
+    #expect(abs(regular.radians - irregular.radians) < 1e-10)
+    #expect(abs(regular.radiansPerSecond - irregular.radiansPerSecond) < 1e-10)
+    #expect(!regular.isSettled)
+    regular.update(toward: 1.8, elapsed: 0, reduceMotion: true)
+    #expect(regular.isSettled && regular.radians == 0 && regular.radiansPerSecond == 0)
+    regular.update(toward: .nan, elapsed: 0.02, reduceMotion: false)
+    #expect(regular.isSettled && regular.radians == 0)
+  }
+
+  @Test func rotationAboutASceneTipCarriesTheMatchingBodyVelocityIntoARetarget() {
+    var heading = CursorHeading()
+    heading.update(toward: 2.4, elapsed: 0.025, reduceMotion: false)
+    let velocity = heading.sceneCenterVelocity
+    let offset = heading.sceneCenterOffset
+    let dt = 1e-7
+    heading.update(toward: 2.4, elapsed: dt, reduceMotion: false)
+    let next = heading.sceneCenterOffset
+    #expect(velocity != .zero)
+    #expect(abs((next.x - offset.x) / dt - velocity.x) < 0.005)
+    #expect(abs((next.y - offset.y) / dt - velocity.y) < 0.005)
+  }
+
   @Test func analyticVelocityMatchesActualCurveMotionAndRetargetPreservesIt() {
     let original = CursorFlight(start: .init(x: -300, y: 100), end: .init(x: 500, y: -80))
     let progress = 0.4

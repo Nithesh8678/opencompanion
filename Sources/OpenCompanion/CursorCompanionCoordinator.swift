@@ -67,6 +67,7 @@ struct CursorCompanionSnapshot: Codable {
   private var pointer = NSEvent.mouseLocation
   private var x = NotchSpring(0, frequency: 38)
   private var y = NotchSpring(0, frequency: 38)
+  private var heading = CursorHeading()
   private var initialized = false
   private var lastTick = 0.0
   private var intervals: [Double] = []
@@ -187,8 +188,7 @@ struct CursorCompanionSnapshot: Codable {
           guard let self else { return }
           self.suspended = true
           self.clearPresentation(reason: .suspended)
-          self.panel.orderOut(nil)
-          self.stopClock()
+          self.hidePanel()
         }
       }.store(in: &subscriptions)
     }
@@ -458,10 +458,12 @@ struct CursorCompanionSnapshot: Codable {
       return updateSceneNodeVisit(authority: authority, point: point)
     }
     let now = ProcessInfo.processInfo.systemUptime
+    let body = hasRenderedBody ? lastBodyCenter : CGPoint(x: x.value, y: y.value)
+    let offset = heading.sceneCenterOffset
     guard
       let next = SceneCursorVisit(
         authority: authority,
-        from: hasRenderedBody ? lastBodyCenter : CGPoint(x: x.value, y: y.value),
+        from: CGPoint(x: body.x - offset.x, y: body.y - offset.y),
         point: point, bounds: bounds, at: now)
     else { return false }
     let replaced = sceneVisit?.authority
@@ -567,13 +569,7 @@ struct CursorCompanionSnapshot: Codable {
   private func endSceneNodeVisit(reason: SceneCursorVisitEndReason) {
     guard let previous = sceneVisit else { return }
     sceneVisit = nil
-    // Rebase the existing follower spring at the actual last painted body.
-    // Revoking a projection therefore returns smoothly without touching text.
-    x = NotchSpring(lastBodyCenter.x, frequency: 38)
-    y = NotchSpring(lastBodyCenter.y, frequency: 38)
-    x.target = followTarget.x
-    y.target = followTarget.y
-    initialized = true
+    resumeFollower()
     reportSceneNodeVisitEnded(previous.authority, reason: reason)
   }
 
@@ -663,7 +659,7 @@ struct CursorCompanionSnapshot: Codable {
     y.target = target.y
     // Hide immediately when the user enters the notch, including while settled.
     if sceneVisit == nil, exclusionFrames().contains(where: { $0.contains(pointer) }) {
-      panel.orderOut(nil)
+      hidePanel()
     }
     // NSView's display link does not tick an offscreen window. Mount the first
     // pose (or returning follower) before asking the clock to animate it.
@@ -750,8 +746,7 @@ struct CursorCompanionSnapshot: Codable {
     endSceneNodeVisit(reason: reason)
     abandonNarration()
     if guidance != nil {
-      x = NotchSpring(lastBodyCenter.x, frequency: 38)
-      y = NotchSpring(lastBodyCenter.y, frequency: 38)
+      resumeFollower()
     }
     generation = nil
     stage = nil
@@ -774,15 +769,28 @@ struct CursorCompanionSnapshot: Codable {
 
   private func wake() {
     guard preferences.enabled, !suspended else {
-      panel.orderOut(nil)
-      stopClock()
+      hidePanel()
       return
     }
+    guard panel.isVisible else { return }
     if link == nil {
       lastTick = ProcessInfo.processInfo.systemUptime
       let clock = view.displayLink(target: self, selector: #selector(tick(_:)))
       clock.add(to: .main, forMode: .common)
       link = clock
+    }
+  }
+
+  private func validateGuidanceFlight(at now: TimeInterval) {
+    guard let guidance else { return }
+    guard guidance.evidence.matches(model?.evidence),
+      guidanceForegroundPID() == guidance.evidence.foregroundPID,
+      now >= guidance.capturedAt, now - guidance.capturedAt < 15, now < guidance.expires
+    else {
+      self.guidance = nil
+      resumeFollower()
+      model?.record("cursor.guidance.invalidated")
+      return
     }
   }
 
@@ -792,19 +800,7 @@ struct CursorCompanionSnapshot: Codable {
     if intervals.count < 2_400 { intervals.append(elapsed) }
     lastTick = now
     validateGuidanceExplanation()
-    if let guidance {
-      let valid =
-        guidance.evidence.matches(model?.evidence)
-        && guidanceForegroundPID() == guidance.evidence.foregroundPID
-        && now - guidance.capturedAt >= 0 && now - guidance.capturedAt < 15
-        && now < guidance.expires
-      if !valid {
-        self.guidance = nil
-        x = NotchSpring(lastBodyCenter.x, frequency: 38)
-        y = NotchSpring(lastBodyCenter.y, frequency: 38)
-        model?.record("cursor.guidance.invalidated")
-      }
-    }
+    validateGuidanceFlight(at: now)
     validateSceneNodeVisit()
     if guidance == nil && sceneVisit == nil {
       let target = followTarget
@@ -834,9 +830,9 @@ struct CursorCompanionSnapshot: Codable {
       }
     }
     finishIfReady()
-    renderNow()
+    renderNow(headingElapsed: min(elapsed, 0.1))
     completeLocalNarrationAfterSubmission(at: ProcessInfo.processInfo.systemUptime)
-    if guidance == nil && sceneVisit == nil && x.isSettled && y.isSettled
+    if guidance == nil && sceneVisit == nil && x.isSettled && y.isSettled && heading.isSettled
       && !(narration?.hasRevealableText ?? reveal.hasRevealableText)
       && narration?.needsLocalCompletionTick != true
     {
@@ -844,13 +840,13 @@ struct CursorCompanionSnapshot: Codable {
     }
   }
 
-  private func renderNow() {
+  private func renderNow(headingElapsed: TimeInterval = 0) {
     validateGuidanceExplanation()
     validateSceneNodeVisit()
     guard preferences.enabled, !suspended else {
       endSceneNodeVisit(reason: suspended ? .suspended : .preferencesDisabled)
       abandonNarration()
-      panel.orderOut(nil)
+      hidePanel()
       return
     }
     let visibilityPoint = sceneVisit?.target ?? pointer
@@ -859,10 +855,13 @@ struct CursorCompanionSnapshot: Codable {
       // Local fallback releases its gate; real speech retains its owned caption
       // until its native callback, even if the pointer is parked in the notch.
       if narration?.nativeSpeech != true { abandonNarration() }
-      panel.orderOut(nil)
+      hidePanel()
       return
     }
     let now = ProcessInfo.processInfo.systemUptime
+    // The clock sleeps while the notch conceals the pointer. Recheck a former
+    // flight before the first visible layer submission on the way back out.
+    if !panel.isVisible { validateGuidanceFlight(at: now) }
     var center = CGPoint(x: x.value, y: y.value)
     var rotation: CGFloat = 0
     var text =
@@ -883,8 +882,10 @@ struct CursorCompanionSnapshot: Codable {
           reduceMotion
           ? 1 : min(1, max(0, (now - guidance.began - guidance.flight.duration) / 0.35))
         center = Self.ellipsePoint(ellipse, progress: trace)
-        let angle = CGFloat(trace) * 2 * .pi - .pi * 0.72
-        rotation = atan2(ellipse.height * cos(angle), -ellipse.width * sin(angle))
+        if trace < 1 {
+          let angle = CGFloat(trace) * 2 * .pi - .pi * 0.72
+          rotation = atan2(ellipse.height * cos(angle), -ellipse.width * sin(angle))
+        }
       } else if !guidance.labelFrame.isEmpty {
         let elapsed =
           now - guidance.began - guidance.flight.duration
@@ -905,6 +906,11 @@ struct CursorCompanionSnapshot: Codable {
       }
       if !guidanceCaptionActive { text = "" }
     }
+    heading.update(toward: rotation, elapsed: headingElapsed, reduceMotion: reduceMotion)
+    if sceneVisit != nil {
+      let offset = heading.sceneCenterOffset
+      center = CGPoint(x: center.x + offset.x, y: center.y + offset.y)
+    }
     // The full reply remains in Chat. A rolling caption bounds layout work and
     // keeps long answers beside the pointer rather than covering the display.
     visibleText = Self.captionWindow(text)
@@ -912,7 +918,7 @@ struct CursorCompanionSnapshot: Codable {
       let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
         ?? NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
     else {
-      panel.orderOut(nil)
+      hidePanel()
       return
     }
     var placement = CursorCompanionLayout.placement(
@@ -941,7 +947,7 @@ struct CursorCompanionSnapshot: Codable {
     view.update(
       phase: phase, text: visibleText, level: model?.microphoneLevel ?? 0,
       bodyPoint: placement.bodyPoint, bubbleFrame: placement.bubbleFrame,
-      rotation: rotation, reduceMotion: reduceMotion,
+      rotation: heading.radians, reduceMotion: reduceMotion,
       word: guidance == nil || guidanceCaptionActive ? word : nil)
     lastBodyCenter = CGPoint(
       x: placement.frame.minX + placement.bodyPoint.x,
@@ -968,8 +974,7 @@ struct CursorCompanionSnapshot: Codable {
     else {
       if guidance != nil {
         guidance = nil
-        x = NotchSpring(lastBodyCenter.x, frequency: 38)
-        y = NotchSpring(lastBodyCenter.y, frequency: 38)
+        resumeFollower()
       }
       clearGuidanceExplanation()
       model?.record("cursor.guidance.explanationInvalidated")
@@ -996,7 +1001,10 @@ struct CursorCompanionSnapshot: Codable {
   /// points/second. Retargeting uses it with lastBodyCenter, never an old origin.
   private func motionVelocity(at now: TimeInterval) -> CGPoint {
     guard !reduceMotion else { return .zero }
-    if let visit = sceneVisit, let pose = visit.pose(at: now) { return pose.velocity }
+    if let visit = sceneVisit, let pose = visit.pose(at: now) {
+      let angular = heading.sceneCenterVelocity
+      return CGPoint(x: pose.velocity.x + angular.x, y: pose.velocity.y + angular.y)
+    }
     guard let guidance else { return CGPoint(x: x.velocity, y: y.velocity) }
     let progress = (now - guidance.began) / guidance.flight.duration
     if progress < 1 { return guidance.flight.velocity(at: progress) }
@@ -1096,6 +1104,25 @@ struct CursorCompanionSnapshot: Codable {
   private func stopClock() {
     link?.invalidate()
     link = nil
+  }
+
+  private func resumeFollower() {
+    // A visible return starts at the submitted glyph. After an exclusion,
+    // resume at the real mouse without repainting the former screen target.
+    let target = followTarget
+    let origin = panel.isVisible && !reduceMotion ? lastBodyCenter : target
+    x = NotchSpring(origin.x, frequency: 38)
+    y = NotchSpring(origin.y, frequency: 38)
+    x.target = target.x
+    y.target = target.y
+    initialized = true
+  }
+
+  private func hidePanel() {
+    heading = CursorHeading()
+    initialized = false
+    panel.orderOut(nil)
+    stopClock()
   }
 
   private func cancelDismissal() {

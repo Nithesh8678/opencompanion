@@ -74,6 +74,25 @@ struct CursorCompanionWindowPlacementTests {
 /// glyph's submitted layer transform through its own NSWindow coordinate API,
 /// with authored fractional requests on positive and negative-origin displays.
 @Suite @MainActor struct CursorCompanionNativeWindowPlacementTests {
+  @Test func rotatingAndSettlingTheActualShapeLayerKeepsItsTipOnTheScenePoint() throws {
+    let view = CursorCompanionView(frame: CGRect(x: 0, y: 0, width: 240, height: 160))
+    let center = CGPoint(x: 120, y: 80)
+    var heading = CursorHeading()
+    for target: CGFloat in [.pi / 2, -.pi / 2, .pi, 0] {
+      for _ in 0..<12 {
+        heading.update(toward: target, elapsed: 1.0 / 120, reduceMotion: false)
+        let offset = heading.sceneCenterOffset
+        view.update(
+          phase: .speaking, text: "", level: 0,
+          bodyPoint: CGPoint(x: center.x + offset.x, y: center.y - offset.y),
+          bubbleFrame: .zero, rotation: heading.radians, reduceMotion: false)
+        let tip = try #require(view.submittedBodyTip)
+        #expect(abs(tip.x - center.x - CursorCompanionGlyph.tipOffset.x) < 1e-6)
+        #expect(abs(tip.y - center.y - CursorCompanionGlyph.tipOffset.y) < 1e-6)
+      }
+    }
+  }
+
   @Test(arguments: [CGFloat(1), CGFloat(-1)])
   func actualWindowFrameKeepsFractionalGlyphTipAndCaptionAtRequestedGlobalPoints(_ sign: CGFloat)
     throws

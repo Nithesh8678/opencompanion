@@ -8,6 +8,43 @@ enum CursorCompanionGlyph {
   static let tipOffset = CGPoint(x: tip.x - size.width / 2, y: tip.y - size.height / 2)
 }
 
+/// Heading for the flipped cursor view. The spring uses degrees so its settle
+/// tolerances are sub-degree. Only the presentation display link advances it.
+struct CursorHeading: Sendable {
+  private static let frequency = 60.0
+  private var spring = NotchSpring(0, frequency: Self.frequency)
+
+  var radians: CGFloat { spring.value * .pi / 180 }
+  var radiansPerSecond: CGFloat { spring.velocity * .pi / 180 }
+  var isSettled: Bool { spring.isSettled }
+
+  mutating func update(toward angle: CGFloat, elapsed: TimeInterval, reduceMotion: Bool) {
+    guard !reduceMotion, angle.isFinite else {
+      self = Self()
+      return
+    }
+    let degrees = angle.remainder(dividingBy: 2 * .pi) * 180 / .pi
+    spring.target = spring.value + (degrees - spring.value).remainder(dividingBy: 360)
+    spring.advance(by: elapsed)
+    if spring.isSettled {
+      spring = NotchSpring(degrees, frequency: Self.frequency)
+    }
+  }
+
+  // A scene visit's trajectory describes the center with its tip facing right.
+  // Rotate around that tip so a landed pointer stays on the narrated feature.
+  var sceneCenterOffset: CGPoint {
+    let rest = CursorCompanionGlyph.tipOffset
+    let rotated = rest.applying(CGAffineTransform(rotationAngle: radians))
+    return CGPoint(x: rest.x - rotated.x, y: rotated.y - rest.y)
+  }
+
+  var sceneCenterVelocity: CGPoint {
+    let tip = CursorCompanionGlyph.tipOffset.applying(CGAffineTransform(rotationAngle: radians))
+    return CGPoint(x: tip.y * radiansPerSecond, y: tip.x * radiansPerSecond)
+  }
+}
+
 /// A bounded presentation queue, independent of canonical chat history. Units
 /// have increasing IDs and cumulative UTF-8 prefixes; old or rewritten content
 /// cannot replace text which a different unit already owns.

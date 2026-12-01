@@ -132,7 +132,8 @@ import SwiftUI
     VStack(alignment: .leading, spacing: 18) {
       settingsGroup("Companion") {
         Toggle("Suggest next steps", isOn: Binding(
-          get: { model.nextStepPreferences.enabled }, set: model.setNextStepsEnabled))
+          get: { model.nextStepPreferences.enabled },
+          set: { enabled in model.setNextStepsEnabled(enabled) }))
           .accessibilityIdentifier("companion.settings.suggestNextSteps")
         rowDivider
         HStack {

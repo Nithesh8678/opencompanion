@@ -111,7 +111,7 @@ enum SceneFocus {
     node.points.count >= 2 || node.subpaths.contains { $0.count >= 2 }
   }
 
-  private static func hasInk(_ color: String) -> Bool {
+  static func hasInk(_ color: String) -> Bool {
     let bytes = Array(color.utf8.prefix(10))
     guard bytes.count == 7 || bytes.count == 9, bytes.first == 35,
       bytes.dropFirst().allSatisfy({

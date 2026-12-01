@@ -303,6 +303,46 @@ import Testing
     #expect(probe.frames.count == 1 && probe.nativeSpeechCalls == 0)
   }
 
+  @Test(arguments: ["diagram", "wrong dimension", "text", "removed drawing"])
+  func followup2DRequiresTheRequestedDrawingInThisTurnsFinalRevision(_ response: String)
+    async throws
+  {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.scene = try SceneDocument(title: "Earlier diagram", nodes: [
+      SceneNode(id: "old", kind: .ellipse, width: 20, height: 40),
+    ]).validated()
+    let previousScene = model.scene
+    model.messages = [
+      .init(role: "user", text: "Explain the phases of the Moon."),
+      .init(role: "assistant", text: "This session has no diagram viewer."),
+    ]
+    let diagram = #"{"type":"scene","nodes":[{"id":"orbit","kind":"ellipse","x":90,"y":40,"width":140,"height":60}]}"#
+    let remove = #"{"type":"scene","removeIDs":["orbit"]}"#
+    switch response {
+    case "diagram": probe.sceneUnits = [diagram]
+    case "wrong dimension": probe.emitMesh = true
+    case "removed drawing": probe.sceneUnits = [diagram, remove]
+    default: break
+    }
+    model.input = "In 2D please"
+    model.send()
+    try await until { probe.inputs.count == 1 && !model.busy }
+    let input = probe.inputs[0]
+    #expect(input.responsePolicy.requiredVisual == .diagram2D)
+    #expect(input.messages.map(\.text) == ["Explain the phases of the Moon.", "In 2D please"])
+    #expect(input.scene == nil && input.image == nil && probe.frames.isEmpty)
+    if response == "diagram" {
+      #expect(model.error == nil && model.scene?.nodes.map(\.id) == ["orbit"])
+    } else {
+      #expect(model.error?.contains("2D drawing") == true)
+      if response == "text" || response == "wrong dimension" { #expect(model.scene == previousScene) }
+    }
+  }
+
   private func makeFixture(_ probe: ActiveGuidanceProbe) throws -> ActiveGuidanceFixture {
     let bytes = try jpeg()
     let voice = VoiceService(nativeSpeak: { _ in probe.nativeSpeechCalls += 1 }, nativeStop: {})
@@ -342,6 +382,10 @@ import Testing
               type: "guidanceStatus", text: nil, title: nil, nodes: nil, removeIDs: nil,
               target: nil,
               guidance: .init(status: .uncertain, summary: "Public fresh frame inspected.")))
+        } else if input.responsePolicy.allowsNotebook, !probe.sceneUnits.isEmpty {
+          for json in probe.sceneUnits {
+            try await onUnit(JSONDecoder().decode(ProviderUnit.self, from: Data(json.utf8)))
+          }
         } else if input.responsePolicy.allowsNotebook, probe.emitMesh {
           let scene = try JSONDecoder().decode(
             ProviderUnit.self,
@@ -435,6 +479,7 @@ import Testing
   var finishedCalls = 0
   var nativeSpeechCalls = 0
   var voiceID: UUID?
+  var sceneUnits: [String] = []
   var emitMesh = false
   func releaseAll() { for gate in gates.values { gate.release() } }
 }

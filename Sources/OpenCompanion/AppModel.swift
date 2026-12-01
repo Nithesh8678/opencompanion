@@ -184,8 +184,7 @@ struct ResponseInputPlan: Sendable {
     return context.generation == self.generation && !self.guidanceRuntime.hasHardChange
       && context.evidence.matches(self.evidence) && self.currentGuidanceSpeech == context
   }
-  private var requiresVisualResult = false
-  private var admitted3DForTurn = false
+  private var committedSceneForTurn = false
   @Published private(set) var presentingGuidance = false
   private var guidanceCaptionAvailable = false
   var onGuidanceCaptionStarted: ((String, VoiceNarrationContext, Bool) -> Bool)?
@@ -545,7 +544,7 @@ struct ResponseInputPlan: Sendable {
     let ordinaryPolicy = ResponsePolicy.resolve(
       text: text, screenGuidanceEnabled: guidanceEnabled,
       explicitGuidance: guidanceRequest != nil, inNotebook: notebookContextIsVisible,
-      hasNotebook: scene != nil)
+      hasNotebook: scene != nil, hasPreviousTopic: messages.contains { $0.role == "user" })
     let policy: ResponsePolicy
     if guidanceRequest == nil, guidanceModeArmed, guidanceEnabled,
       ordinaryPolicy.route != .notebook, ordinaryPolicy.permitsScreenEvidence,
@@ -650,8 +649,6 @@ struct ResponseInputPlan: Sendable {
     let current = generation
     activeGuidanceRequest = declaredGuidance
     configureResponseOutput(policy)
-    requiresVisualResult = policy.allowsNotebook && ResponsePolicy.requestsExplicit3D(text)
-    admitted3DForTurn = false
     record("response.route.\(policy.route.rawValue)")
     acceptedGuidanceTarget = false
     guidanceNarration = nil
@@ -786,10 +783,14 @@ struct ResponseInputPlan: Sendable {
           if let id = self.guidanceRuntime.id { self.scheduleLiveGuidanceRefresh(sessionID: id) }
           return
         }
-        if self.requiresVisualResult, !self.admitted3DForTurn {
-          throw ProviderError.message(
-            "The model returned text without the requested 3D scene. The native 3D renderer is available; ask again to retry generation."
-          )
+        if let required = policy.requiredVisual {
+          guard self.committedSceneForTurn, let document = self.scene else {
+            throw ProviderError.message(required.missingResultMessage)
+          }
+          let drawable = try await required.hasDrawable(in: document)
+          try Task.checkCancellation()
+          guard current == self.generation, self.scene == document else { throw CancellationError() }
+          guard drawable else { throw ProviderError.message(required.missingResultMessage) }
         }
         if liveTurn {
           if self.guidanceSession.workflow?.phase == .modelReportedComplete {
@@ -1001,6 +1002,7 @@ struct ResponseInputPlan: Sendable {
   func configureResponseOutput(_ policy: ResponsePolicy) {
     cancelExplanationPlayback(stopSpeech: false)
     responsePolicy = policy
+    committedSceneForTurn = false
     cursorFailureGeneration = nil
     guidanceTurnStage = nil
     setGuidanceStage(.prepare, generation: generation)
@@ -2037,22 +2039,16 @@ struct ResponseInputPlan: Sendable {
         try explanationPlayback.checkCapacity(
           document: document, narration: unit.narration, focusID: unit.focusID)
       }
-      if let poses = try? document.spatialWorldPoses(at: 0) {
-        admitted3DForTurn =
-          admitted3DForTurn
-          || poses.contains { pose in
-            let node = pose.node
-            let material = node.fill == "transparent" ? node.color : node.fill
-            let clear =
-              material == "transparent" || (material.count == 9 && material.hasSuffix("00"))
-            return node.kind == .mesh && node.spatial3D?.geometry != nil
-              && pose.effectiveOpacity > 0 && !clear
-          }
+      if responsePolicy.requiredVisual == .diagram2D,
+        document.nodes.contains(where: { $0.spatial3D != nil || $0.kind == .mesh })
+      {
+        throw ProviderError.message("The model supplied a 3D part for the requested 2D drawing.")
       }
       snapshotUndo()
       committingExplanationScene = true
       scene = document
       committingExplanationScene = false
+      committedSceneForTurn = true
       explanationCanonicalTip = document
       self.outputSceneBinding = NotebookTurnBinding(
         documentID: document.id, revision: document.revision)

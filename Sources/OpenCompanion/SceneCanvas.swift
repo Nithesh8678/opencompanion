@@ -699,7 +699,7 @@ struct SceneCanvas: NSViewRepresentable {
             kind: node.kind, width: node.width, height: node.height, points: node.points,
             subpaths: node.subpaths)
           if pathKeys[node.id] != key {
-            shape.path = makePath(node)
+            shape.path = node.canvasPath()
             pathKeys[node.id] = key
           }
         }
@@ -788,38 +788,6 @@ struct SceneCanvas: NSViewRepresentable {
     textKeys[node.id] = key
     textSizes[node.id] = size
     return size
-  }
-  private func makePath(_ node: SceneNode) -> CGPath {
-    let path = CGMutablePath()
-    switch node.kind {
-    case .rectangle:
-      path.addRoundedRect(
-        in: CGRect(x: 0, y: 0, width: node.width, height: node.height), cornerWidth: 10,
-        cornerHeight: 10)
-    case .ellipse: path.addEllipse(in: CGRect(x: 0, y: 0, width: node.width, height: node.height))
-    case .line, .arrow, .path:
-      let paths = node.subpaths.isEmpty ? [node.points] : node.subpaths
-      for points in paths {
-        if let first = points.first {
-          path.move(to: CGPoint(x: first.x, y: first.y))
-          for point in points.dropFirst() { path.addLine(to: CGPoint(x: point.x, y: point.y)) }
-        }
-        if node.kind == .arrow, let end = points.last,
-          let before = points.dropLast().last(where: { hypot($0.x - end.x, $0.y - end.y) > 1e-8 })
-        {
-          let angle = atan2(end.y - before.y, end.x - before.x)
-          for direction in [-1.0, 1.0] {
-            path.move(to: CGPoint(x: end.x, y: end.y))
-            path.addLine(
-              to: CGPoint(
-                x: end.x - 13 * cos(angle + direction * 0.4),
-                y: end.y - 13 * sin(angle + direction * 0.4)))
-          }
-        }
-      }
-    default: break
-    }
-    return path
   }
   private func renderMeshes(_ nodes: [SceneNode]) {
     hasTypedSpatialContent = nodes.contains { $0.spatial3D != nil }

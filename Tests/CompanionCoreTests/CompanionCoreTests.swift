@@ -169,6 +169,19 @@ struct CompanionCoreTests {
     _ = try framer.append(Data("unfinished".utf8))
     #expect(throws: (any Error).self) { try framer.finish() }
   }
+  @Test func framerBatchesLargeSplitFramesAtTheExactLimitAndRecoversAfterOverflow() throws {
+    let payload = Data(repeating: 65, count: 2_097_152)
+    var framer = JSONLineFramer(maximumFrameBytes: payload.count + 1)
+    // Start at a nonzero Data index and split between CR and LF.
+    let bytes = Data([31, 65]) + payload.dropFirst() + Data([13])
+    #expect(try framer.append(bytes.dropFirst()).isEmpty)
+    #expect(try framer.append(Data("\n\r\nB\n".utf8)) == [payload, Data([66])])
+    #expect(try framer.finish().isEmpty)
+    _ = try framer.append(payload)
+    #expect(throws: CoreError.self) { try framer.append(Data([65, 65, 10])) }
+    #expect(try framer.append(Data("C\n".utf8)) == [Data([67])])
+  }
+
   @Test func orderingDeduplicatesAndRejectsOldGenerations() throws {
     var gate = StreamOrderGate(sessionID: "s", turnID: "t", generation: 1)
     let first = StreamEnvelope(

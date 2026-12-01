@@ -86,18 +86,23 @@ public struct JSONLineFramer: Sendable {
   public init(maximumFrameBytes: Int = 1_048_576) { self.maximumFrameBytes = maximumFrameBytes }
   public mutating func append(_ data: Data) throws -> [Data] {
     var result: [Data] = []
-    for byte in data {
-      if byte == 10 {
-        if buffer.last == 13 { buffer.removeLast() }
-        if !buffer.isEmpty { result.append(buffer) }
-        buffer.removeAll(keepingCapacity: true)
-      } else {
-        guard buffer.count < maximumFrameBytes else {
+    var start = data.startIndex
+    while start < data.endIndex {
+      let newline = data[start...].firstIndex(of: 10)
+      let end = newline ?? data.endIndex
+      if start < end {
+        let count = data.distance(from: start, to: end)
+        guard maximumFrameBytes >= buffer.count, count <= maximumFrameBytes - buffer.count else {
           buffer.removeAll()
           throw CoreError.budgetExceeded("stream frame bytes")
         }
-        buffer.append(byte)
+        buffer.append(contentsOf: data[start..<end])
       }
+      guard let newline else { break }
+      if buffer.last == 13 { buffer.removeLast() }
+      if !buffer.isEmpty { result.append(buffer) }
+      buffer.removeAll(keepingCapacity: true)
+      start = data.index(after: newline)
     }
     return result
   }

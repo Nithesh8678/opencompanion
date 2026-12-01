@@ -131,11 +131,186 @@ enum GuidancePublicAppAcceptance {
     }
   }
 
+  private enum FocusMatch: String, Codable, Sendable {
+    case target, other, unknown
+
+    init(bundleID: String?, expected: String) {
+      guard let bundleID else { self = .unknown; return }
+      self = bundleID == expected ? .target : .other
+    }
+  }
+
+  private struct AXFocus: Codable, Sendable {
+    let match: FocusMatch
+    let operation: String
+    let errorCode: Int32
+    var resetErrorCode: Int32?
+  }
+
+  private struct FocusSample: Codable, Sendable {
+    let beganMS: Int
+    let endedMS: Int
+    let workspaceBefore: FocusMatch
+    let workspaceAfter: FocusMatch
+    let ax: AXFocus
+    let comparable: Bool
+  }
+
+  private struct FocusEvent: Codable, Sendable {
+    let atMS: Int
+    let activation: Bool
+    let match: FocusMatch
+  }
+
+  private struct FocusEvidence: Codable, Sendable {
+    var samples = 0
+    var axTargetSamples = 0
+    var axErrorCounts: [String: Int] = [:]
+    var comparableSamples = 0
+    var disagreements = 0
+    var activations = 0
+    var deactivations = 0
+    var targetActivations = 0
+    var targetDeactivations = 0
+    var progressWriteFailures = 0
+    var admittedByWorkspace = false
+    var latest: FocusSample?
+    var lastDisagreement: FocusSample?
+    var recentEvents: [FocusEvent] = []
+  }
+
+  /// Setup diagnostics only. No sample or notification admits capture. The
+  /// reporter retains target/other/unknown classifications and relative times.
+  @MainActor private final class ForegroundProbe {
+    let bundleID: String
+    let began: TimeInterval
+    private(set) var evidence = FocusEvidence()
+    private var observers: [NSObjectProtocol] = []
+    private var nextSample = 0.0
+    private var nextWrite = 0.0
+
+    init(bundleID: String, began: TimeInterval) {
+      self.bundleID = bundleID
+      self.began = began
+      let center = NSWorkspace.shared.notificationCenter
+      for (name, activation) in [
+        (NSWorkspace.didActivateApplicationNotification, true),
+        (NSWorkspace.didDeactivateApplicationNotification, false),
+      ] {
+        observers.append(center.addObserver(forName: name, object: nil, queue: .main) {
+          [weak self] note in
+          let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+            .bundleIdentifier
+          MainActor.assumeIsolated {
+            guard let self, !self.observers.isEmpty else { return }
+            let match = FocusMatch(bundleID: id, expected: self.bundleID)
+            if activation {
+              self.evidence.activations = min(10_000, self.evidence.activations + 1)
+              if match == .target {
+                self.evidence.targetActivations = min(10_000, self.evidence.targetActivations + 1)
+              }
+            } else {
+              self.evidence.deactivations = min(10_000, self.evidence.deactivations + 1)
+              if match == .target {
+                self.evidence.targetDeactivations = min(
+                  10_000, self.evidence.targetDeactivations + 1)
+              }
+            }
+            if self.evidence.recentEvents.count == 16 { self.evidence.recentEvents.removeFirst() }
+            self.evidence.recentEvents.append(
+              .init(atMS: self.elapsedMS, activation: activation, match: match))
+          }
+        })
+      }
+    }
+
+    private var elapsedMS: Int { Int((ProcessInfo.processInfo.systemUptime - began) * 1_000) }
+    private var workspaceFocus: FocusMatch {
+      FocusMatch(
+        bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier, expected: bundleID)
+    }
+
+    func stop(admitted: Bool) {
+      evidence.admittedByWorkspace = evidence.admittedByWorkspace || admitted
+      for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+      observers.removeAll()
+    }
+
+    func sampleIfDue(output: URL) async {
+      let now = ProcessInfo.processInfo.systemUptime
+      guard now >= nextSample else { return }
+      nextSample = now + 1
+      let start = elapsedMS
+      let before = workspaceFocus
+      let events = evidence.activations + evidence.deactivations
+      let targets = Set(
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
+      let ax = await Task.detached(priority: .utility) { Self.readAX(targets: targets) }.value
+      let after = workspaceFocus
+      let comparable = before == after && after != .unknown && ax.match != .unknown
+        && events == evidence.activations + evidence.deactivations
+        && evidence.activations < 10_000 && evidence.deactivations < 10_000
+      let sample = FocusSample(
+        beganMS: start, endedMS: elapsedMS, workspaceBefore: before, workspaceAfter: after,
+        ax: ax, comparable: comparable)
+      evidence.samples += 1
+      for code in [ax.errorCode, ax.resetErrorCode ?? 0] where code != 0 {
+        let key = String(code)
+        if evidence.axErrorCounts[key] != nil || evidence.axErrorCounts.count < 16 {
+          evidence.axErrorCounts[key, default: 0] += 1
+        }
+      }
+      if ax.match == .target { evidence.axTargetSamples += 1 }
+      if comparable {
+        evidence.comparableSamples += 1
+        if ax.match != after {
+          evidence.disagreements += 1
+          evidence.lastDisagreement = sample
+        }
+      }
+      evidence.latest = sample
+      guard now >= nextWrite else { return }
+      nextWrite = now + 5
+      let snapshot = evidence
+      do {
+        try await Task.detached(priority: .utility) {
+          try JSONEncoder().encode(snapshot).write(to: output, options: .atomic)
+        }.value
+      } catch { evidence.progressWriteFailures += 1 }
+    }
+
+    nonisolated private static func readAX(targets: Set<pid_t>) -> AXFocus {
+      let system = AXUIElementCreateSystemWide()
+      // This setting on the system-wide element is process-wide. This helper
+      // awaits the single read and restores its default before native work.
+      let configured = AXUIElementSetMessagingTimeout(system, 0.05)
+      guard configured == .success else {
+        return .init(match: .unknown, operation: "setTimeout", errorCode: configured.rawValue)
+      }
+      var value: CFTypeRef?
+      let copy = AXUIElementCopyAttributeValue(
+        system, kAXFocusedApplicationAttribute as CFString, &value)
+      var result = AXFocus(
+        match: .unknown, operation: "copyFocusedApplication", errorCode: copy.rawValue)
+      if copy == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+        var pid: pid_t = 0
+        let get = AXUIElementGetPid(value as! AXUIElement, &pid)
+        let match: FocusMatch = get == .success && pid > 0 && !targets.isEmpty
+          ? (targets.contains(pid) ? .target : .other) : .unknown
+        result = .init(match: match, operation: "focusedApplicationPID", errorCode: get.rawValue)
+      }
+      let reset = AXUIElementSetMessagingTimeout(system, 0)
+      if reset != .success { result.resetErrorCode = reset.rawValue }
+      return result
+    }
+  }
+
   @MainActor static func run(
     model: AppModel, cursor: CursorCompanionCoordinator, output: URL, scenario name: String
   ) async throws {
     let began = ProcessInfo.processInfo.systemUptime
     var taskBegan: TimeInterval?
+    var foregroundProbe: ForegroundProbe?
     var failure = "incomplete"
     var passed = false
     var postconditionVerified = false
@@ -181,6 +356,7 @@ enum GuidancePublicAppAcceptance {
       cursor.shutdown()
     }
     defer {
+      foregroundProbe?.stop(admitted: false)
       let providerIdleBeforeCleanup = !model.busy
       let foregroundPreserved =
         selectedPID.map {
@@ -203,6 +379,7 @@ enum GuidancePublicAppAcceptance {
             ?? "unknown").prefix(128)),
         "elapsedMS": (ProcessInfo.processInfo.systemUptime - began) * 1_000,
         "foregroundWaitMS": ((taskBegan ?? ProcessInfo.processInfo.systemUptime) - began) * 1_000,
+        "foregroundDiagnostics": foregroundProbe.map { json($0.evidence) } ?? NSNull(),
         "taskElapsedMS": taskBegan.map {
           (ProcessInfo.processInfo.systemUptime - $0) * 1_000
         } as Any? ?? NSNull(),
@@ -275,11 +452,15 @@ enum GuidancePublicAppAcceptance {
         throw Refusal("existing-permission-unavailable")
       }
       // Human app activation is a bounded setup wait, outside the task clock.
-      // No capture, native observation or provider turn starts in this loop.
+      // Only content-free foreground diagnostics run before admission.
       let foregroundDeadline = began + 180
+      let probe = ForegroundProbe(bundleID: scenario.bundleID, began: began)
+      foregroundProbe = probe
+      let focusProgress = output.appendingPathComponent("foreground-diagnostics.json")
       try write(
         [
           "phase": "waiting-for-public-app", "scenario": scenario.rawValue,
+          "foregroundDiagnosticsFile": focusProgress.lastPathComponent,
           "captureAttempted": false, "providerUsed": false,
         ],
         to: output.appendingPathComponent("public-app-progress.json"))
@@ -288,8 +469,10 @@ enum GuidancePublicAppAcceptance {
         guard ProcessInfo.processInfo.systemUptime < foregroundDeadline else {
           throw Refusal("public-app-foreground-timeout")
         }
+        await probe.sampleIfDue(output: focusProgress)
         try await Task.sleep(for: .milliseconds(100))
       }
+      probe.stop(admitted: true)
       taskBegan = ProcessInfo.processInfo.systemUptime
       let environment = try environment(scenario: scenario)
       selectedWindowRect = environment.windowRect

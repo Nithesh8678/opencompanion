@@ -9,6 +9,26 @@ struct GuidancePublicWindowSelectionTests {
   private let chrome = CGRect(x: 134, y: 904, width: 66, height: 20)
   private typealias Candidate = GuidancePublicAppAcceptance.WindowCandidate
 
+  @Test func independentReadMustBeginAfterTheMarkIsSubmitted() {
+    #expect(!GuidancePublicAppAcceptance.canVerifyTarget(submittedAt: 3, readStartedAt: 2))
+    #expect(!GuidancePublicAppAcceptance.canVerifyTarget(submittedAt: 3, readStartedAt: 3))
+    #expect(GuidancePublicAppAcceptance.canVerifyTarget(submittedAt: 3, readStartedAt: 3.001))
+  }
+
+  @Test func safariOnlyAdmitsThePublicFormURL() throws {
+    let exact = try #require(URL(string: "http://127.0.0.1:8879/GuidancePublicPage.html"))
+    #expect(GuidancePublicAppAcceptance.isPublicFormURL(exact))
+    for other in [
+      "http://127.0.0.1:8879/Other.html",
+      "http://127.0.0.1:8878/GuidancePublicPage.html",
+      "http://127.0.0.1:8879/GuidancePublicPage.html?document=other",
+      "http://example.com/GuidancePublicPage.html",
+    ] {
+      let url = try #require(URL(string: other))
+      #expect(!GuidancePublicAppAcceptance.isPublicFormURL(url))
+    }
+  }
+
   @Test func selectsFocusedMainInsteadOfSmallAuxiliary() throws {
     let window = try GuidancePublicAppAcceptance.selectPublicWindow(
       [

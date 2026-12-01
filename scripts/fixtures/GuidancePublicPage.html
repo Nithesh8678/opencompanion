@@ -34,9 +34,12 @@
     <small>OpenCompanion public acceptance fixture · reload to reset</small>
   </main>
   <script>
-    document.querySelector('#project').addEventListener('submit', event => {
+    const form = document.querySelector('#project');
+    const saved = document.querySelector('#saved');
+    form.addEventListener('input', () => { saved.textContent = ''; });
+    form.addEventListener('submit', event => {
       event.preventDefault();
-      document.querySelector('#saved').textContent = 'Saved public project';
+      saved.textContent = 'Saved public project';
     });
   </script>
 </html>

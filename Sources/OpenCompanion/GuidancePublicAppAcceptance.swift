@@ -746,6 +746,10 @@ enum GuidancePublicAppAcceptance {
           && stages[index].targetAccuracy == "pending-independent-read"
         {
           let stage = stages[index]
+          // Target delivery runs on this actor while the AX scan is suspended.
+          // A scan already in flight cannot verify a newly submitted target.
+          guard canVerifyTarget(submittedAt: stage.observedAt, readStartedAt: state.observedAt)
+          else { continue }
           guard stage.generation == model.taskGeneration,
             let frame = model.evidence, frame.frameID == stage.frameID,
             frame.revision == stage.evidenceRevision,
@@ -1026,10 +1030,19 @@ enum GuidancePublicAppAcceptance {
     }.value
   }
 
+  static func canVerifyTarget(submittedAt: TimeInterval, readStartedAt: TimeInterval) -> Bool {
+    submittedAt.isFinite && readStartedAt.isFinite && readStartedAt > submittedAt
+  }
+
+  static func isPublicFormURL(_ url: URL) -> Bool {
+    url.absoluteString == "http://127.0.0.1:8879/GuidancePublicPage.html"
+  }
+
   private enum PublicAX {
     static let phrase = "Guidance can be clear and calm."
     static func read(_ environment: Environment, scenario: Scenario) throws -> State {
-      let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+      let readStartedAt = ProcessInfo.processInfo.systemUptime
+      let deadline = readStartedAt + 1.5
       var reads = 0
       func value(_ element: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
         guard reads < 8_192, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
@@ -1085,7 +1098,7 @@ enum GuidancePublicAppAcceptance {
             deltaWidth: finite(actualRect.size.width - environment.windowRect.size.width),
             deltaHeight: finite(actualRect.size.height - environment.windowRect.size.height)))
       }
-      var state = State(observedAt: ProcessInfo.processInfo.systemUptime)
+      var state = State(observedAt: readStartedAt)
       if scenario == .browser, title != "OpenCompanion Public Guide" {
         throw Refusal("browser-public-title-mismatch")
       }
@@ -1150,6 +1163,9 @@ enum GuidancePublicAppAcceptance {
             ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
           else {
             throw Refusal("browser-nonlocal-web-content")
+          }
+          if scenario == .browser, !isPublicFormURL(url) {
+            throw Refusal("browser-public-form-url-mismatch")
           }
         }
         let label = ScreenGrounding.firstNonemptyLabel([

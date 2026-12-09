@@ -98,11 +98,17 @@ struct GuidanceLocalPlan: Sendable {
 enum DirectGuidance {
   static func target(for prompt: String, in frame: ScreenEvidence) -> ProviderTarget? {
     let punctuation = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?.!"))
-    let query = prompt.trimmingCharacters(in: punctuation).lowercased()
+    var query = prompt.trimmingCharacters(in: punctuation).lowercased()
+    for lead in ["can you ", "could you ", "please "] where query.hasPrefix(lead) {
+      query.removeFirst(lead.count)
+    }
     guard let prefix = ["where is ", "point to ", "highlight ", "click ", "show me where "]
       .first(where: { query.hasPrefix($0) }) else { return nil }
-    let name = query.dropFirst(prefix.count).trimmingCharacters(
+    var name = query.dropFirst(prefix.count).trimmingCharacters(
       in: .whitespaces.union(CharacterSet(charactersIn: "“”\"")))
+    if name.hasPrefix("the "), name.hasSuffix(" button"), name.count > 11 {
+      name = String(name.dropFirst(4).dropLast(7)).trimmingCharacters(in: .whitespaces)
+    }
     guard (2...64).contains(name.count), !name.contains("\n") else { return nil }
     let matching = frame.groundingCandidates.filter { $0.label.lowercased() == name }
     let controls = matching.filter { $0.source == .accessibility && $0.actionable }

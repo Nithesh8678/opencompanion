@@ -225,11 +225,25 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     textLayer.contentsScale = window?.backingScaleFactor ?? 2
   }
 
-  func animateAppearance(introDelay: TimeInterval = 0) {
+  func animateAppearance(introDelay: TimeInterval = 0, actionable: Bool = false) {
     guard !reduceMotion else { return }
     let delay = introDelay.isFinite ? min(2, max(0, introDelay)) : 0
     let start = CACurrentMediaTime()
     guard let trace else { return }
+    if actionable, let layer {
+      // A real action is usable immediately. Show its complete contour while
+      // the brighter pen follows the cursor. The final stroke covers this line.
+      let contour = CAShapeLayer()
+      contour.name = "guidance.confirmed"
+      contour.frame = bounds
+      contour.path = trace.path
+      contour.fillColor = nil
+      contour.strokeColor = outlineLayer.strokeColor
+      contour.lineWidth = min(1.5, outlineLayer.lineWidth)
+      contour.lineJoin = .round
+      contour.opacity = 0.82
+      layer.insertSublayer(contour, below: glowLayer)
+    }
     let draw = CAKeyframeAnimation(keyPath: "strokeEnd")
     draw.values = (0...GuidanceMarkTrace.samples).map {
       NSNumber(
@@ -260,7 +274,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     fillFade.fillMode = .backwards
     fillLayer.add(fillFade, forKey: "guidance.fillFade")
     guard !labelLayer.isHidden else { return }
-    let labelStart = delay + trace.duration + GuidanceMarkTrace.labelDelay
+    let labelStart = actionable ? 0.04 : delay + trace.duration + GuidanceMarkTrace.labelDelay
     let fade = CABasicAnimation(keyPath: "opacity")
     fade.fromValue = 0
     fade.toValue = 1

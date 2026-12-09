@@ -4,11 +4,42 @@
 
 The [publisher's changelog](https://www.heyclicky.com/changelog) describes warming voice sessions before speech, routing simple and complex questions differently, detecting clicks, checking the current screen before continuing and fixing cursor lag caused by blocking accessibility queries. Our [earlier motion study](HEYCLICKY-REFERENCE-2026-12.md) describes visible movement and its limits. Neither source establishes the vendor's exact inference times, prediction protocol or animation constants.
 
-## Where time went
+## Confirmed steps on the Mac
+
+A solid outline means the normal interaction is available. The bright cursor trace and spoken explanation can continue while the user acts. A dashed Checking outline is still provisional.
+
+For a literal request such as “Point to the Export button”, OpenCompanion can use a unique enabled macOS Accessibility control when the screenshot also contains exactly one matching text label inside it. This path needs no model inference. Indirect or ambiguous questions use the model.
+
+For longer tasks the model can return up to three conditional instructions for controls already visible in the original screenshot. Each transition requires a fresh capture. The Mac checks the app, display, window, crop, surrounding pixels, destination and every preceding condition. It can recognize an exact requested value newly entered in a blank single-line field, or an unambiguous square checkbox changing to the requested state. Accessibility references must resolve again in the current frame. A match goes through the ordinary mark, speech and click or Continue checks. The app never clicks for the user.
+
+The local check has a 540 ms budget. A mismatch, timeout, unfamiliar widget, changed page or missing plan returns to model analysis. Local steps cannot declare the whole task complete. The final result still needs a fresh check. OCR and visual state classification are fallible. Inspect consequential actions before clicking.
+
+### Model comparison
+
+The signed-in catalog offered low as the minimum effort for all four tested image models. These are individual warmed development runs on the same disposable form. They are too few to rank the services reliably. Terra remains the default. No paid acceleration or account setting changed.
+
+| Model | First actionable mark | Next two actionable marks |
+| --- | ---: | ---: |
+| GPT-6.1 Terra | 3,530 ms | 329 / 199 ms |
+| GPT-6.2 Sol | 3,275 ms | 375 / 232 ms |
+| GPT-6 Luna | 4,645 ms | 363 / 228 ms |
+| GPT-5.6 Luna | 5,072 ms | 364 / 219 ms |
+
+All four runs used four fresh screenshots and two model turns, with the middle two checks performed locally. A later test also sampled the full outline in the Core Animation presentation tree at 396 and 229 ms. This measures native presentation, without capturing the desktop. A deliberately incorrect field value triggered a new model check and a corrective mark on the field.
+
+### Reproduce confirmed timing
+
+Use the isolated form command in [the workflow report](GUIDANCE-WORKFLOW.md#reproduce-the-checks). Set `OPENCOMPANION_OWNED_WARM=1` to separate account setup from Send. Add `OPENCOMPANION_REQUIRE_LOCAL=1` to fail unless both intermediate actions are locally verified, armed and fully outlined in less than one second. Add `OPENCOMPANION_OWNED_SPEECH=1` to check narration. In a separate run set `OPENCOMPANION_OWNED_WRONG_VALUE=1` to test correction. The optional fixture-only `OPENCOMPANION_OWNED_MODEL` accepts the three alternatives above by model ID.
+
+Read `confirmationPath`, `triggerToArmed` and `triggerToPresentedContour` in the receipt. The latter two measure elapsed milliseconds from Send or the preceding action. The first observed complete contour can precede the brighter animated stroke and cursor landing. Preview timing is excluded.
+
+## Earlier preview-only implementation
+
+### Where time went
 
 In the previous signed public-form run the model took 5.65, 3.52 and 3.76 seconds from request start to panel submission. Those measurements excluded the initial account preparation and the post-click wait. Capture took milliseconds. Model startup and the wait for the first response dominated. Shortening the animation alone could save only a fraction of that time.
 
-## What changed
+### What changed
 
 1. Arming guidance in the Mac UI starts preparing the managed account and model catalog. This step sends no screenshot. The session is bounded and may expire. The selected model stays in use. Guidance chooses the least reasoning effort it advertises among none, minimal and low.
 2. After a click or Continue, allow 90 ms for the interface to update, down from 300 ms. Later scene changes still invalidate stale evidence. A fresh scoped image goes to the model.
@@ -18,7 +49,7 @@ In the previous signed public-form run the model took 5.65, 3.52 and 3.76 second
 
 A hidden destination, new menu, changed layout, missing prediction or slow model can still take seconds. A hint can be wrong and disappear. Stop cancels outstanding hints. No speculative action is replayed.
 
-## Measuring it
+### Measuring it
 
 Use the [isolated browser check](GUIDANCE-WORKFLOW.md#reproduce-the-checks). Run once cold and once with `OPENCOMPANION_OWNED_WARM=1`. The latter records preparation separately before Send. Use a fresh output directory each time. The fixture uses an in-memory page, injected actions and a real managed model. It verifies all three target hits and the saved page independently. It waits for each provider turn to finish before acting. It does not measure physical voice input, display scanout or arbitrary apps.
 

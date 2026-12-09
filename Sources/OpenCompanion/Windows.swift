@@ -192,7 +192,8 @@ struct GuidanceMarkRaster {
     panel.contentView = annotation
     panel.alphaValue = guidanceVisibilitySuspended ? 0 : 1
     presentPanel(panel)
-    annotation.animateAppearance(introDelay: introDelay)
+    annotation.animateAppearance(
+      introDelay: introDelay, actionable: target.advanceOn == "click" || target.awaitUser == true)
     marks.append(
       Mark(
         id: UUID(), panel: panel, evidence: identity, ownerGeneration: ownerGeneration,
@@ -262,6 +263,20 @@ struct GuidanceMarkRaster {
         labelFrame: label?.frame ?? .zero, labelHidden: label?.isHidden ?? true,
         presentationLabelOpacity: (label?.presentation()).map { finite(Double($0.opacity)) })
     }
+  }
+
+  /// Sample the actual presentation tree for the isolated timing check.
+  /// The normal outline is already complete when Reduce Motion is enabled.
+  func hasPresentedContour(frameID: UUID, owner: UInt64) -> Bool {
+    guard let mark = marks.last, mark.evidence.frameID == frameID, mark.ownerGeneration == owner,
+      mark.panel.isVisible, mark.panel.alphaValue > 0.5,
+      let view = mark.panel.contentView, !view.isHiddenOrHasHiddenAncestor,
+      let layers = view.layer?.sublayers
+    else { return false }
+    let contour = layers.first { $0.name == "guidance.confirmed" }
+      ?? layers.first { $0.name == "guidance.outline" }
+    guard let shape = (contour as? CAShapeLayer)?.presentation() else { return false }
+    return !shape.isHidden && shape.opacity > 0.5 && shape.strokeEnd >= 0.99 && shape.path != nil
   }
 
   func renderMark(id: UUID) throws -> GuidanceMarkRaster {

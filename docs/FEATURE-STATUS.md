@@ -1,5 +1,7 @@
 # Feature and evidence status
 
+**9 December 2026 · Local confirmation.** Exact named controls and supported form transitions can now receive actionable marks without a model round trip. Four model trials verified both intermediate actions locally and checked the saved result with a fresh model turn. [Timing, fallback behavior and reproduction steps](GUIDANCE-LATENCY.md).
+
 **9 December 2026 · Faster guidance transitions.** The cursor can approach a locally matched next control while a new model check runs. It can also travel when streamed coordinates arrive. Only a fully validated target enables a step. See [measurements and limitations](GUIDANCE-LATENCY.md).
 
 **9 December 2026 · Moving guidance marks.** The teaching cursor traces a mark fitted to each target. It can explain up to three visible controls in sequence or guide one action at a time toward the original goal. Native fixtures exercised scrolling, disappearance and repeated same-display window movement. The disposable browser form exercised a three-stop tour and a separate task through the visible saved result using model-selected targets and simulated input. Ambiguous matches can hide until checked again. These checks do not establish accuracy across arbitrary apps or physical microphone input. See [guidance behavior and reproduction steps](GUIDANCE-WORKFLOW.md).

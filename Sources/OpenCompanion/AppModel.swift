@@ -2882,6 +2882,12 @@ struct ResponseInputPlan: Sendable {
       acceptedGuidanceTarget = true
       messages.append(ChatLine(role: "assistant", text: target.instruction))
       if useSpeech {
+        // Arm confirmed controls before speech startup. The bright trace and
+        // narration still follow the cursor. A fast click cancels this beat.
+        if primaryAction {
+          showGuidanceMark(context: context)
+          guard currentGuidanceSpeech == context else { throw CancellationError() }
+        }
         guidanceSpeechTask = Task { @MainActor [weak self] in
           do { try await Task.sleep(for: .seconds(min(2, max(0, introDelay)))) } catch { return }
           guard let self, self.currentGuidanceSpeech == context,

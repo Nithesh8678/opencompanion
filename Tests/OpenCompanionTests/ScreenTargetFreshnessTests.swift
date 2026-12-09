@@ -185,6 +185,30 @@ struct ScreenTargetFreshnessTests {
     #expect(blank == nil)
   }
 
+  @Test func plannedDestinationRejectsUnrelatedChangesAndDisabledControls() throws {
+    let old = evidence(image: try authoredImage(), age: 1)
+    var next = target()
+    next.candidateID = nil
+    next.x = 0.05
+    next.y = 0.1
+    next.width = 0.85
+    next.height = 0.07
+    func check(_ fresh: ScreenEvidence) throws -> ProviderTarget {
+      try ScreenTargetFreshness.localDestination(
+        proposed: next, changed: [target()], original: old, refreshed: fresh)
+    }
+    var fresh = evidence(image: try authoredImage(localChange: true))
+    #expect(try check(fresh).label == next.label)
+    fresh.groundingCandidates = [
+      .init(id: ScreenGrounding.candidateID(frameID: fresh.frameID, index: 0),
+        source: .accessibility, role: "AXButton", label: "Disabled", enabled: false,
+        actionable: false, x: next.x, y: next.y, width: next.width, height: next.height)
+    ]
+    #expect(throws: (any Error).self) { try check(fresh) }
+    let replaced = evidence(image: try authoredImage(backgroundGray: 0.4))
+    #expect(throws: (any Error).self) { try check(replaced) }
+  }
+
   private func evidence(image: Data, age: Double = 0.1) -> ScreenEvidence {
     ScreenEvidence(
       frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime - age,

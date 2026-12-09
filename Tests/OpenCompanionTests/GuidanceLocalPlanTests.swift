@@ -26,6 +26,7 @@ struct GuidanceLocalPlanTests {
     image.groundingCandidates = [button, text]
     #expect(DirectGuidance.target(for: "Where is Export?", in: image)?.advanceOn == "manual")
     #expect(DirectGuidance.target(for: "Click Export", in: image)?.candidateID == button.id)
+    #expect(DirectGuidance.target(for: "Can you point to the Export button?", in: image)?.candidateID == button.id)
     #expect(DirectGuidance.target(for: "Click Export and send the file", in: image) == nil)
     for table in [[button], [text], [button, text, candidate(2, native: true)],
       [button, candidate(1, native: false, x: 0.7)], [candidate(0, native: true, enabled: false), text]]

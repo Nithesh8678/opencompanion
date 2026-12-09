@@ -189,6 +189,21 @@ struct GuidanceAnnotationViewTests {
     #expect(unlabeled.label == .zero)
   }
 
+  @MainActor @Test func actionableOutlineIsCompleteWhileThePenIsApproaching() throws {
+    let view = GuidanceAnnotationView(
+      frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+      target: CGRect(x: 120, y: 120, width: 240, height: 40),
+      shape: .roundedRectangle, text: "Apply", reduceMotion: false)
+    view.animateAppearance(introDelay: 0.3, actionable: true)
+    let layers = try #require(view.layer?.sublayers)
+    let base = try #require(layers.first { $0.name == "guidance.confirmed" } as? CAShapeLayer)
+    let pen = try #require(layers.first { $0.name == "guidance.outline" } as? CAShapeLayer)
+    #expect(base.path?.boundingBoxOfPath == pen.path?.boundingBoxOfPath)
+    #expect(base.strokeEnd == 1 && base.opacity > 0.5 && base.lineDashPattern == nil)
+    #expect(base.animation(forKey: "guidance.draw") == nil)
+    #expect(pen.animation(forKey: "guidance.draw") != nil)
+  }
+
   @MainActor @Test func nativeLabelUsesOneBoundedGraphemeMaskAndFinalModelGeometry() throws {
     let text = "Ta👩🏽‍💻e\u{301}"
     let view = GuidanceAnnotationView(

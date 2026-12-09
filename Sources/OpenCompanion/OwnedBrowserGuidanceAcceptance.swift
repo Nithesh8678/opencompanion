@@ -250,6 +250,7 @@ import CryptoKit
       let requireLocal = !tour && ProcessInfo.processInfo.environment["OPENCOMPANION_REQUIRE_LOCAL"] == "1"
       receipt["requireLocalUnderOneSecond"] = requireLocal
       var quickLocalSteps = 0
+      var firstContour: [UInt64: TimeInterval] = [:]
       var visits: [Admission] = []
       var pending: Admission?
       var samplers: [Task<Landing, Error>] = []
@@ -260,7 +261,13 @@ import CryptoKit
         let sampler = Task { @MainActor in
           guard let global = ScreenGuidancePolicy.targetRect(target, in: frame.screenRect)
           else { throw failure("The guidance target has no screen bounds") }
-          return try await verifyPointing(cursor, at: global)
+          return try await verifyPointing(cursor, at: global) {
+            if !tour, firstContour[generation] == nil,
+              model.overlay.hasPresentedContour(frameID: frame.frameID, owner: generation)
+            {
+              firstContour[generation] = ProcessInfo.processInfo.systemUptime
+            }
+          }
         }
         samplers.append(sampler)
         var admission = Admission(
@@ -474,7 +481,7 @@ import CryptoKit
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
             receipt["localStepsArmedUnderOneSecond"] = quickLocalSteps
             if requireLocal, quickLocalSteps != controls.count - 1 {
-              throw failure("Expected both intermediate action leases to arm locally within 1000 ms")
+              throw failure("Expected both local action leases and complete visible outlines within 1000 ms")
             }
             try write(
               true, "Verified three grounded native marks, form effects, and the saved result")
@@ -553,7 +560,13 @@ import CryptoKit
             }
             timing["triggerToFirstNativeSpeechRange"] = (spokenAt - triggeredAt) * 1_000
           }
-          if local, let elapsed = timing["triggerToArmed"], elapsed >= 0, elapsed < 1_000 {
+          guard let contour = firstContour[generation], contour >= triggeredAt else {
+            throw failure("No complete confirmed outline appeared in the native presentation tree")
+          }
+          timing["triggerToPresentedContour"] = (contour - triggeredAt) * 1_000
+          if local, let elapsed = timing["triggerToArmed"], elapsed >= 0, elapsed < 1_000,
+            contour - triggeredAt < 1
+          {
             quickLocalSteps += 1
           }
           triggeredAt = ProcessInfo.processInfo.systemUptime
@@ -605,14 +618,16 @@ import CryptoKit
 
   /// Measure the actual rotated glyph, independently of the motion planner.
   /// Require sustained contact outside the clickable area, not a passing frame.
-  private static func verifyPointing(_ cursor: CursorCompanionCoordinator, at target: CGRect)
-    async throws -> Landing
+  private static func verifyPointing(
+    _ cursor: CursorCompanionCoordinator, at target: CGRect, sample: () -> Void
+  ) async throws -> Landing
   {
     let deadline = ContinuousClock.now + .seconds(4)
     var consecutive = 0
     var firstContact: TimeInterval = 0
     while ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(25))
+      sample()
       guard !cursor.snapshot.following, let tip = submittedTip() else {
         consecutive = 0
         continue

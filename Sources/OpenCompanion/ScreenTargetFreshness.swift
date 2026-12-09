@@ -182,9 +182,13 @@ enum ScreenTargetFreshness {
     if proposed.candidateID != nil {
       _ = try stableAccessibilityTarget(target: proposed, original: original, refreshed: refreshed)
     }
-    _ = try check(target: proposed, original: original, refreshed: refreshed)
-    let before = try decode(original)
-    let after = try decode(refreshed)
+    _ = try check(target: proposed, original: original, refreshed: refreshed, changedStep: previous)
+    return next
+  }
+
+  private static func changed(
+    previous: ProviderTarget, proposed: ProviderTarget, before: CGImage, after: CGImage
+  ) throws -> Bool {
     func crop(_ target: ProviderTarget, _ image: CGImage) throws -> CGImage {
       let box = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
         .applying(CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height)))
@@ -193,17 +197,17 @@ enum ScreenTargetFreshness {
     }
     guard try !similarImages(crop(previous, before), crop(previous, after),
       width: 96, height: 96, maximumChangedFraction: 0.003)
-    else { return nil }
+    else { return false }
     // Avoid pointing into an unchanged patch of empty background.
     let samples = try grayscale(crop(proposed, after), width: 64, height: 64)
     guard let lo = samples.min(), let hi = samples.max(), Int(hi) - Int(lo) >= 24
-    else { return nil }
-    return next
+    else { return false }
+    return true
   }
 
   private static func check(
     target: ProviderTarget, original: ScreenEvidence, refreshed: ScreenEvidence,
-    requiresFullScene: Bool = true
+    requiresFullScene: Bool = true, changedStep: ProviderTarget? = nil
   ) throws -> ProviderTarget {
     try Task.checkCancellation()
     let now = ProcessInfo.processInfo.systemUptime
@@ -230,6 +234,11 @@ enum ScreenTargetFreshness {
     try Task.checkCancellation()
     if requiresFullScene {
       guard try similarImages(before, after, width: 256, height: 160, maximumChangedFraction: 0.01)
+      else { throw failure() }
+    }
+
+    if let changedStep {
+      guard try changed(previous: changedStep, proposed: target, before: before, after: after)
       else { throw failure() }
     }
 

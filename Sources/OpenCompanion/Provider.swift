@@ -554,7 +554,7 @@ actor ReasoningProvider {
     {"type":"target","target":["click","CURRENT_ID","Account","Click Account."]}
     {"type":"target","target":["continue",[120,80,240,40],"Project name","Enter the name, then choose Continue."]}
     Give exactly one advancing task target. Use click for a control, continue for typing or dragging followed by Continue. The user acts. For a tour or explanation use explain with 1–3 distinct visible targets in teaching order, explaining each in its instruction. Never mix a tour and an action.
-    After a task target, if the next distinct action is predictable AND its control already visible, immediately add one optional preview line before status. Use the same format. Skip uncertain or hidden previews.
+    For multi-step tasks, immediately after the target, ALWAYS emit one lookahead line if the next requested control is already visible and predictable. Include it even for one-step-at-a-time guidance and after typing. It only prepares cursor motion. Omit for hidden or uncertain destinations, tours and final actions.
     {"type":"lookahead","target":["click","OTHER_CURRENT_ID","Save","Click Save."]}
     Prefer exact current enabled accessibility IDs for clicks. OCR and disabled elements are explanatory only. Otherwise use [x,y,width,height] in encoded screenshot pixels, top left, tightly inside the image, especially checkbox indicators. Never invent coordinates or reuse a previous frame's candidateID.
     Infer function from the app (new chat may be New task). Mark visible openers for hidden goals. Replan from the actual page after changes. Check the ENTIRE original goal. Mark the next unmet step. Never infer success from an action, Continue or prior text.

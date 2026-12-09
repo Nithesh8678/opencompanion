@@ -4,6 +4,8 @@ This checkpoint follows the user-supplied `MASTER-BUILD-PROMPT.txt` and `WORKFLO
 
 ## Moving marks and narrated tours
 
+A dashed Checking outline is a possible destination while the model reviews the new screen. Wait for the solid mark and instruction before acting. See [cursor timing, evidence checks and benchmarks](GUIDANCE-LATENCY.md).
+
 The model sees a scoped screenshot and available control metadata. The Mac maps the selected control or pixel bounds into screen coordinates. The pointer and the annotation use the same timed path. Small round targets get a halo, buttons get a fitted outline, wide controls get a stronger lower stroke and large regions get corner accents. The pointer settles outside the click area and the caption avoids the mark when space permits. Reduce Motion skips the flight.
 
 A tour can cover up to three visible controls in teaching order. An action request offers one step at a time. A click or Continue triggers a new check of the original goal. If the model offers only prose or intermediate progress when another target is needed, the app can make one fresh attempt. A completion assessment is the model's reading of visible evidence. If the result is ambiguous, expose it and recheck or confirm it yourself.

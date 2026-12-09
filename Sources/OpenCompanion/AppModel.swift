@@ -254,6 +254,7 @@ struct ResponseInputPlan: Sendable {
   private var previewOwner: UUID?
   private var previewRect: CGRect?
   private var nextHint: GuidanceLookahead?
+  private var refreshHint: GuidanceLookahead?
   private var hintSource: ProviderTarget?
   var onCursorResponseStarted: ((UInt64, Bool) -> Void)?
   var onCursorTextPreview: ((UInt64, ProviderTextPreview) -> Bool)?
@@ -749,6 +750,7 @@ struct ResponseInputPlan: Sendable {
       guidanceRuntime.check()
       if continuingWorkflow { guidanceSession.pause() }
     }
+    refreshHint = nil
     let continuingScroll = automaticSceneRecheck && liveTurn && continuingWorkflow
       && scrollPreview.scope != nil && scrollPreview.scope == liveObservationScope
     cancelActiveTurn(preservingLiveGuidance: liveTurn, preservingScrollPreview: continuingScroll)
@@ -1702,6 +1704,7 @@ struct ResponseInputPlan: Sendable {
     let oldID = guidanceRuntime.id ?? (preservingPrewarm ? nil : preparedGuidanceID)
     // Revoke synchronously before any actor/process cleanup can suspend.
     guidanceRuntime.stop()
+    refreshHint = nil
     motionSource = nil
     scrollPreview.stop()
     liveVisualProofTask?.cancel()
@@ -2056,6 +2059,13 @@ struct ResponseInputPlan: Sendable {
     } else {
       liveVisualRechecks = 0
     }
+    // Typing can invalidate the original mark before Continue is pressed.
+    // Keep only the passive comparison input across this same-session recheck.
+    if reason == GuidanceObservationEvent.Reason.visualChange.rawValue || reason == "visualTargetChanged" {
+      refreshHint = nextHint ?? refreshHint
+    } else {
+      refreshHint = nil
+    }
     liveVisualProofTask?.cancel()
     liveVisualProofTask = nil
     displayedGuidanceMark = nil
@@ -2136,7 +2146,7 @@ struct ResponseInputPlan: Sendable {
             + runtime.goal,
           voiceOnly: true, speakAloud: runtime.speakAloud, guidanceRequest: request,
           transcriptText: "Check changed screen", continuingWorkflow: true,
-          automaticSceneRecheck: true)
+          automaticSceneRecheck: true, preview: self.refreshHint)
         return
       }
     }
@@ -2433,7 +2443,9 @@ struct ResponseInputPlan: Sendable {
     if let shown = previewRect, shown.insetBy(dx: -4, dy: -4).contains(CGPoint(x: rect.midX, y: rect.midY)),
       rect.insetBy(dx: -4, dy: -4).contains(CGPoint(x: shown.midX, y: shown.midY)) { return }
     record("guidance.preview.streamedGeometry")
-    checkPossibleDestination(frame: frame, generation: generation) { rect }
+    // A streamed box can precede the full instruction by only one frame.
+    // Glide immediately without flashing a second label for that short gap.
+    checkPossibleDestination(frame: frame, generation: generation, showPanel: false) { rect }
   }
 
   private func clearCheckingPreview() {
@@ -2449,7 +2461,7 @@ struct ResponseInputPlan: Sendable {
   /// Run local verification alongside inference. No extra screenshot or model
   /// request. A late match must never draw over a confirmed mark or a new turn.
   private func checkPossibleDestination(
-    frame: ScreenEvidence, generation: UInt64,
+    frame: ScreenEvidence, generation: UInt64, showPanel: Bool = true,
     destination: @escaping @Sendable () async -> CGRect?
   ) {
     clearCheckingPreview()
@@ -2475,9 +2487,11 @@ struct ResponseInputPlan: Sendable {
       {
         if !showing {
           self.previewRect = rect
-          self.checkingPanel.show(rect, within: frame.screenRect)
+          if showPanel {
+            self.checkingPanel.show(rect, within: frame.screenRect)
+            self.record("guidance.preview.visible")
+          }
           self.onGuidancePreview?(generation, rect)
-          self.record("guidance.preview.visible")
           showing = true
         }
         do { try await Task.sleep(for: .milliseconds(100)) } catch { return }

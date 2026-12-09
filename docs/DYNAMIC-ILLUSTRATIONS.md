@@ -12,6 +12,16 @@ A repeat gear test exposed invalid model dimensions after two accepted steps. A 
 
 For flat drawings, the provider supplies absolute canvas vertices. The app recognises a repeated bounding origin on fresh untransformed paths. This avoids translating the same points twice. Existing document edits retain their local coordinate conventions.
 
+## Choosing the canvases
+
+A simple explanation can stay on the illustration. A second canvas can hold a rule or sequence. A third can show a calculation, comparison or exception. You can ask for a count or leave it to the model. Supporting canvases contain short typeset notes. The main canvas owns the diagram, camera and editable geometry.
+
+A scene can carry one optional writing cue such as `"note":{"slot":1,"title":"Key relationship","text":"Doubling the distance doubles the turning effect."}`. Each of the two slots keeps its first heading and accepts up to three distinct points. A note can also reuse the last visible illustration without inventing another geometry revision. Replay saves the cues with their original narration.
+
+The Mac lays out the notes beside the illustration or above it on narrower displays. It measures each line before revealing it, so later words cannot push the first words onto another line. The pointer follows the advancing edge of the text and glides to the next baseline. Diagram labels appear in sequence. Captions move clear of the writing area when space permits. A short pause lets the pointer return to the narrated part before the next step. Reduce Motion reveals complete lines immediately.
+
+On very small displays the notes can follow the newest line or stay hidden if there is no usable space. The model chooses the content and can omit a requested cue. Short headings and points are limited to 26 and 64 characters respectively.
+
 ## How pointing works
 
 The app presents the corresponding revision before starting its narration. Native speech ranges or the silent caption clock advance named cues. The pointer travels to a projected visible surface and briefly holds contact. During a stream gap it can stay near the last part without retaining permission to point at stale geometry. A new revision, camera movement or cancellation invalidates old projections.
@@ -33,7 +43,7 @@ Every revision had at least one observed pointer tip within three logical points
 
 ## Reproduce
 
-Run from the repository on a logged-in Mac with the Codex CLI. This opt-in test sends four fixed public prompts, allows one correction per prompt and uses subscription capacity. It mounts only OpenCompanion views, with desktop capture and microphone input disabled. Omit OPENCOMPANION_LIVE_SPEECH for silent captions. Set OPENCOMPANION_VISUAL_CASE to butterfly, gear, water or eclipse for one case.
+Run from the repository on a logged-in Mac with the Codex CLI. This opt-in test sends seven fixed public prompts, allows one correction per prompt and uses subscription capacity. It mounts only OpenCompanion views, with desktop capture and microphone input disabled. Omit OPENCOMPANION_LIVE_SPEECH for silent captions. Set OPENCOMPANION_VISUAL_CASE to `butterfly`, `gear`, `water`, `eclipse`, `single`, `pair` or `boards` for one case. The last three request one, two and three canvases respectively.
 
 ```sh
 OPENCOMPANION_LIVE_VISUAL_TEST=1 OPENCOMPANION_LIVE_SPEECH=1 \

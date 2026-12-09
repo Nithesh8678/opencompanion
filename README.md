@@ -26,7 +26,9 @@ Global voice observation needs macOS Input Monitoring or Accessibility access. V
 
 If the shortcut is unavailable, choose **Set up voice** in the peek, then **Allow global voice shortcut…** in Settings. Enable the installed OpenCompanion in macOS Input Monitoring and quit/reopen it. Allow the first Microphone/Speech prompts, release the keys to interact with the prompt, then start a fresh hold.
 
-Generated explanations appear on a transparent, click-through native canvas while conversation stays in the notch. The companion cursor visits narrated parts with its caption close beside it. Hold Option over a visible 3D part and drag to orbit; release to restore click-through. Open Notebook deliberately for editing, saving and export. [Scene pointing and verified limits](docs/SCENE-CURSOR-POINTING.md).
+Visual lessons start with a diagram or a rotatable 3D model. The assistant can add up to two small canvases for key ideas, equations or worked examples. The cursor points to parts, writes labels and notes progressively, then returns to the illustration. Replay follows the saved teaching order. Reduce Motion shows the text immediately.
+
+Try **“Explain how a lever works in 3D. Put the principle and a worked example on separate canvases.”** You can also leave the layout to the assistant. Swipe with two fingers over a 3D model or hold Option and drag to rotate it. Open Notebook for editing and export. [How visual lessons work](docs/DYNAMIC-ILLUSTRATIONS.md).
 
 Settings includes configurable global shortcuts and an optional display-capture shortcut. Registration conflicts are reported; the last working shortcut stays available for that session.
 

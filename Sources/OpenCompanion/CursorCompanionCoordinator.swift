@@ -916,8 +916,8 @@ struct CursorCompanionSnapshot: Codable {
         y.advance(by: min(elapsed, 0.1))
       }
     }
-    // Native ranges follow real speech. A silent explanatory caption waits
-    // for the cursor to finish pointing and resume following the user's mouse.
+    // Native ranges follow speech. Silent captions advance the same pointing
+    // sequence from the words actually revealed by the local clock.
     if guidance == nil || (narration != nil && guidance?.isManualExplanation == false) {
       if var owned = narration {
         let previous = owned.visibleText

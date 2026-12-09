@@ -375,6 +375,12 @@ struct ResponsePolicy: Sendable, Equatable {
       }
       if leading.first == "please" { leading = leading.dropFirst() }
       if let first = leading.first, direct.contains(first) { return true }
+      if (contains(["lifecycle", "metamorphosis"]) || has(["life", "cycle"])),
+        contains(["generate", "create", "show", "illustrate", "teach", "explain", "visualize", "visualise"]),
+        !contains(["essay", "poem", "code", "script", "story", "quiz", "list", "paragraph"])
+      {
+        return true
+      }
       if contains(["visually", "graphically"]), contains(["explain", "show", "teach"]) {
         return true
       }

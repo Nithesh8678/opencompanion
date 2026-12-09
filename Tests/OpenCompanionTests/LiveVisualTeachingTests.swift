@@ -135,6 +135,7 @@ struct LiveVisualTeachingTests {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     var savedRevision: Int?
+    var firstSeen: [Int: Double] = [:]
     model.input = example.prompt
     model.send()
     repeat {
@@ -158,6 +159,7 @@ struct LiveVisualTeachingTests {
         }?.contentView as? RetainedCanvasView
       if let canvas, canvas.renderedDocumentID == model.scene?.id {
         let revision = canvas.renderedDocumentRevision
+        if firstSeen[revision] == nil { firstSeen[revision] = report.elapsedSeconds }
         if report.firstTraySeconds == nil { report.firstTraySeconds = report.elapsedSeconds }
         if let arrival = arrival(cursor, canvas: canvas, seconds: report.elapsedSeconds),
           report.landings.last?.target != arrival.target
@@ -167,7 +169,8 @@ struct LiveVisualTeachingTests {
           print("Live visual \(example.id) reached \(arrival.target) at \(arrival.seconds)s")
         }
         if finished || expired
-          || (report.rendered.last != revision && !canvas.hasPendingLabelAttachments)
+          || (report.rendered.last != revision && !canvas.hasPendingLabelAttachments
+            && report.elapsedSeconds - (firstSeen[revision] ?? report.elapsedSeconds) >= 0.45)
         {
           let bitmap = try canvas.explanationSnapshot()
           let png = try #require(bitmap.representation(using: .png, properties: [:]))

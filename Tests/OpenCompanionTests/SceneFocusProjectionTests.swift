@@ -281,6 +281,27 @@ import Testing
     #expect(fixture.view.sceneFocusRayTests == after)
   }
 
+  @Test func coveredTrayPartCanPointAtItsOwnCaptionWithoutClaimingAMeshHit() async throws {
+    let fixture = try Mounted(try bodyDocument(withLabel: true).validated())
+    defer { fixture.close() }
+    fixture.view.overlayTrayEnabled = true
+    let stage = try #require(fixture.view.spatialStage)
+    let blocker = SCNNode(geometry: SCNBox(width:10,height:10,length:0.1,chamferRadius:0))
+    blocker.position = SCNVector3(0,0,2)
+    stage.scene?.rootNode.addChildNode(blocker)
+    let camera = try #require(stage.pointOfView)
+    camera.position = SCNVector3(0,0,8)
+    camera.look(at:SCNVector3Zero)
+    SCNTransaction.flush()
+    fixture.view.updateCameraProjection()
+    _ = fixture.view.focusPoint(for:"body")
+    try await waitForNativeWork { fixture.view.currentSceneFocusProjection?.surfaceNodeID == "label" }
+    #expect(fixture.view.currentSceneFocusProjection?.targetID == "body")
+    #expect(fixture.view.projectedLabelAttachments["label"]?.isResolved != true)
+    fixture.view.clearSceneFocus()
+    #expect(fixture.view.currentSceneFocusProjection == nil)
+  }
+
   @Test func reconciliationReoffersIdenticalRestoredNativePointWithoutNewRays() async throws {
     let fixture = try Mounted(try bodyDocument(withLabel: true).validated())
     defer { fixture.close() }

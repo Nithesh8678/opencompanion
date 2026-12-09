@@ -176,6 +176,7 @@ struct SceneCanvas: NSViewRepresentable {
   private var sceneFocusTargetID: String?
   private var sceneFocusAttachment: SpatialLabelAttachment?
   private var sceneFocusCanvasPoint: CGPoint?
+  private var focusCaptionID: String?
   private var sceneFocusCameraStamp: [Double]?
   private var lastSceneFocusProjection: SceneFocusProjection?
   private var focusAwaitingVisibleFade = false
@@ -952,7 +953,9 @@ struct SceneCanvas: NSViewRepresentable {
     meshReadinessCheck = Task { @MainActor [weak self, weak stage] in
       do { try await Task.sleep(for: .seconds(Self.partAppearanceDuration + 0.07)) }
       catch { return }
-      guard !Task.isCancelled, let self, let stage, self.stage === stage,
+      guard !Task.isCancelled, let self else { return }
+      self.meshReadinessCheck = nil
+      guard let stage, self.stage === stage,
         self.presentation == .passiveOverlay, self.focusSurfaceMounted,
         self.document.id == id, self.document.revision == revision,
         self.labelGeneration == generation
@@ -1430,6 +1433,12 @@ struct SceneCanvas: NSViewRepresentable {
       else { return nil }
       point = stage.convert(CGPoint(x: CGFloat(projected.x), y: CGFloat(projected.y)), to: self)
       surfaceID = id
+    } else if let id = focusCaptionID, let retained = sceneFocusCanvasPoint,
+      let layer = nodeLayers[id], Self.visibleFocusLayer(layer)
+    {
+      // Report the caption's identity honestly. This is not a mesh hit.
+      point = retained
+      surfaceID = id
     } else if stage == nil, let retained = sceneFocusCanvasPoint,
       let target = nodeLayers[targetID], Self.visibleFocusLayer(target)
     {
@@ -1461,6 +1470,7 @@ struct SceneCanvas: NSViewRepresentable {
     sceneFocusTargetID = nil
     sceneFocusAttachment = nil
     sceneFocusCanvasPoint = nil
+    focusCaptionID = nil
     sceneFocusCameraStamp = nil
     focusAwaitingVisibleFade = false
     focusReconciliationPending = false
@@ -1502,6 +1512,21 @@ struct SceneCanvas: NSViewRepresentable {
   private func updateSceneFocusProjection() {
     guard let targetID = sceneFocusTargetID else { return }
     sceneFocusCanvasPoint = stage == nil ? visibleDiagramPoint(id: targetID) : nil
+    focusCaptionID = nil
+    // A cutaway or rotation can hide the named part. After its entrance,
+    // point to the one visible anchored caption until a real surface returns.
+    if stage != nil, overlayTrayEnabled, meshReadinessCheck == nil,
+      sceneFocusAttachment?.isResolved != true {
+      let captions = document.nodes.filter { $0.spatial3D?.labelAnchor?.targetID == targetID }
+      if captions.count == 1, let id = captions.first?.id,
+        let layer = nodeLayers[id] as? CATextLayer, Self.visibleFocusLayer(layer),
+        let text = layer.string as? String, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+        let frame = projectedLabelFrame(id:id) {
+        let placed = canvasFrame(forDocumentRect:frame)
+        focusCaptionID = id
+        sceneFocusCanvasPoint = CGPoint(x:placed.minX+min(4,placed.width/2), y:placed.midY)
+      }
+    }
     sceneFocusCameraStamp = currentFocusCameraStamp()
     focusAwaitingVisibleFade = false
     if let id = sceneFocusAttachment?.surfaceNodeID, let node = meshNodes[id],

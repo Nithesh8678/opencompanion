@@ -84,6 +84,20 @@ struct IllustrationCompilerTests {
     #expect(retained.nodes.first?.y == 380)
   }
 
+  @Test func copiedOffsetCurvesLandAtTheirAbsoluteCenters() throws {
+    let unit = try compile(
+      """
+      {"id":"strand","shape":"sweep","color":"#66CA71",
+       "points":[[1.4,0.9,0.04,0.035],[1.37,0.78,0.04,0.025]],
+       "copies":[[1.65,0.84,0.04]]}
+      """)
+    let copy = try #require(unit.nodes?.first { $0.id == "strand-copy1" }?.spatial3D)
+    let center = copy.transform.matrix.applying(to: .init(x: 1.385, y: 0.84, z: 0.04))
+    #expect(abs(center.x - 1.65) < 0.0001)
+    #expect(abs(center.y - 0.84) < 0.0001)
+    #expect(abs(center.z - 0.04) < 0.0001)
+  }
+
   @Test func invalidOrUnboundedRecipesCannotEnterTheDocument() {
     for payload in [
       ##"{"id":"x","shape":"arrow","color":"#123456","points":[[0,0],[0,0]],"size":[1]}"##,

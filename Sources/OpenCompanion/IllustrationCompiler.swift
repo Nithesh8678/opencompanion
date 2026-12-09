@@ -49,7 +49,13 @@ enum IllustrationCompiler {
       guard copies.count <= 24, part.id.utf8.count <= 80, part.color.utf8.count <= 9,
         (part.points?.count ?? 0) <= 32
       else { throw invalid }
-      let placements = try placements(origin: origin, copies: copies, radial: part.radial)
+      let center = Transform3D(rotationDegrees: turn, scale: scale).matrix.applying(
+        to: profileCenter(part))
+      let translated = try copies.map { values -> [Double] in
+        let target = try vector(values)
+        return [target.x - center.x, target.y - center.y, target.z - center.z]
+      }
+      let placements = try placements(origin: origin, copies: translated, radial: part.radial)
       var pivot = V.zero
       var parent = root
       if let spin = part.spin {
@@ -102,7 +108,8 @@ enum IllustrationCompiler {
         }
       }
       if let label = part.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-        let offset = part.offset ?? [origin.x < 0 ? -55 : 55, origin.y < 0 ? 42 : -42]
+        let offset =
+          part.offset ?? [origin.x + center.x < 0 ? -55 : 55, origin.y + center.y < 0 ? 42 : -42]
         guard offset.count == 2, label.utf8.count <= 160 else { throw invalid }
         named.append(part.id)
         nodes.append(
@@ -111,7 +118,9 @@ enum IllustrationCompiler {
             color: "#FAFBFF", fontSize: 19,
             spatial3D: .init(
               labelAnchor:
-                .init(targetID: part.id, screenOffset: .init(x: offset[0], y: offset[1])))))
+                .init(
+                  targetID: part.id, point: profileCenter(part),
+                  screenOffset: .init(x: offset[0], y: offset[1])))))
       }
     }
     guard Set(nodes.map(\.id)).count == nodes.count else { throw invalid }
@@ -121,6 +130,22 @@ enum IllustrationCompiler {
     result.nodes = nodes
     if result.focusID == nil && named.count == 1 { result.focusID = named.first }
     return result
+  }
+
+  /// Copies name absolute centres. A path may already be authored away from
+  /// its local origin. Subtract that displacement exactly once, before mirroring.
+  private static func profileCenter(_ part: IllustrationPart) -> V {
+    let points = part.points ?? []
+    func mid(_ axis: Int) -> Double {
+      let values = points.compactMap { $0.indices.contains(axis) ? $0[axis] : nil }
+      return ((values.min() ?? 0) + (values.max() ?? 0)) / 2
+    }
+    switch part.shape {
+    case "sweep": return V(x: mid(0), y: mid(1), z: mid(2))
+    case "outline", "arrow": return V(x: mid(0), y: mid(1), z: 0)
+    case "lathe": return V(x: 0, y: mid(1), z: 0)
+    default: return .zero
+    }
   }
 
   /// Repeat a feature around any pivot in the illustration plane. Rotate the
@@ -222,7 +247,7 @@ extension IllustrationCompiler {
     sweep points [[x,y,z,radius],...] smooth tapered strand along 2–12 distinct knots, positive radii, no size. Use for branching, flexible or bent parts.
     dot size [radius] thin XY disc for small surface spots, highlights, studs or markings. Put just in front of the surface and repeat with copies.
     arrow size [shaftHalfWidth] points [[startX,startY],[endX,endY]] draws a directional solid arrow.
-    To repeat an identical feature cheaply add copies:[[x,y,z],...] for additional absolute positions. For symmetric detail mirrorX:number duplicates across that vertical plane including the outline and tilt. For circular repetition use radial:[centerX,centerY,count] instead of copies. This rotates at and turn around Z for an evenly spaced full circle including the original. Use for spokes, teeth, petals or divisions. Align mating parts and phase offsets. Use repetitions for detail. Keep under 80 meshes including copies, under 30 spheres, and under 12 labels.
+    To repeat an identical feature cheaply add copies:[[x,y,z],...] for additional absolute centres. Each copy is centred at the given coordinates even if the original profile was drawn away from zero. For clarity centre local points near zero and use at for placement. For symmetric detail mirrorX:number duplicates across that vertical plane including the outline and tilt. For circular repetition use radial:[centerX,centerY,count] instead of copies. This rotates at and turn around Z for an evenly spaced full circle including the original. Use for spokes, teeth, petals or divisions. Align mating parts and phase offsets. Use repetitions for detail. Keep under 80 meshes including copies, under 30 spheres, and under 12 labels.
     When continuous rotation explains a real relationship, add spin:[pivotX,pivotY,signedDegreesPerSecond] to EACH moving part. It rotates that part and all copies together around Z. Use the same pivot and speed for all parts rigidly attached together. Positive is counterclockwise, negative clockwise. Use gentle rates of 10–30, respect ratios, keep fixed supports still and label a central visible part. Otherwise omit spin.
     For living subjects, make the anatomy identifiable at each age. Include a distinct head, body divisions, attached limbs or other characteristic appendages wherever present. A single tube or ball with spots cannot stand in for an animal. Give broad surfaces their characteristic internal branching, panel pattern or texture. For machines show interfaces and material changes. For physical phenomena show the actual paths and boundaries, with arrows indicating cause and effect. Label subjects instead of generic transition arrows.
     Aim for a finished scientific illustration. After blocking each form, add at least two kinds of distinctive surface or structural detail to each major subject. Use contrasting borders on organic outlines, inset panels, fine branched sweep lines, alternating bands, glints and clusters of dots where they actually occur. Draw attachment points, supports and characteristic small features. Spend detail on the subject. Keep arrows slender and secondary. Check the completed picture against the actual requested relationships before ending.

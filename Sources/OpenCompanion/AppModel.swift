@@ -1874,7 +1874,7 @@ struct ResponseInputPlan: Sendable {
     let deadline = ContinuousClock.now + .seconds(12)
     guidanceRefreshTask = Task { @MainActor [weak self] in
       guard let self else { return }
-      @MainActor func current() -> Bool {
+      let current: @MainActor @Sendable () -> Bool = {
         !Task.isCancelled && self.generation == owner && self.guidanceRuntime.id == session
           && self.guidanceRuntime.selectedScope == scope
       }
@@ -1884,7 +1884,7 @@ struct ResponseInputPlan: Sendable {
         self.invalidatedManualGuidanceScope = true
         self.notice = "The selected window could not be verified. Choose it again to resume guidance."
       }
-      @MainActor func readLocation() -> (display: CGRect, bounds: CGRect)? {
+      let readLocation: @MainActor @Sendable () -> (display: CGRect, bounds: CGRect)? = {
         guard current(), self.guidanceModeArmed, self.screenGuidanceEnabled(),
           self.captureGate.permits(token, cancelled: Task.isCancelled),
           self.ownsSelectedGuidanceScope(scope),
@@ -1910,7 +1910,7 @@ struct ResponseInputPlan: Sendable {
       }
       let display = initial.display
       let moved = initial.bounds
-      @MainActor func location() -> CGRect? {
+      let location: @MainActor @Sendable () -> CGRect? = {
         guard let current = readLocation(), current.display == display else { return nil }
         return current.bounds
       }

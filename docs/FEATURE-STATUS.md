@@ -1,5 +1,7 @@
 # Feature and evidence status
 
+**10 December 2026 · Voice release and delayed navigation.** The notch Home control shows whether live guidance is armed. Settings → Cursor reports the last measured release-to-visible-mark time. In isolated dashboard development runs, the first actionable mark appeared 184–198 ms after simulated release, including a 130 ms recognition tail. A delayed editor with no change notification was confirmed in 770 ms from the click. These checks used supplied WebKit images and input events. Physical speech recognition, full-display capture and arbitrary tasks can take longer. See [reproduction steps](GUIDANCE-LATENCY.md#measuring-from-release).
+
 **10 December 2026 · Cross-page guidance.** In one isolated WebKit dashboard run with the signed-in model, three intermediate controls became actionable in 230, 272 and 496 ms. The cursor reached their edges in 337, 459 and 605 ms and continued drawing. The initial model mark took 4.2 seconds. The fixture supplied input and captures. Live app latency and prediction coverage vary. See [navigation checks](GUIDANCE-LATENCY.md#measure-navigation).
 
 **9 December 2026 · Local confirmation.** Exact named controls and supported form transitions can now receive actionable marks without a model round trip. Four model trials verified both intermediate actions locally and checked the saved result with a fresh model turn. [Timing, fallback behavior and reproduction steps](GUIDANCE-LATENCY.md).

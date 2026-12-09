@@ -23,11 +23,13 @@ The clock starts before the page click or final field edit. `triggerToConfirmedO
 
 ## First marks during push-to-talk
 
-Enable **Settings → Cursor → Analyze while I speak** and arm screen guidance. This is optional because the signed-in provider can receive the display and partial speech before key release. See [privacy](PRIVACY.md). The shortcut and the Listening → Thinking sequence are unchanged.
+The earlier dashboard timing started at Send. It did not measure key release. For the voice path, use the release checks below. **Settings → Cursor** now shows the last measured release-to-visible-outline time on this Mac and whether the mark used local verification, a model request started during speech or a model check after release. This volatile reading samples native presentation. The stricter fixture also requires an active interaction lease.
 
-1. After the first meaningful words, the Mac privately captures the display under the pointer. It reads native controls, visible text and empty labelled fields. The held snapshot cannot draw, speak, advance the workflow or authorize clicks.
+Enable **Settings → Cursor → Analyze while I speak** and arm screen guidance with **Guide on** in notch Home after each launch. This is optional because the signed-in provider can receive the display and partial speech before key release. See [privacy](PRIVACY.md). The shortcut and the Listening → Thinking sequence are unchanged.
+
+1. After the first meaningful words, the Mac privately captures the display under the pointer. It reads native controls, visible text and empty labelled fields. Lead-in phrases such as “How do I create a new” can start local indexing without spending a speculative model request. The held snapshot cannot draw, speak, advance the workflow or authorize clicks.
 2. A stable request can start on the prepared model connection while speech continues. A 420 ms debounce (70 ms for a recognized trailing phrase) and a two-request limit avoid sending each recognition update. A trailing request for step-by-step presentation can keep the same inference alive.
-3. Release finishes recognition and requests a fresh frame. A unique literal control can use current Accessibility and visible text. A clear entry request can use a labelled blank field found during the hold. For that field the model can still prepare later steps if its proposed first field overlaps the confirmed one.
+3. Release finishes recognition and requests a fresh frame. The Mac reuses held text recognition only for identical image bytes and dimensions. It still checks fresh native controls. For supported creation and navigation requests it can use a unique visible action or a corroborated navigation row without waiting for a model response. It derives possible next labels from the requested object and checks each against a new image. Ambiguous, unsupported or indirect requests can still need inference. A unique literal control can use current Accessibility and visible text. A clear entry request can use a labelled blank field found during the hold. For that field the model can still prepare later steps if its proposed first field overlaps the confirmed one.
 4. Reusing model coordinates requires matching final intent, app, display, geometry, actionable controls, surrounding image and target pixels. Candidate IDs are resolved in the new frame. Ambiguity or a changed scene returns to ordinary guidance. The normal interaction checks still apply.
 5. Stop, disarming and replacement cancel pending work. Selected captures, active follow-ups, the review microphone and unarmed chat skip early analysis. No idle screenshot loop runs for this feature.
 
@@ -38,6 +40,14 @@ Two development runs on the disposable form reached the saved result. The explic
 ### Measuring from release
 
 Use the isolated form command below with `OPENCOMPANION_EARLY_VOICE_TEST=1` and `OPENCOMPANION_OWNED_WARM=1`. This exercises indirect wording with real model inference. Add `OPENCOMPANION_EARLY_EXACT_TEST=1` for an explicit field request with immediate release. Add `OPENCOMPANION_REQUIRE_EARLY=1` to fail a run over budget. Both use native narration, timed cumulative recognition callbacks, a fresh pinned form screenshot, an independent browser hit test and a final saved-state check. No personal desktop content is needed.
+
+For the dashboard add `OPENCOMPANION_OWNED_TABLE=1`, `OPENCOMPANION_EARLY_VOICE_TEST=1`, `OPENCOMPANION_REQUIRE_EARLY=1` and `OPENCOMPANION_REQUIRE_LOCAL=1`. The fixture supplies cumulative partial speech, releases 90 ms after the last partial and delivers the final transcript 130 ms later. It never waits for inference before releasing. Run these variants separately.
+
+- `OPENCOMPANION_TABLE_UNNAMED=1` asks without supplying a name and verifies the empty field.
+- `OPENCOMPANION_TABLE_DELAYED=1` keeps the old button visible for 420 ms after the click.
+- `OPENCOMPANION_TABLE_SILENT=1` also suppresses the delayed render notification.
+- `OPENCOMPANION_TABLE_MISSED_CLICK=1` omits the editor click events and supplies page thumbnails.
+- `OPENCOMPANION_TABLE_IMMEDIATE=1` acts as soon as the target is visible and armed.
 
 Read `releaseToConfirmedOutline` and `confirmationPath` together. The clock starts at the authored release edge and stops when both a complete native contour and an actionable interaction are observed. It includes the simulated recognition tail. Physical shortcut delivery, microphone recognition, full desktop acquisition and display scanout need a separate hardware check.
 

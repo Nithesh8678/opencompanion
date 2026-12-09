@@ -289,8 +289,9 @@ import SwiftUI
       .toggleStyle(.switch).controlSize(.small)
       .accessibilityIdentifier("companion.settings.cursor.screenGuidance")
       detail(
-        model.activeGuidanceStatus ?? "Guidance is inactive. Ordinary questions still support one-shot on-screen help."
+        model.activeGuidanceStatus ?? "Turn on Screen guidance after each launch for live steps and speech-time analysis. While off, screen help checks one request at a time."
       )
+      if let timing = model.lastVoiceMarkTiming { detail(timing) }
       rowDivider
       Toggle(isOn: $earlyVoiceGuidance) {
         VStack(alignment: .leading, spacing: 5) {

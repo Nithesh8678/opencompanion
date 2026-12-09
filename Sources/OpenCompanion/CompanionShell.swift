@@ -1290,6 +1290,26 @@ private struct CompanionShellView: View {
         .frame(width: 5, height: 5).padding(9).background(Color(white: 0.055), in: Circle())
         .accessibilityLabel(
           model.voiceShortcutAvailable ? "Voice shortcut ready" : "Voice shortcut needs setup")
+        Button {
+          if model.guidanceModeArmed || CursorCompanionPreferences.load().screenGuidanceEnabled {
+            model.setGuidanceModeArmed(!model.guidanceModeArmed)
+          } else {
+            navigate(.settings)
+          }
+        } label: {
+          Label(model.guidanceModeArmed ? "Guide on" : "Guide off", systemImage: "viewfinder")
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(model.guidanceModeArmed ? ShellPalette.mint : ShellPalette.secondary)
+            .padding(.horizontal, 11).frame(height: 30)
+            .background(Color(white: 0.07), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("companion.home.screenGuidance")
+        .accessibilityLabel("Screen guidance")
+        .accessibilityValue(model.guidanceModeArmed ? "On" : "Off")
+        .help(model.guidanceModeArmed
+          ? "Stop live screen guidance"
+          : "Arm live screen guidance for this session. With Analyze while I speak enabled, your provider can receive the screen and partial speech during Control + Option.")
         Spacer()
         Button {
           open("Connections")

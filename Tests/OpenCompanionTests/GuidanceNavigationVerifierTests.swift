@@ -109,6 +109,15 @@ struct GuidanceNavigationVerifierTests {
       landmarks: ["New album", "Create new album"])
     for variant in [Page.drawer, .unrelatedDrawer, .wrongLocation] {
       var drawer = try page(variant, at: 2)
+      // Report OCR differences separately from failures in drawer matching.
+      let index = await GuidanceNavigationVerifier.index(drawer)
+      let lines = try #require(index).lines
+      let recognized = lines.filter(\.confident).map(\.key)
+      #expect(recognized.filter { $0 == "name" }.count == 2, "Recognized \(recognized)")
+      #expect(recognized.contains("forest"), "Recognized \(recognized)")
+      if variant != .unrelatedDrawer {
+        #expect(recognized.contains("create a new album in team"), "Recognized \(recognized)")
+      }
       let pixelsAlone = await GuidanceNavigationVerifier.confirmed(
         previous: click, source: list, refreshed: drawer, step: step, goal: "Create Glacier")
       #expect(pixelsAlone == nil)
@@ -160,16 +169,18 @@ struct GuidanceNavigationVerifierTests {
     case .home: text("Overview", 300, 500)
     case .behindDrawer, .drawer, .unrelatedDrawer, .wrongLocation:
       // The original opener and a matching list column remain visible.
-      text("New album", 60, 500)
-      text("Name", 60, 420)
+      // Stagger the list and drawer baselines. Vision can combine horizontally
+      // aligned text across columns or split a long heading near the image edge.
+      text("New album", 60, 355)
+      text("Name", 60, 190)
       if page != .behindDrawer {
-        text(page == .unrelatedDrawer ? "Edit old album" : "Create a new album under public", 460, 520)
+        text(page == .unrelatedDrawer ? "Edit old album" : "Create a new album in Team", 460, 550)
         text("Name", 460, 445)
         NSColor.darkGray.setStroke()
         let box = NSBezierPath(rect: CGRect(x: 460, y: 336, width: 490, height: 84))
         box.lineWidth = 4
         box.stroke()
-        text("Existing title", 485, 359)
+        text("Forest", 502, 359)
       }
     case .editor, .correct, .incorrect:
       text("Edit details", 300, 510)

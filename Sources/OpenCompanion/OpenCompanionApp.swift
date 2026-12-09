@@ -873,6 +873,10 @@ import SwiftUI
     if model.replayedDrawingID == nil { unmountNotebookEditor() }
     if explanationOverlay == nil {
       explanationOverlay = ExplanationOverlay(model: model) { [weak self] in self?.model.stop() }
+      cursor?.lessonBoardFrames = { [weak self] in self?.explanationOverlay?.lessonFrames ?? [] }
+      explanationOverlay?.onWritingPoint = { [weak self] point, generation in
+        self?.cursor?.writeLesson(at: point, generation: generation)
+      }
       explanationOverlay?.onSceneFocusPoint = { [weak self] authority, point in
         _ = self?.cursor?.visitSceneNode(authority: authority, point: point)
       }

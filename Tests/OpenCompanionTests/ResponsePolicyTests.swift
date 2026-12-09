@@ -4,6 +4,26 @@ import Testing
 @testable import OpenCompanion
 
 struct ResponsePolicyTests {
+  @Test func canvasCountsChooseALessonWithoutForcingTheGeometry() {
+    for text in [
+      "Explain tides on three canvases", "Use two canvasses to explain fractions",
+      "Please teach me refraction across 2 or 3 separate canvases",
+    ] {
+      let result = policy(text)
+      #expect(result.route == .notebook)
+      #expect(result.requiredVisual == nil)
+      let prompt = ReasoningProvider.productionInstructions(for: result)
+      #expect(prompt.contains("specifies canvases, draw it"))
+      #expect(prompt.contains("one, two or three canvases"))
+      #expect(!prompt.contains("it is not mandatory"))
+    }
+    #expect(policy("Explain tides in 3D with two canvases").requiredVisual == .spatial3D)
+    #expect(policy("Explain tides without any canvases").route == .conversation)
+    #expect(policy("Explain tides on two canvases, text only").route == .conversation)
+    #expect(policy("What are canvases?").route == .conversation)
+    #expect(policy("Explain these canvases").route == .conversation)
+  }
+
   @Test func spokenFormatsSurviveTranscriptionAndFollowUps() {
     for text in [
       "Now show it in three D", "Generate a 3-D model of a rocket",

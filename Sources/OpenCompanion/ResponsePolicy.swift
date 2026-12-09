@@ -278,7 +278,8 @@ struct ResponsePolicy: Sendable, Equatable {
     var forbidsNotebook: Bool {
       let objects: Set<String> = [
         "diagram", "diagrams", "chart", "charts", "graph", "graphs", "drawing", "drawings",
-        "notebook", "canvas", "sketch", "sketches", "animation", "animations", "visuals",
+        "notebook", "canvas", "canvases", "canvasses", "sketch", "sketches", "animation",
+        "animations", "visuals",
         "model", "models", "scene", "scenes", "cutaway", "cutaways", "2d", "3d",
       ]
       for index in words.indices where words[index] == "no" || words[index] == "without" {
@@ -360,7 +361,28 @@ struct ResponsePolicy: Sendable, Equatable {
       return rest.isEmpty || ["of", "showing", "depicting", "that", "with", "for", "where", "illustrating", "to", "please"].contains(rest.first ?? "")
     }
 
+    /// Match a requested layout while leaving questions about canvases conversational.
+    /// The model may choose flat or spatial geometry unless the user specified a format.
+    private var requestsCanvasLayout: Bool {
+      let names: Set<String> = ["canvas", "canvases", "canvasses"]
+      guard contains(names), contains(["explain", "teach", "compare", "show", "illustrate"]),
+        requestLead || ["use", "compare"].contains(words.drop(while: { $0 == "please" }).first ?? "")
+      else { return false }
+      let modifiers: Set<String> = [
+        "a", "one", "two", "three", "1", "2", "3", "separate", "multiple", "different", "or",
+      ]
+      for index in words.indices where names.contains(words[index]) {
+        var start = index
+        while start > 0, modifiers.contains(words[start - 1]) { start -= 1 }
+        if start > 0, ["on", "in", "with", "across", "using", "use", "into"].contains(words[start - 1]) {
+          return true
+        }
+      }
+      return false
+    }
+
     var requestsVisual: Bool {
+      if requestsCanvasLayout { return true }
       guard requestLead else { return false }
       let direct: Set<String> = [
         "draw", "diagram", "sketch", "plot", "graph", "visualize", "visualise", "illustrate",
@@ -392,7 +414,7 @@ struct ResponsePolicy: Sendable, Equatable {
       let objects: Set<String> = [
         "diagram", "diagrams", "chart", "charts", "graph", "graphs", "plot", "plots", "flowchart",
         "sketch", "drawing", "illustration", "visualization", "visualisation", "notebook", "canvas",
-        "timeline", "animation",
+        "canvases", "canvasses", "timeline", "animation",
       ]
       return contains(objects)
         && contains(["create", "make", "build", "show", "design", "draw", "add", "generate", "render"])

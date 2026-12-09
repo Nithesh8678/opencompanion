@@ -56,6 +56,11 @@ import Testing
     }
     model.onExplanationFocusEnded = { overlay.endSceneFocus(context: $0) }
     cursor.sceneNodeVisitBounds = { [weak overlay] in overlay?.sceneNodeVisitBounds(authority: $0) }
+    cursor.onSceneNodeVisitEnded = { [weak overlay] authority, reason in
+      if reason == .hostBoundsUnavailable { overlay?.reconcileSceneFocus(authority: authority) }
+    }
+    cursor.lessonBoardFrames = { [weak overlay] in overlay?.lessonFrames ?? [] }
+    overlay.onWritingPoint = { [weak cursor] in cursor?.writeLesson(at: $0, generation: $1) }
     overlay.onSceneFocusPoint = { [weak cursor] in
       _ = cursor?.visitSceneNode(authority: $0, point: $1)
     }

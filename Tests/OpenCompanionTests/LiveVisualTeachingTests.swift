@@ -16,6 +16,7 @@ struct LiveVisualTeachingTests {
     let id: String
     let prompt: String
     let format: RequestedVisual
+    var canvases: Int? = nil
   }
 
   @Test func generatedLessonsReachVisibleParts() async throws {
@@ -35,6 +36,20 @@ struct LiveVisualTeachingTests {
       Example(
         id: "eclipse", prompt: "Show me why a solar eclipse casts two kinds of shadow in 3D.",
         format: .spatial3D),
+      Example(
+        id: "boards",
+        prompt:
+          "Explain a lever in 3D using three canvases. Draw the lever, write the principle on the second canvas and a worked numerical example on the third.",
+        format: .spatial3D, canvases: 3),
+      Example(
+        id: "pair",
+        prompt:
+          "Teach me refraction with a 2D diagram. Use two canvases, one for the drawing and one for key relationships.",
+        format: .diagram2D, canvases: 2),
+      Example(
+        id: "single",
+        prompt: "Explain the parts of a right triangle in one 2D diagram on a single canvas.",
+        format: .diagram2D, canvases: 1),
     ].filter {
       env["OPENCOMPANION_VISUAL_CASE"] == nil || env["OPENCOMPANION_VISUAL_CASE"] == $0.id
     }
@@ -96,6 +111,12 @@ struct LiveVisualTeachingTests {
     cursor.pointerMoved(to: CGPoint(x: screen.frame.midX, y: screen.frame.midY))
     model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
     model.onCursorCancelled = { cursor.cancel(generation: $0) }
+    var writingPoint: CGPoint?
+    cursor.lessonBoardFrames = { [weak overlay] in overlay?.lessonFrames ?? [] }
+    overlay.onWritingPoint = { [weak cursor] point, generation in
+      writingPoint = point
+      cursor?.writeLesson(at: point, generation: generation)
+    }
     model.onSceneReady = { [weak model] in
       if let doc = model?.explanationDisplayDocument { overlay.show(document: doc, on: screen) }
     }
@@ -154,7 +175,26 @@ struct LiveVisualTeachingTests {
         report.labels = doc.nodes.filter { $0.kind == .text }.map(\.text)
         report.nodeCount = doc.nodes.count
       }
-      let finished = !model.busy && !model.presentingExplanation
+      let prefixes = overlay.boards.visiblePrefixes
+      if prefixes != report.notes {
+        report.prefixChanges += 1
+        report.notes = prefixes
+      }
+      if let point = writingPoint,
+        let window = NSApp.windows.first(where: {
+          $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.cursor"
+        }), let view = window.contentView as? CursorCompanionView, let tip = view.submittedBodyTip
+      {
+        let actual = window.convertPoint(toScreen: view.convert(tip, to: nil))
+        if hypot(actual.x - point.x, actual.y - point.y) < 12 {
+          if overlay.boards.isWriting {
+            report.boardContacts += 1
+          } else {
+            report.labelContacts += 1
+          }
+        }
+      }
+      let finished = !model.busy && !model.presentingExplanation && !overlay.isWriting
       let expired = report.elapsedSeconds >= 300
       if expired { report.failure = "Timed out after five minutes." }
       let canvas =
@@ -190,6 +230,21 @@ struct LiveVisualTeachingTests {
       }
       if finished || expired { break }
     } while true
+    let frames = overlay.lessonFrames
+    for (index, frame) in frames.enumerated() {
+      #expect(screen.visibleFrame.contains(frame))
+      #expect(!frames.dropFirst(index + 1).contains(where: { $0.intersects(frame) }))
+    }
+    for (index, bitmap) in overlay.boards.snapshots().enumerated() {
+      let png = try #require(bitmap.representation(using: .png, properties: [:]))
+      try png.write(to: root.appendingPathComponent("board-\(index + 1).png"))
+    }
+    if let count = example.canvases { #expect(frames.count == count) }
+    if frames.count > 1 {
+      #expect(report.prefixChanges > 5)
+      #expect(report.boardContacts > 5)
+    }
+    #expect(report.labelContacts > 1)
     #expect(report.failure == nil, "\(example.id): \(report.failure ?? "")")
     #expect(!report.model.isEmpty, "The prompt must actually reach Codex.")
     let document = try #require(model.scene)
@@ -252,6 +307,10 @@ struct LiveVisualTeachingTests {
     var nodeCount = 0
     var speechRanges = 0
     var attempts = 0
+    var prefixChanges = 0
+    var boardContacts = 0
+    var labelContacts = 0
+    var notes: [String] = []
     var labels: [String] = []
     var narration: [String] = []
     var requested: [String] = []

@@ -219,6 +219,54 @@ import Testing
     #expect(fixture.utterances.isEmpty)
   }
 
+  @Test func nativeFinishKeepsItsFocusUntilWritingSettlesAndStopCancelsTheWait() async throws {
+    let fixture = Fixture()
+    let model = fixture.model
+    defer { model.stop() }
+    var pending = true
+    model.lessonWritingPending = { pending }
+    var finished: [VoiceNarrationContext] = []
+    model.onNarrationCaptionFinished = { finished.append($0) }
+    try fixture.accept(1, narration: "First public block.")
+    let first = try #require(model.explanationPresentation)
+    try fixture.accept(2, narration: "Second public block.")
+    model.acknowledgeExplanationRenderSubmitted(first)
+    let queued = try #require(fixture.updates.first)
+    fixture.deliver(.started, index: 0, token: queued.token)
+    fixture.deliver(.finished, index: 0, token: queued.token)
+    #expect(finished.isEmpty && model.explanationPresentation == first)
+    pending = false
+    model.lessonPenReleased(queued.context)
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(finished.isEmpty && model.explanationPresentation == first)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while finished.isEmpty && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(finished == [queued.context])
+    let second = try #require(model.explanationPresentation)
+    try #require(second.beatID != first.beatID)
+    pending = true
+    model.acknowledgeExplanationRenderSubmitted(second)
+    let next = try #require(fixture.updates.last { $0.kind == .enqueued })
+    fixture.deliver(.started, index: 1, token: next.token)
+    fixture.deliver(.finished, index: 1, token: next.token)
+    model.stop()
+    pending = false
+    try await Task.sleep(for: .milliseconds(600))
+    #expect(finished == [queued.context])
+  }
+
+  @Test func stalledWritingHasABoundedDeadline() {
+    let model = AppModel(acceptanceMode: true)
+    defer { model.stop() }
+    let context = VoiceNarrationContext(generation: model.taskGeneration, narrationID: UUID())
+    model.lessonWritingPending = { true }
+    #expect(model.holdLessonCompletion(context, at: 1))
+    #expect(model.holdLessonCompletion(context, at: 20))
+    #expect(!model.holdLessonCompletion(context, at: 25))
+  }
+
   @Test func canonicalTransactionsCanAdvanceWhileNativePresentationWaitsForSpeech() throws {
     let fixture = Fixture()
     let model = fixture.model

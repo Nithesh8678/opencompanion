@@ -282,7 +282,17 @@ struct ResponseInputPlan: Sendable {
   }
   private var teachingLanding: (task: Task<Void, Never>, latestEnd: Int)?
   private var unspokenPresentationID: UUID?
-  private var currentExplanationNarration: (context: VoiceNarrationContext, text: String)?
+  var lessonWritingPending: () -> Bool = { false }
+  private var lessonCompletionTask: Task<Void, Never>?
+  private var lessonHold: (owner: VoiceNarrationContext, deadline: TimeInterval, settle: TimeInterval)?
+  private var currentExplanationNarration: (context: VoiceNarrationContext, text: String)? {
+    didSet {
+      guard oldValue?.context != currentExplanationNarration?.context else { return }
+      lessonCompletionTask?.cancel()
+      lessonCompletionTask = nil
+      lessonHold = nil
+    }
+  }
   private var explanationRenderWait: Task<Void, Never>?
   private var explanationRenderWaitID: UUID?
   var explanationDisplayDocument: SceneDocument? { explanationPresentation?.document ?? scene }
@@ -2236,6 +2246,24 @@ struct ResponseInputPlan: Sendable {
       if !outputSceneIncludesExistingNotebook, let base = unit.baseDocumentRevision, base != 0 {
         throw ProviderError.message("A new notebook must start at document revision zero.")
       }
+      let note = explanationPlaybackEnabled ? explanationPlayback.nextNote(unit.note) : nil
+      let spoken = unit.narration?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let lessonNarration = spoken?.isEmpty == false ? unit.narration : note?.text
+      if unit.isNoteOnly {
+        // A writing beat shares the current revision and gets a distinct render
+        // acknowledgement. Never attach notes to a stale or invisible notebook.
+        guard explanationPlaybackEnabled, committedSceneForTurn, let document = scene,
+          ExplanationPlayback.hasRenderableContent(document), let note
+        else { return }
+        let line = ChatLine(role: "assistant", text: lessonNarration ?? note.text)
+        try explanationPlayback.enqueue(
+          document: document, narration: line.text, focusID: unit.focusID, note: note)
+        guard self.generation == generation else { throw CancellationError() }
+        drawingRecording?.appendNote(note, narration: line, focusID: unit.focusID)
+        messages.append(line)
+        record("visual.note.accepted")
+        return
+      }
       let accepted = try ProviderSceneBoundary.admit(
         responsePolicy.includesExistingNotebook ? unit : ProviderSceneBoundary.newIllustration(unit),
         to: outputSceneIncludesExistingNotebook
@@ -2248,7 +2276,7 @@ struct ResponseInputPlan: Sendable {
       }
       if explanationPlaybackEnabled {
         try explanationPlayback.checkCapacity(
-          document: document, narration: unit.narration, focusID: unit.focusID)
+          document: document, narration: lessonNarration, focusID: unit.focusID)
       }
       if responsePolicy.requiredVisual == .diagram2D,
         document.nodes.contains(where: { $0.spatial3D != nil || $0.kind == .mesh })
@@ -2269,7 +2297,7 @@ struct ResponseInputPlan: Sendable {
         // Saving and revision checks always use the canonical document. Only
         // the native floating surface consumes these ordered snapshots.
         try explanationPlayback.enqueue(
-          document: document, narration: unit.narration, focusID: unit.focusID)
+          document: document, narration: lessonNarration, focusID: unit.focusID, note: note)
       } else {
         explanationPresentation = nil
         if !scenePresentedForTurn {
@@ -2278,11 +2306,12 @@ struct ResponseInputPlan: Sendable {
         }
       }
       guard self.generation == generation else { throw CancellationError() }
-      let narration = unit.narration.flatMap {
+      let narration = lessonNarration.flatMap {
         $0.isEmpty ? nil : ChatLine(role: "assistant", text: $0)
       }
       drawingRecording?.appendScene(
-        document, transaction: accepted.transaction, narration: narration, focusID: unit.focusID)
+        document, transaction: accepted.transaction, narration: narration, focusID: unit.focusID,
+        note: note)
       if let narration {
         messages.append(narration)
         if !explanationPlaybackEnabled { speakNarration(narration.text) }
@@ -2523,7 +2552,7 @@ struct ResponseInputPlan: Sendable {
         for beat in beats {
           guard self.generation == current, self.replayedDrawingID == messageID else { return }
           try self.explanationPlayback.enqueue(
-            document: beat.document, narration: beat.narration, focusID: beat.focusID)
+            document: beat.document, narration: beat.narration, focusID: beat.focusID, note: beat.note)
         }
       } catch {
         guard let self, self.generation == current else { return }
@@ -2621,7 +2650,7 @@ struct ResponseInputPlan: Sendable {
     // revision. Never enqueue another render or restart speech for this movement.
     onExplanationFocusStarted?(context, ExplanationPresentation(
       beatID: context.narrationID, generation: context.generation,
-      document: presentation.document, focusID: focusID))
+      document: presentation.document, focusID: focusID, notes: presentation.notes))
   }
 
   /// Reserve just the actual flight plus a short moment of contact. Speech
@@ -2685,8 +2714,7 @@ struct ResponseInputPlan: Sendable {
     switch update.kind {
     case .finished:
       record("explanation.narration.engineFinished")
-      onNarrationCaptionFinished?(update.context)
-      completeExplanationCaption(context: update.context)
+      finishSpokenLesson(update.context)
     case .cancelled:
       // Host Stop already revoked the context. An unexpected engine cancellation
       // has a visible, paced fallback rather than silently skipping the beat.
@@ -2697,6 +2725,62 @@ struct ResponseInputPlan: Sendable {
       record("explanation.narration.wordProgress")
     case .enqueued: break
     }
+  }
+
+  /// Keep the focus lease through the 200 ms return flight and a short contact.
+  /// A stalled board cannot block the remainder of a lesson indefinitely.
+  func holdLessonCompletion(
+    _ context: VoiceNarrationContext, at now: TimeInterval, writing: Bool = false
+  ) -> Bool {
+    guard context.generation == generation,
+      currentExplanationNarration == nil || currentExplanationNarration?.context == context
+    else { return false }
+    if lessonHold?.owner != context { lessonHold = nil }
+    if writing || lessonWritingPending() {
+      let deadline = min(lessonHold?.deadline ?? .infinity, now + 24)
+      lessonHold = (context, deadline, now + 0.50)
+    }
+    guard let hold = lessonHold else { return false }
+    return now < hold.deadline && now < hold.settle
+  }
+
+  func lessonPenReleased(_ context: VoiceNarrationContext) {
+    guard context.generation == generation, currentExplanationNarration?.context == context else {
+      return
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    lessonHold = (context, lessonHold?.deadline ?? .infinity, now + 0.50)
+  }
+
+  private func finishSpokenLesson(_ context: VoiceNarrationContext) {
+    guard explanationPlaybackEnabled, context.generation == generation,
+      currentExplanationNarration?.context == context, scene == explanationCanonicalTip
+    else { return }
+    if !holdLessonCompletion(context, at: ProcessInfo.processInfo.systemUptime) {
+      releaseSpokenLesson(context)
+      return
+    }
+    guard lessonCompletionTask == nil else { return }
+    lessonCompletionTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+        guard !Task.isCancelled, let self, self.currentExplanationNarration?.context == context
+        else { return }
+        if !self.holdLessonCompletion(context, at: ProcessInfo.processInfo.systemUptime) {
+          self.lessonCompletionTask = nil
+          self.releaseSpokenLesson(context)
+          return
+        }
+      }
+    }
+  }
+
+  private func releaseSpokenLesson(_ context: VoiceNarrationContext) {
+    guard explanationPlaybackEnabled, context.generation == generation,
+      currentExplanationNarration?.context == context, scene == explanationCanonicalTip
+    else { return }
+    onNarrationCaptionFinished?(context)
+    completeExplanationCaption(context: context)
   }
 
   func completeExplanationCaption(context: VoiceNarrationContext) {

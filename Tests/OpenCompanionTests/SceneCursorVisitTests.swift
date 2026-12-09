@@ -230,6 +230,31 @@ struct SceneCursorVisitTests {
     }
   }
 
+  @Test func writingParksSpeechClearOfBothBoardsAsThePenMoves() {
+    let display = CGRect(x: -1_200, y: 0, width: 1_200, height: 800)
+    let scene = CGRect(x: -450, y: 20, width: 420, height: 450)
+    let pages = [
+      CGRect(x: -780, y: 20, width: 310, height: 210),
+      CGRect(x: -780, y: 250, width: 310, height: 220),
+    ]
+    var previous: CGRect?
+    for page in pages {
+      let center = CGPoint(x: page.midX, y: page.midY)
+      let initial = CursorCompanionLayout.placement(
+        anchor: center, bubbleSize: CGSize(width: 270, height: 52),
+        display: display, visible: display)
+      let parked = SceneCursorVisit.avoidingScene(
+        initial, bounds: scene, display: display, visible: display, boards: pages, writing: true)
+      let caption = globalBubble(parked)
+      #expect(display.contains(caption) && !caption.isEmpty)
+      #expect(!scene.intersects(caption))
+      #expect(!pages.contains { $0.intersects(caption) })
+      #expect(bodyCenter(parked) == center)
+      if let previous { #expect(caption == previous) }
+      previous = caption
+    }
+  }
+
   @Test func nearPanelEdgeCanUseOutsideSpaceWhileKeepingCaptionCloseAndTipExact() {
     let display = CGRect(x: -1_000, y: -500, width: 1_600, height: 1_000)
     let scene = CGRect(x: -600, y: -250, width: 620, height: 420)

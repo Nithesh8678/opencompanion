@@ -251,6 +251,26 @@ struct SceneCanvas: NSViewRepresentable {
   private var displayAccumulatedDelta = 0.0
   private var lastObservedDisplayCallback: Double?
   private var labelReveal = SpatialLabelReveal()
+  private(set) var lessonWriter: LessonLabelWriter?
+
+  func enableLessonWriting(paused: @escaping () -> Bool, point: @escaping (CGPoint?) -> Void) {
+    let writer = LessonLabelWriter()
+    writer.paused = paused
+    writer.finished = { point(nil) }
+    writer.draw = { [weak self] id, prefix in
+      guard let self, let text = self.nodeLayers[id] as? CATextLayer else { return }
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      text.string = prefix
+      CATransaction.commit()
+      guard !self.shouldReduceMotion, !text.isHidden, text.opacity > 0, let root = self.layer,
+        let window = self.window, window.isVisible else { return }
+      let local = text.convert(LessonLabelWriter.tip(in: text, prefix: prefix), to: root)
+      guard self.bounds.contains(local) else { return }
+      point(window.convertPoint(toScreen: self.convert(local, to: nil)))
+    }
+    lessonWriter = writer
+  }
   private var labelGeneration: UInt64 = 0
   private var lastDisplayTime: Double?
   private var clock: AnimationClock?
@@ -276,6 +296,7 @@ struct SceneCanvas: NSViewRepresentable {
   var presentation: CanvasPresentation = .editor {
     didSet {
       guard presentation != oldValue else { return }
+      lessonWriter?.reset()
       clearSceneFocus()
       cancelOverlayCameraInteraction()
       overlayCameraArmed = false
@@ -604,6 +625,7 @@ struct SceneCanvas: NSViewRepresentable {
     if self.document.id != document.id
       || presentationGeneration.map({ $0 != labelGeneration }) == true
     {
+      lessonWriter?.reset()
       clearSceneFocus()
       cancelOverlayCameraInteraction()
       overlayCameraArmed = false
@@ -621,6 +643,8 @@ struct SceneCanvas: NSViewRepresentable {
     if let presentationGeneration { labelGeneration = presentationGeneration }
     reconcileLabelReveal()
     let nodes = poses.map(\.node)
+    lessonWriter?.reconcile(nodes.filter { $0.kind == .text }.map { ($0.id, $0.text) },
+      animated: !shouldReduceMotion)
     let ids = Set(nodes.map(\.id))
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -684,7 +708,7 @@ struct SceneCanvas: NSViewRepresentable {
             x: node.scaleX, y: node.scaleY))
         target.opacity = Float(node.opacity)
         if let textLayer = target as? CATextLayer {
-          if !anchored, originals[node.id]?.text != node.text { textLayer.string = node.text }
+          if !anchored { textLayer.string = lessonWriter?.visible(node.id) ?? node.text }
           if !anchored {
             textLayer.font = NSFont.systemFont(
               ofSize: max(10, node.fontSize), weight: node.fontSize >= 24 ? .semibold : .regular)
@@ -1235,7 +1259,7 @@ struct SceneCanvas: NSViewRepresentable {
       }
       let visibleText =
         presentation == .passiveOverlay
-        ? labelReveal.visibleText(id: source.id) ?? "" : source.text
+        ? lessonWriter?.visible(source.id) ?? labelReveal.visibleText(id: source.id) ?? "" : source.text
       if text.string as? String != visibleText { text.string = visibleText }
       // Label glyphs remain legible in a compact stage rather than shrinking
       // with the document. Measurements stay cached by the effective font size.
@@ -1928,7 +1952,7 @@ struct SceneCanvas: NSViewRepresentable {
 
   private func reconcileLabelReveal() {
     displayReconcileCount = min(1_000_000, displayReconcileCount + 1)
-    guard presentation == .passiveOverlay else {
+    guard presentation == .passiveOverlay, lessonWriter == nil else {
       labelReveal.reset()
       return
     }

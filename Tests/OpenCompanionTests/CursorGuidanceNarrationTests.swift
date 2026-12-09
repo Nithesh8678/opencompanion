@@ -21,6 +21,81 @@ import Testing
     #expect(receipt?["frontmostUnchanged"] == nil)
   }
 
+  @Test func writingBorrowsTheCursorAndReturnsToTheLatestScenePoint() throws {
+    let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
+    let display = CGRect(x: -1_200, y: 0, width: 1_200, height: 800)
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    let document = SceneDocument(
+      id: "lesson", nodes: [
+        SceneNode(id: "part", kind: .rectangle, width: 40, height: 30, fill: "#55BBEE")
+      ])
+    model.scene = document
+    model.busy = true
+    let generation = model.taskGeneration
+    let authority = try SceneFocusAuthority.make(
+      presentationLease: UUID(), generation: generation, beatID: UUID(),
+      document: document, focusID: "part")
+    cursor.sceneNodeVisitBounds = { _ in display }
+    cursor.setReduceMotionForAcceptance(true)
+    cursor.beginResponse(generation: generation)
+    let started = cursor.visitSceneNode(authority: authority, point: CGPoint(x: -300, y: 200))
+    #expect(started)
+    let tip = CGPoint(x: -700, y: 350)
+    cursor.writeLesson(at: tip, generation: generation)
+    let writing = cursor.snapshot
+    #expect(writing.bodyCenter.x > tip.x && writing.bodyCenter.x < tip.x + 9)
+    #expect(writing.bodyCenter.y < tip.y && writing.bodyCenter.y > tip.y - 9)
+    #expect(writing.ignoresMouseEvents && !writing.canBecomeKey)
+    cursor.writeLesson(at: nil, generation: generation &+ 1)
+    cursor.writeLesson(at: CGPoint(x: CGFloat.nan, y: 20), generation: generation)
+    let latest = CGPoint(x: -250, y: 450)
+    let updated = cursor.updateSceneNodeVisit(authority: authority, point: latest)
+    #expect(updated)
+    #expect(cursor.snapshot.bodyCenter == writing.bodyCenter)
+    cursor.writeLesson(at: nil, generation: generation)
+    #expect(cursor.snapshot.bodyCenter == SceneCursorVisit.bodyCenter(for: latest))
+    cursor.writeLesson(at: tip, generation: generation)
+    cursor.cancel(generation: generation)
+    cursor.writeLesson(at: tip, generation: generation)
+    #expect(cursor.snapshot.following && cursor.snapshot.generation == nil)
+  }
+
+  @Test func silentCaptionWaitsForWritingAndReturnContact() async throws {
+    let model = AppModel(acceptanceMode: true)
+    let display = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    model.busy = true
+    var writing = true
+    model.lessonWritingPending = { writing }
+    let context = VoiceNarrationContext(generation: model.taskGeneration, narrationID: UUID())
+    var completed: [VoiceNarrationContext] = []
+    cursor.onNarrationCaptionCompleted = { completed.append($0) }
+    cursor.setReduceMotionForAcceptance(true)
+    cursor.beginResponse(generation: context.generation)
+    let accepted = cursor.beginNarration(text: "Light", context: context, nativeSpeech: false)
+    #expect(accepted)
+    try await Task.sleep(for: .milliseconds(180))
+    #expect(cursor.snapshot.text == "Light" && completed.isEmpty)
+    writing = false
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(completed.isEmpty)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while completed.isEmpty && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(completed == [context])
+  }
+
   @Test func silentTeachingReportsCumulativeUTF16AndAllowsSynchronousCancellation() async throws {
     let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
     let display = CGRect(x: 0, y: 0, width: 800, height: 600)

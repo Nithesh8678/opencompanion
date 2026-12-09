@@ -32,6 +32,63 @@ import Testing
     try #require(model.error == nil)
   }
 
+  @Test func legacyReplayWithoutNoteFieldsStillDecodes() async throws {
+    let question = UUID()
+    let answer = UUID()
+    let document = try ProviderSceneBoundary.applying(
+      decode(first), to: SceneDocument(), baseRevision: 0)
+    let snapshot = try JSONSerialization.jsonObject(with: JSONEncoder().encode(document))
+    let payload: [String: Any] = [
+      "questionID": question.uuidString, "answerID": answer.uuidString,
+      "steps": [["first": ["_0": snapshot, "focusID": "box", "narration": "Rectangle."]]],
+    ]
+    let bytes = try JSONSerialization.data(withJSONObject: payload)
+    let beats = try await DrawingReplay.playback(bytes, questionID: question, answerID: answer)
+    #expect(beats.count == 1)
+    #expect(beats.first?.document == document)
+    #expect(beats.first?.note == nil)
+  }
+
+  @Test func writingOnlyBeatsReuseGeometryAndReplayInTeachingOrder() async throws {
+    let model = AppModel(
+      acceptanceMode: true,
+      responseStream: { _, emit, _ in
+        let writing = try decode(
+          #"{"type":"scene","note":{"slot":1,"title":"Area","text":"Width × height"},"focusID":"box"}"#)
+        try await emit(writing)  // No current illustration yet.
+        try await emit(try decode(first))
+        try await emit(writing)
+        try await emit(writing)  // Duplicate.
+        var next = try decode(second)
+        next.note = LessonNote(slot: 2, title: "Contrast", text: "A circle has no corners")
+        try await emit(next)
+      })
+    defer { model.stop() }
+    model.configuration.speechEnabled = false
+    var frames: [ExplanationPresentation] = []
+    model.onExplanationPresentationChanged = { [weak model] frame in
+      frames.append(frame)
+      model?.acknowledgeExplanationRenderSubmitted(frame)
+    }
+    model.onNarrationCaptionStarted = { _, _, _ in false }
+    try await send("Draw a 2D diagram of two shapes", to: model)
+    try await waitFor { !model.presentingExplanation }
+    let expected = frames
+    try #require(expected.count == 3)
+    #expect(expected.map { $0.notes.map(\.slot) } == [[], [1], [1, 2]])
+    #expect(expected[0].document == expected[1].document)
+    #expect(expected[1].beatID != expected[0].beatID)
+    #expect(expected[2].document.revision == expected[1].document.revision + 1)
+    #expect(model.messages.contains { $0.text == "Width × height" })
+    let answer = try #require(model.messages.last)
+    try #require(answer.drawing != nil)
+    frames = []
+    await model.replayDrawing(messageID: answer.id)?.value
+    try await waitFor { !model.presentingExplanation }
+    #expect(frames.map(\.notes) == expected.map(\.notes))
+    #expect(frames.map(\.document) == expected.map(\.document))
+  }
+
   @Test func eachAnswerReplaysItsOwnStepsAndNeverSendsHistoryAttachments() async throws {
     var inputs: [ReasoningTurnInput] = []
     let model = AppModel(

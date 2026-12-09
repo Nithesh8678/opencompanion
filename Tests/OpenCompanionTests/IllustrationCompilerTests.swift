@@ -181,9 +181,17 @@ struct IllustrationCompilerTests {
       #expect(doc.nodes.contains { $0.id == unit.focusID && $0.kind == .mesh })
     }
     for policy in [
+      ResponsePolicy(route: .notebook, includesExistingNotebook: false, requiredVisual: .diagram2D),
+      ResponsePolicy(route: .notebook, includesExistingNotebook: false, requiredVisual: .spatial3D),
+      ResponsePolicy(route: .notebook, includesExistingNotebook: false),
+    ] {
+      let instructions = ReasoningProvider.productionInstructions(for: policy)
+      #expect(instructions.contains("one, two or three canvases"))
+      #expect(instructions.contains(#""note":{"slot":1"#))
+    }
+    for policy in [
       ResponsePolicy(route: .notebook, includesExistingNotebook: true),
       ResponsePolicy(route: .screenGuidance, includesExistingNotebook: false),
-      ResponsePolicy(route: .notebook, includesExistingNotebook: false, requiredVisual: .diagram2D),
     ] {
       #expect(
         ReasoningProvider.productionInstructions(for: policy)

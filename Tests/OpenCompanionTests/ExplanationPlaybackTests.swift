@@ -5,6 +5,40 @@ import Testing
 @testable import OpenCompanion
 
 @MainActor struct ExplanationPlaybackTests {
+  @Test func writingCuesAreBoundedAndKeepTheFirstHeading() throws {
+    let cue = LessonNote(slot: 1, title: "   First\n idea ", text: "  A\t→ B ")
+    let first = try #require(cue.admitted(after: []))
+    #expect(first == LessonNote(slot: 1, title: "First idea", text: "A → B"))
+    #expect(cue.admitted(after: [first]) == nil)
+    let long = LessonNote(slot: 1, title: "Changed", text: String(repeating: "🌕", count: 65))
+    let second = try #require(long.admitted(after: [first]))
+    #expect(second.title == first.title && second.text.count == 64 && second.text.last == "…")
+    let third = LessonNote(slot: 1, title: first.title, text: "Third")
+    let full = [first, second, third]
+    #expect(LessonNote(slot: 1, title: "A", text: "Fourth").admitted(after: full) == nil)
+    #expect(LessonNote(slot: 2, title: "B", text: "Fourth").admitted(after: full) != nil)
+    #expect(LessonNote(slot: 3, title: "C", text: "Fifth").admitted(after: full) == nil)
+    #expect(LessonNote(slot: 2, title: "B", text: " ").admitted(after: full) == nil)
+  }
+
+  @Test func queuedWritingWaitsForItsOwnBeatAndResetsBetweenLessons() throws {
+    let playback = ExplanationPlayback()
+    playback.begin(generation: 1)
+    let diagram = document(revision: 1)
+    let one = LessonNote(slot: 1, title: "Cause", text: "Light bends")
+    let two = LessonNote(slot: 2, title: "Effect", text: "Image shifts")
+    try playback.enqueue(document: diagram, narration: nil, note: one)
+    try playback.enqueue(document: diagram, narration: nil, note: two)
+    let first = try #require(playback.currentPresentation)
+    #expect(first.notes == [one])
+    #expect(ack(first, playback))
+    #expect(!ack(first, playback))
+    #expect(playback.currentPresentation?.notes == [one, two])
+    playback.begin(generation: 2)
+    try playback.enqueue(document: diagram, narration: nil)
+    #expect(playback.currentPresentation?.notes == [])
+  }
+
   @Test func immutableSnapshotsWaitForRenderAndExplicitNarrationCompletion() throws {
     let playback = ExplanationPlayback()
     var presentations: [ExplanationPresentation] = []

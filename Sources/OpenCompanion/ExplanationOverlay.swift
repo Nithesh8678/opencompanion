@@ -55,6 +55,41 @@ enum ExplanationOverlayLayout {
   private var visualPanel: AnnotationPanel?
   private var clearPanel: AnnotationPanel?
   private var canvas: RetainedCanvasView?
+  let boards = LessonBoards()
+  var onWritingPoint: ((CGPoint?, UInt64) -> Void)?
+  private var writingGeneration: UInt64?
+  var lessonFrames: [CGRect] { [visualPanel?.frame].compactMap { $0 } + boards.frames }
+  private var writingBeat: UUID?
+  private var submittedNotes: [LessonNote] = []
+  private var landingDelay: Task<Void, Never>?
+  var isWriting: Bool {
+    guard let model, writingGeneration == model.taskGeneration else { return false }
+    return boards.isWriting || canvas?.lessonWriter?.isWriting == true
+      || (model.explanationPresentation?.notes ?? []) != submittedNotes
+  }
+
+  /// Give the pointer time to reach a newly narrated part before borrowing it
+  /// for lettering. Speech starts immediately and the illustration stays live.
+  private func prepareWriting(_ frame: ExplanationPresentation) {
+    guard writingBeat != frame.beatID else { return }
+    writingBeat = frame.beatID
+    landingDelay?.cancel()
+    landingDelay = nil
+    guard frame.focusID != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      frame.notes != submittedNotes || canvas?.lessonWriter?.isWriting == true
+    else { return }
+    landingDelay = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .milliseconds(760)) } catch { return }
+      guard let self, self.writingBeat == frame.beatID else { return }
+      self.landingDelay = nil
+      self.scheduleRefresh()
+    }
+  }
+
+  private func write(_ point: CGPoint?) {
+    guard let generation = writingGeneration, generation == model?.taskGeneration else { return }
+    onWritingPoint?(point, generation)
+  }
   private var orbitController: ExplanationOrbitController?
   private var orbitHint: NSTextField?
   private var titleLabel: NSTextField?
@@ -152,6 +187,17 @@ enum ExplanationOverlayLayout {
     else { return }
     let view = RetainedCanvasView(frame: CGRect(origin: .zero, size: frames.stage.size))
     view.presentation = .passiveOverlay
+    writingGeneration = model?.taskGeneration
+    model?.lessonWritingPending = { [weak self] in self?.isWriting == true }
+    boards.onWritingPoint = { [weak self] point in self?.write(point) }
+    view.enableLessonWriting(paused: { [weak self] in
+      self?.boards.isWriting == true || self?.landingDelay != nil
+    }) {
+      [weak self] point in
+      guard let self, self.presentationLease == lease else { return }
+      self.write(point)
+      if point == nil { self.scheduleRefresh() }
+    }
     let visual = Self.makeVisualPanel(frame: frames.stage, canvas: view)
     let clear = Self.makeClearPanel(frame: frames.clear) { [weak self] in
       self?.clearPresentation(lease: lease, documentID: document.id)
@@ -212,6 +258,15 @@ enum ExplanationOverlayLayout {
   }
 
   func dismiss() {
+    landingDelay?.cancel()
+    landingDelay = nil
+    writingBeat = nil
+    submittedNotes = []
+    canvas?.lessonWriter?.reset()
+    boards.onWritingPoint = nil
+    boards.dismiss()
+    if let writingGeneration { onWritingPoint?(nil, writingGeneration) }
+    writingGeneration = nil
     endSceneFocus()
     cancelFocusReconciliation()
     orbitController?.shutdown()
@@ -464,6 +519,16 @@ enum ExplanationOverlayLayout {
     if submitted, visualPanel?.isVisible == true, let presentation = model.explanationPresentation,
       presentation.document == document
     {
+      if presentation.generation == writingGeneration, presentation.generation == model.taskGeneration {
+        prepareWriting(presentation)
+        if landingDelay == nil, canvas.lessonWriter?.isWriting != true,
+          let panel = visualPanel, let screen = panel.screen
+        {
+          submittedNotes = presentation.notes
+          boards.present(presentation.notes, beside: panel.frame, visibleFrame: screen.visibleFrame,
+            animated: true)
+        }
+      }
       model.acknowledgeExplanationRenderSubmitted(presentation)
     }
   }

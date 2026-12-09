@@ -7,6 +7,7 @@ struct ExplanationPresentation: Equatable, Sendable {
   let generation: UInt64
   let document: SceneDocument
   var focusID: String? = nil
+  var notes: [LessonNote] = []
 }
 
 enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
@@ -46,12 +47,14 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
     let narration: String?
     let context: VoiceNarrationContext?
     let focusID: String?
+    let notes: [LessonNote]
   }
   private enum Phase { case queued, awaitingRender, readyForNarration, awaitingNarration }
 
   private var owner: Owner?
   private var watermark: UInt64?
   private var beats: [Beat] = []
+  private var admittedNotes: [LessonNote] = []
   private var phase = Phase.queued
   private var draining = false
   private var reportedActivity = false
@@ -78,6 +81,7 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
     owner = Owner(generation: generation, id: UUID())
     beats.removeAll(keepingCapacity: true)
     phase = .queued
+    admittedNotes = []
     currentPresentation = nil
     notifyActivity()
   }
@@ -86,6 +90,7 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
     owner = nil
     beats.removeAll(keepingCapacity: true)
     phase = .queued
+    admittedNotes = []
     currentPresentation = nil
     notifyActivity()
   }
@@ -117,18 +122,27 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
     }
   }
 
-  func enqueue(document: SceneDocument?, narration: String?, focusID: String? = nil) throws {
+  /// Admission may run several beats ahead of speech. Freeze the cumulative
+  /// notes on each beat so a later point cannot leak into an earlier frame.
+  func nextNote(_ proposed: LessonNote?) -> LessonNote? {
+    proposed?.admitted(after: admittedNotes)
+  }
+
+  func enqueue(
+    document: SceneDocument?, narration: String?, focusID: String? = nil, note: LessonNote? = nil
+  ) throws {
     try checkCapacity(document: document, narration: narration, focusID: focusID)
     guard let owner else { throw ExplanationPlaybackError.inactive }
     let text = try checkedNarration(narration)
     guard document != nil || text != nil else { return }
+    if document != nil, let note = nextNote(note) { admittedNotes.append(note) }
     let id = UUID()
     beats.append(
       Beat(
         id: id, document: document, narration: text,
         context: text.map { _ in
           VoiceNarrationContext(generation: owner.generation, narrationID: id)
-        }, focusID: focusID))
+        }, focusID: focusID, notes: admittedNotes))
     notifyActivity()
     drain()
   }
@@ -209,10 +223,12 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
         if let document = beat.document {
           // Compare against the last presented snapshot, never a newer queued
           // revision. An explicit, admission-checked focus always takes priority.
-          let focus = beat.focusID
+          let focus =
+            beat.focusID
             ?? SceneFocus.introducedPart(in: document, after: currentPresentation?.document)
           let presentation = ExplanationPresentation(
-            beatID: beat.id, generation: owner.generation, document: document, focusID: focus
+            beatID: beat.id, generation: owner.generation, document: document, focusID: focus,
+            notes: beat.notes
           )
           currentPresentation = presentation
           phase = Self.hasRenderableContent(document) ? .awaitingRender : .readyForNarration

@@ -96,6 +96,66 @@ struct CursorCompanionSnapshot: Codable {
   private var highestAcceptedPreviewID: Int?
   private var guidance: Guidance?
   private var sceneVisit: SceneCursorVisit?
+  var lessonBoardFrames: () -> [CGRect] = { [] }
+
+  /// Ease longer journeys separately from individual glyphs. The short
+  /// tracking filter smooths discrete labels without trailing the board ink.
+  private struct LessonPen {
+    let origin: CGPoint
+    let began: TimeInterval
+    var tip: CGPoint?
+    var sampledTip: CGPoint?
+
+    mutating func sample(elapsed: TimeInterval, reduced: Bool) -> CGPoint? {
+      guard let tip else { return nil }
+      let previous = sampledTip ?? tip
+      let fraction = reduced ? 1 : 1 - exp(-elapsed / 0.012)
+      sampledTip = CGPoint(
+        x: previous.x + (tip.x - previous.x) * fraction,
+        y: previous.y + (tip.y - previous.y) * fraction)
+      return sampledTip
+    }
+
+    func progress(at now: TimeInterval, reduced: Bool) -> CGFloat {
+      if reduced { return 1 }
+      let t = min(1, max(0, (now - began) / 0.20))
+      return t * t * (3 - 2 * t)
+    }
+  }
+  private var pen: LessonPen?
+
+  /// Temporarily borrow the existing cursor. Narration and scene projection
+  /// continue underneath, so release always returns to the newest live focus.
+  func writeLesson(at point: CGPoint?, generation: UInt64) {
+    guard generation == self.generation, generation == model?.taskGeneration,
+      stage == .response, !isGuidance, guidance == nil,
+      preferences.enabled, preferences.showReplies, !suspended
+    else { return }
+    if let point {
+      guard point.x.isFinite, point.y.isFinite,
+        (fixtureDisplay.map { $0.contains(point) }
+          ?? NSScreen.screens.contains { $0.frame.contains(point) })
+      else { return }
+    }
+    guard point != pen?.tip else { return }
+    if point == nil, let context = narration?.context { model?.lessonPenReleased(context) }
+    let transition: Bool
+    if let point, let previous = pen?.tip {
+      transition = hypot(point.x - previous.x, point.y - previous.y) > 65
+    } else {
+      transition = true
+    }
+    if transition {
+      pen = LessonPen(origin: lastBodyCenter, began: ProcessInfo.processInfo.systemUptime, tip: point)
+      cancelDismissal()
+      view.cancelCaptionDismissal()
+    } else {
+      pen?.tip = point
+    }
+    // Coalesce incoming baseline samples on the same display link as the scene.
+    if transition || !mounted { renderNow() }
+    wake()
+  }
   // A completed beat releases every scene lease immediately. Keep only the
   // painted position while waiting for streamed geometry. A real mouse move,
   // turn completion or cancellation always releases the stationary pose.
@@ -206,6 +266,7 @@ struct CursorCompanionSnapshot: Codable {
       .sink { [weak self] _ in
         MainActor.assumeIsolated {
           guard let self else { return }
+          self.pen = nil
           self.endSceneNodeVisit(reason: .displayChanged)
           if self.guidanceExplanationEvidence != nil { self.clearGuidanceExplanation() }
           self.guidance = nil
@@ -264,7 +325,7 @@ struct CursorCompanionSnapshot: Codable {
       generation: generation, phase: phase.rawValue, text: visibleText,
       frame: panel.frame, bodyCenter: lastBodyCenter, visible: mounted,
       ignoresMouseEvents: panel.ignoresMouseEvents, canBecomeKey: panel.canBecomeKey,
-      following: guidance == nil && sceneVisit == nil,
+      following: guidance == nil && sceneVisit == nil && pen == nil,
       displayLinkRunning: link != nil || fixtureClock != nil,
       callbacks: intervals.count,
       p95CallbackIntervalMS: sorted.isEmpty
@@ -481,6 +542,12 @@ struct CursorCompanionSnapshot: Codable {
   private func completeLocalNarrationAfterSubmission(at uptime: TimeInterval) {
     guard var owned = narration else { return }
     owned.didSubmitCaption(at: uptime, reduceMotion: reduceMotion)
+    if owned.needsLocalCompletionTick, !guidanceCaptionActive,
+      model?.holdLessonCompletion(owned.context, at: uptime, writing: pen?.tip != nil) == true
+    {
+      narration = owned
+      return
+    }
     let context = owned.takeLocalCompletion(at: uptime)
     narration = owned
     guard let context else { return }
@@ -677,6 +744,7 @@ struct CursorCompanionSnapshot: Codable {
       evidence.screenRect.width > 0, evidence.screenRect.height > 0,
       target.instruction.utf8.count <= 32_000
     else { return 0 }
+    pen = nil
     endSceneNodeVisit(reason: .screenGuidanceStarted)
     if let previous = guidanceExplanationEvidence, previous != ScreenEvidenceIdentity(evidence) {
       clearGuidanceExplanation()
@@ -752,7 +820,7 @@ struct CursorCompanionSnapshot: Codable {
     x.target = target.x
     y.target = target.y
     // Hide immediately when the user enters the notch, including while settled.
-    if sceneVisit == nil, exclusionFrames().contains(where: { $0.contains(pointer) }) {
+    if sceneVisit == nil, pen?.tip == nil, exclusionFrames().contains(where: { $0.contains(pointer) }) {
       hidePanel()
     }
     // NSView's display link does not tick an offscreen window. Mount the first
@@ -811,7 +879,7 @@ struct CursorCompanionSnapshot: Codable {
   private func finishIfReady() {
     guard stage == .response, let model, !model.busy, !model.voice.hasPendingSpeech,
       !model.presentingExplanation, narration == nil,
-      !reveal.hasPending, guidance == nil, sceneVisit == nil, dismissal == nil
+      !reveal.hasPending, guidance == nil, sceneVisit == nil, pen == nil, dismissal == nil
     else { return }
     phase = .idle
     if reveal.visibleText.isEmpty {
@@ -837,6 +905,7 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func clearPresentation(reason: SceneCursorVisitEndReason) {
+    pen = nil
     endSceneNodeVisit(reason: reason)
     resumeAfterBeat = 0
     handoff = nil
@@ -954,7 +1023,8 @@ struct CursorCompanionSnapshot: Codable {
     finishIfReady()
     renderNow(headingElapsed: min(elapsed, 0.1))
     completeLocalNarrationAfterSubmission(at: ProcessInfo.processInfo.systemUptime)
-    if guidance == nil && sceneVisit == nil && (holdingBetweenSteps || (x.isSettled && y.isSettled))
+    if pen == nil && guidance == nil && sceneVisit == nil
+      && (holdingBetweenSteps || (x.isSettled && y.isSettled))
       && heading.isSettled
       && !(narration?.hasRevealableText ?? reveal.hasRevealableText)
       && narration?.needsLocalCompletionTick != true
@@ -972,7 +1042,8 @@ struct CursorCompanionSnapshot: Codable {
       hidePanel()
       return
     }
-    let visibilityPoint = sceneVisit?.target ?? pointer
+    if generation != model?.taskGeneration || !preferences.showReplies { pen = nil }
+    let visibilityPoint = pen?.tip ?? sceneVisit?.target ?? pointer
     guard !exclusionFrames().contains(where: { $0.contains(visibilityPoint) }) else {
       // A hidden view has no display-link callbacks to finish local pacing.
       // Local fallback releases its gate; real speech retains its owned caption
@@ -1031,10 +1102,35 @@ struct CursorCompanionSnapshot: Codable {
       }
       if !guidanceCaptionActive { text = "" }
     }
+    // Angle the nib up and left. The body sits in the blank space after
+    // the current glyph, with its actual rotated tip on the baseline.
+    if pen?.tip != nil { rotation = -2.35 }
     heading.update(toward: rotation, elapsed: headingElapsed, reduceMotion: reduceMotion)
     if sceneVisit != nil {
       let offset = heading.sceneCenterOffset
       center = CGPoint(x: center.x + offset.x, y: center.y + offset.y)
+    }
+    let drawnRotation = reduceMotion && pen?.tip != nil ? rotation : heading.radians
+    if var pen {
+      let t = pen.progress(at: now, reduced: reduceMotion)
+      if let tip = pen.sample(elapsed: headingElapsed, reduced: reduceMotion) {
+        let offset = CursorCompanionGlyph.tipOffset.applying(
+          CGAffineTransform(rotationAngle: drawnRotation))
+        center = CGPoint(x: tip.x - offset.x, y: tip.y + offset.y)
+      }
+      if t < 1 {
+        let origin = pen.origin
+        center = CGPoint(
+          x: origin.x + (center.x - origin.x) * t,
+          y: origin.y + (center.y - origin.y) * t)
+      }
+      if pen.tip == nil && t == 1 {
+        self.pen = nil
+        scheduleModelUpdate()
+      } else {
+        self.pen = pen
+        emphasis = nil
+      }
     }
     // The full reply remains in Chat. A rolling caption bounds layout work and
     // keeps long answers beside the pointer rather than covering the display.
@@ -1066,12 +1162,13 @@ struct CursorCompanionSnapshot: Codable {
       anchor: center, bubbleSize: view.measure(text: visibleText, maxWidth: 300),
       display: display, visible: visibleFrame, previous: lastPlacement,
       sceneTarget: sceneVisit?.target, sceneBounds: sceneBounds)
-    if sceneVisit != nil {
+    if sceneVisit != nil || pen != nil {
       placement = SceneCursorVisit.anchoring(placement, bodyCenter: center)
     }
-    if sceneVisit != nil, let bounds = sceneBounds {
+    if !visibleText.isEmpty, !isGuidance {
       placement = SceneCursorVisit.avoidingScene(
-        placement, bounds: bounds, display: display, visible: visibleFrame)
+        placement, bounds: sceneBounds ?? .zero, display: display, visible: visibleFrame,
+        boards: lessonBoardFrames(), writing: pen != nil)
     }
     if lastRequestedWindowFrame != placement.frame || lastPlacement?.frame != panel.frame {
       panel.setFrame(placement.frame, display: false)
@@ -1087,7 +1184,7 @@ struct CursorCompanionSnapshot: Codable {
     view.update(
       phase: phase, text: visibleText, level: model?.microphoneLevel ?? 0,
       bodyPoint: placement.bodyPoint, bubbleFrame: placement.bubbleFrame,
-      rotation: heading.radians, reduceMotion: reduceMotion,
+      rotation: drawnRotation, reduceMotion: reduceMotion,
       word: guidance == nil || guidanceCaptionActive ? word : nil, emphasis: emphasis)
     lastBodyCenter = CGPoint(
       x: placement.frame.minX + placement.bodyPoint.x,
@@ -1273,6 +1370,7 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func hidePanel() {
+    pen = nil
     handoff = nil
     resumeAfterBeat = 0
     fixtureMounted = false

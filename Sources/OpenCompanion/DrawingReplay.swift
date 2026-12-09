@@ -11,12 +11,15 @@ struct DrawingReplay: Codable, Sendable {
     let document: SceneDocument?
     let narration: String?
     let focusID: String?
+    var note: LessonNote? = nil
   }
 
   private enum Step: Codable, Sendable {
     case text(String)
-    case first(SceneDocument, narration: String?, focusID: String?)
-    case update(SceneTransaction, title: String, narration: String?, focusID: String?)
+    case first(SceneDocument, narration: String?, focusID: String?, note: LessonNote?)
+    case update(
+      SceneTransaction, title: String, narration: String?, focusID: String?, note: LessonNote?)
+    case write(LessonNote, narration: String, focusID: String?)
   }
 
   let questionID: UUID
@@ -39,16 +42,23 @@ struct DrawingReplay: Codable, Sendable {
 
     mutating func appendScene(
       _ document: SceneDocument, transaction: SceneTransaction, narration: ChatLine?,
-      focusID: String?
+      focusID: String?, note: LessonNote? = nil
     ) {
       if let narration { answerID = narration.id }
       if hasScene {
         append(
-          .update(transaction, title: document.title, narration: narration?.text, focusID: focusID))
+          .update(
+            transaction, title: document.title, narration: narration?.text, focusID: focusID,
+            note: note))
       } else {
-        append(.first(document, narration: narration?.text, focusID: focusID))
+        append(.first(document, narration: narration?.text, focusID: focusID, note: note))
         hasScene = true
       }
+    }
+
+    mutating func appendNote(_ note: LessonNote, narration: ChatLine, focusID: String?) {
+      answerID = narration.id
+      append(.write(note, narration: narration.text, focusID: focusID))
     }
 
     private mutating func append(_ step: Step) {
@@ -100,6 +110,7 @@ struct DrawingReplay: Codable, Sendable {
     else { throw Failure.unavailable }
     var tip: SceneDocument?
     var beats: [Beat] = []
+    var notes: [LessonNote] = []
     var nodes = 0
     var bytes = 0
     for step in replay.steps {
@@ -108,16 +119,27 @@ struct DrawingReplay: Codable, Sendable {
       switch step {
       case .text(let text):
         beat = Beat(document: nil, narration: text, focusID: nil)
-      case .first(let document, let narration, let focusID):
+      case .first(let document, let narration, let focusID, let note):
         guard tip == nil else { throw Failure.unavailable }
-        beat = Beat(document: try document.validated(), narration: narration, focusID: focusID)
-      case .update(let transaction, let title, let narration, let focusID):
+        beat = Beat(
+          document: try document.validated(), narration: narration, focusID: focusID, note: note)
+      case .update(let transaction, let title, let narration, let focusID, let note):
         guard var previous = tip, transaction.surfaceID == previous.id else {
           throw Failure.unavailable
         }
         previous.title = title
         beat = Beat(
-          document: try previous.applying(transaction), narration: narration, focusID: focusID)
+          document: try previous.applying(transaction), narration: narration, focusID: focusID,
+          note: note)
+      case .write(let note, let narration, let focusID):
+        guard let tip, ExplanationPlayback.hasRenderableContent(tip) else {
+          throw Failure.unavailable
+        }
+        beat = Beat(document: tip, narration: narration, focusID: focusID, note: note)
+      }
+      if let note = beat.note {
+        guard note.admitted(after: notes) == note else { throw Failure.unavailable }
+        notes.append(note)
       }
       if let document = beat.document {
         nodes += document.nodes.count

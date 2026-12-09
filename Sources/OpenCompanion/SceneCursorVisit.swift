@@ -154,10 +154,10 @@ struct SceneCursorVisit: Sendable {
   /// Prefer nearby space outside the own-scene panel, but never detach the
   /// caption just to avoid its transparent host. The attached layout is fallback.
   static func avoidingScene(
-    _ placement: CursorCompanionPlacement, bounds: CGRect, display: CGRect, visible: CGRect
+    _ placement: CursorCompanionPlacement, bounds: CGRect, display: CGRect, visible: CGRect,
+    boards: [CGRect] = [], writing: Bool = false
   ) -> CursorCompanionPlacement {
-    guard valid(point: CGPoint(x: bounds.midX, y: bounds.midY), in: bounds),
-      placement.bubbleFrame.width > 0, placement.bubbleFrame.height > 0
+    guard placement.bubbleFrame.width > 0, placement.bubbleFrame.height > 0
     else { return placement }
     let region = display.intersection(visible)
     guard !region.isNull, region.width > 12, region.height > 12 else { return placement }
@@ -166,8 +166,12 @@ struct SceneCursorVisit: Sendable {
       x: placement.frame.minX + placement.bubbleFrame.minX,
       y: placement.frame.maxY - placement.bubbleFrame.maxY,
       width: placement.bubbleFrame.width, height: placement.bubbleFrame.height)
-    let obstacle = bounds.insetBy(dx: -6, dy: -6)
-    guard original.intersects(obstacle), original.width <= safe.width,
+    let pages = boards.filter { $0.intersects(region) }.map { $0.insetBy(dx: -6, dy: -6) }
+    var obstacles = pages
+    if valid(point: CGPoint(x: bounds.midX, y: bounds.midY), in: bounds) {
+      obstacles.append(bounds.insetBy(dx: -6, dy: -6))
+    }
+    guard writing || obstacles.contains(where: { original.intersects($0) }), original.width <= safe.width,
       original.height <= safe.height
     else { return placement }
     let center = CGPoint(
@@ -185,22 +189,47 @@ struct SceneCursorVisit: Sendable {
     func clampedY(_ value: CGFloat) -> CGFloat {
       min(max(safe.minY, value), safe.maxY - height)
     }
-    let candidates = [
-      CGRect(x: clampedX(original.minX), y: obstacle.maxY, width: width, height: height),
-      CGRect(x: clampedX(original.minX), y: obstacle.minY - height, width: width, height: height),
-      CGRect(x: obstacle.minX - width, y: clampedY(original.minY), width: width, height: height),
-      CGRect(x: obstacle.maxX, y: clampedY(original.minY), width: width, height: height),
-    ]
-    guard
-      let bubble = candidates.filter({
-        safe.contains($0) && !$0.intersects(obstacle)
-          && rectangleGap(body, $0) <= maximumCaptionBodyGap
-      })
-      .min(by: {
-        hypot($0.midX - original.midX, $0.midY - original.midY)
-          < hypot($1.midX - original.midX, $1.midY - original.midY)
-      })
-    else { return placement }
+    let candidates = obstacles.flatMap { obstacle in
+      [
+        CGRect(x: clampedX(original.minX), y: obstacle.maxY, width: width, height: height),
+        CGRect(x: clampedX(original.minX), y: obstacle.minY - height, width: width, height: height),
+        CGRect(x: obstacle.minX - width, y: clampedY(original.minY), width: width, height: height),
+        CGRect(x: obstacle.maxX, y: clampedY(original.minY), width: width, height: height),
+      ]
+    }
+    let available = candidates.filter { candidate in
+      safe.contains(candidate) && !obstacles.contains(where: { candidate.intersects($0) })
+        && rectangleGap(body, candidate) <= maximumCaptionBodyGap
+    }
+    let attached = available.min(by: {
+      hypot($0.midX - original.midX, $0.midY - original.midY)
+        < hypot($1.midX - original.midX, $1.midY - original.midY)
+    })
+    let bubble: CGRect
+    if !writing, let attached {
+      bubble = attached
+    } else if writing || pages.contains(where: { original.intersects($0) }) {
+      // Park narration in a stable reading position while the pen moves.
+      // Anchor to the top edge so extra lines grow down without moving line one.
+      let group = obstacles.reduce(CGRect.null) { $0.union($1) }
+      let left = group.isNull ? safe.minX : clampedX(group.minX)
+      let top = group.isNull ? safe.maxY : min(safe.maxY, group.maxY)
+      var slots = [CGRect(x: left, y: safe.maxY - height, width: width, height: height)]
+      for obstacle in obstacles {
+        slots.append(CGRect(x: obstacle.minX - width, y: top - height, width: width, height: height))
+        slots.append(CGRect(x: obstacle.maxX, y: top - height, width: width, height: height))
+        slots.append(CGRect(x: left, y: obstacle.minY - height, width: width, height: height))
+      }
+      slots.append(CGRect(x: safe.minX, y: safe.maxY - height, width: width, height: height))
+      slots.append(CGRect(x: safe.maxX - width, y: safe.maxY - height, width: width, height: height))
+      let visibleSlots = slots.filter { safe.contains($0) }
+      // Prefer clear space. On a crowded display preserve the spoken text.
+      bubble = visibleSlots.first { slot in !obstacles.contains { slot.intersects($0) } }
+        ?? visibleSlots.first { slot in !pages.contains { slot.intersects($0) } }
+        ?? attached ?? slots[0]
+    } else {
+      return placement
+    }
     let frame = body.insetBy(dx: -18, dy: -18)
       .union(bubble.insetBy(dx: -12, dy: -12).intersection(safe))
     return CursorCompanionPlacement(

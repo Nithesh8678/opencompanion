@@ -21,7 +21,7 @@ struct CompanionTranscriptView: View {
   @State private var followsLiveEdge = true
   @State private var settlingScroll = false
   @State private var scrollGeneration = 0
-  @State private var observedBottom: CGFloat?
+  @State private var observedBounds: CGRect?
   @State private var observedViewport = CGSize.zero
   @Namespace private var scrollSpace
   private let liveEdge = "opencompanion.transcript.live-edge"
@@ -37,19 +37,10 @@ struct CompanionTranscriptView: View {
             ScrollView {
               VStack(spacing: 0) {
                 LazyVStack(alignment: .leading, spacing: 15) {
-                  ForEach(model.messages) { line in
-                    TranscriptBubble(model: model, line: line).id(line.id)
+                  ForEach(TranscriptRows(messages: model.messages, busy: model.busy)) { row in
+                    TranscriptBubble(model: model, line: row.line)
                   }
                   if showsFollowUps { FollowUpPills(model: model) }
-                  if model.busy {
-                    HStack(spacing: 9) {
-                      ProgressView().controlSize(.small)
-                      Text("Thinking it through…").font(.system(size: 12))
-                        .foregroundStyle(WorkspacePalette.secondary)
-                    }.padding(.horizontal, 15).padding(.vertical, 11)
-                      .background(WorkspacePalette.surface, in: Capsule())
-                      .accessibilityLabel("Preparing a response")
-                  }
                 }.padding(.horizontal, geometry.size.width < 540 ? 18 : 30)
                   .padding(.vertical, 24).frame(maxWidth: 900)
                   .frame(maxWidth: .infinity)
@@ -60,15 +51,22 @@ struct CompanionTranscriptView: View {
                 GeometryReader { content in
                   Color.clear.preference(
                     key: TranscriptEdgePreference.self,
-                    value: content.frame(in: .named(scrollSpace)).maxY)
+                    value: content.frame(in: .named(scrollSpace)))
                 }
               }
             }.coordinateSpace(name: scrollSpace)
-              .onPreferenceChange(TranscriptEdgePreference.self) { bottom in
-                guard let bottom, bottom.isFinite else { return }
-                observedBottom = bottom
-                if !settlingScroll, observedViewport == geometry.size {
-                  followsLiveEdge = bottom <= geometry.size.height + 80
+              .onPreferenceChange(TranscriptEdgePreference.self) { bounds in
+                guard let bounds, bounds.maxY.isFinite else { return }
+                let previous = observedBounds
+                observedBounds = bounds
+                // The bubble already interpolates its height on each frame. Follow
+                // that displacement directly so another scroll animation cannot lag.
+                if followsLiveEdge, let previous, bounds.height > previous.height,
+                  bounds.minY <= previous.minY + 1, bounds.maxY > geometry.size.height + 0.5
+                {
+                  proxy.scrollTo(liveEdge, anchor: .bottom)
+                } else if !settlingScroll, observedViewport == geometry.size {
+                  followsLiveEdge = bounds.maxY <= geometry.size.height + 80
                 }
               }
               .onAppear {
@@ -80,7 +78,7 @@ struct CompanionTranscriptView: View {
                 if followsLiveEdge { follow(using: proxy) }
               }
               .onChange(of: settlingScroll) { _, settling in
-                if !settling, let bottom = observedBottom {
+                if !settling, let bottom = observedBounds?.maxY {
                   // Do not lose a wheel/trackpad position update which arrived
                   // while a scheduled programmatic scroll was settling.
                   followsLiveEdge = bottom <= geometry.size.height + 80
@@ -305,17 +303,121 @@ private struct FollowUpVisibilityReceipt: NSViewRepresentable {
 }
 
 private struct TranscriptEdgePreference: PreferenceKey {
-  static let defaultValue: CGFloat? = nil
-  static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+  static let defaultValue: CGRect? = nil
+  static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
     if let next = nextValue() { value = next }
+  }
+}
+
+/// The waiting dots and the first accepted answer share one row. Additional
+/// semantic units keep their own IDs. No placeholder enters storage or history.
+struct TranscriptRows: RandomAccessCollection {
+  enum ID: Hashable {
+    case message(UUID)
+    case reply(to: UUID)
+  }
+  struct Row: Identifiable {
+    let id: ID
+    let line: ChatLine?
+  }
+  let messages: [ChatLine]
+  let busy: Bool
+  var startIndex: Int { 0 }
+  var endIndex: Int { messages.count + (busy && messages.last?.role == "user" ? 1 : 0) }
+
+  subscript(index: Int) -> Row {
+    if index == messages.count {
+      return Row(id: .reply(to: messages[index - 1].id), line: nil)
+    }
+    let line = messages[index]
+    if index > 0, line.role == "assistant", messages[index - 1].role == "user" {
+      return Row(id: .reply(to: messages[index - 1].id), line: line)
+    }
+    return Row(id: .message(line.id), line: line)
+  }
+}
+
+/// Size the answer at its final wrapping width throughout the reveal. Animating
+/// the proposal itself would reflow words on every frame, especially in the notch.
+struct ReplyLayout: Layout {
+  var progress: CGFloat
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let text = subviews.first else { return .zero }
+    let size = text.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+    let t = min(1, max(0, progress))
+    return CGSize(width: 30 + (size.width - 30) * t, height: 17 + (size.height - 17) * t)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    subviews.first?.place(
+      at: bounds.origin, anchor: .topLeading,
+      proposal: ProposedViewSize(width: proposal.width, height: nil))
+  }
+}
+
+/// Sweep the leading edge through successive lines. Bound the stagger so
+/// long replies become selectable as quickly as short ones.
+struct ReplyReveal: Shape {
+  var progress: CGFloat
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func path(in rect: CGRect) -> Path {
+    guard progress > 0, !rect.isEmpty else { return Path() }
+    if progress >= 1 { return Path(rect) }
+    var path = Path()
+    let step = max(21, ceil(rect.height / 32))
+    for y in stride(from: rect.minY, to: rect.maxY, by: step) {
+      let offset = 0.5 * (y - rect.minY) / rect.height
+      let fraction = min(1, max(0, (progress - offset) * 2))
+      path.addRect(CGRect(x: rect.minX, y: y, width: rect.width * fraction,
+                         height: min(step, rect.maxY - y)))
+    }
+    return path
+  }
+}
+
+private struct DotStretch: ViewModifier {
+  let scale: CGFloat
+  func body(content: Content) -> some View {
+    content.scaleEffect(x: scale, y: 1, anchor: .leading)
+  }
+}
+
+private struct TypingDots: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tick in
+      let phase = tick.date.timeIntervalSinceReferenceDate * 5
+      HStack(spacing: 5) {
+        ForEach(0..<3) { index in
+          let pulse = reduceMotion ? 1 : (1 + cos(phase - Double(index) * 0.9)) / 2
+          Circle().fill(WorkspacePalette.text).frame(width: 6, height: 6)
+            .opacity(0.4 + 0.6 * pulse).offset(y: reduceMotion ? 0 : 1 - 2 * pulse)
+        }
+      }
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Preparing a response")
   }
 }
 
 private struct TranscriptBubble: View {
   @ObservedObject var model: AppModel
-  let line: ChatLine
-  private var isUser: Bool { line.role == "user" }
-  private var playing: Bool { model.replayedDrawingID == line.id && model.presentingExplanation }
+  let line: ChatLine?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var isUser: Bool { line?.role == "user" }
+  private var playing: Bool { model.replayedDrawingID == line?.id && model.presentingExplanation }
   var body: some View {
     HStack(alignment: .bottom, spacing: 0) {
       if isUser { Spacer(minLength: 55) }
@@ -324,10 +426,22 @@ private struct TranscriptBubble: View {
           Text("OpenCompanion").font(.system(size: 10, weight: .medium))
             .foregroundStyle(WorkspacePalette.secondary)
         }
-        Text(line.text).font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
-          .foregroundStyle(
-            isUser ? Color(red: 0.08, green: 0.14, blue: 0.21) : WorkspacePalette.text
-          )
+        ReplyLayout(progress: line == nil ? 0 : 1) {
+          Text(line?.text ?? "").font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+            .foregroundStyle(
+              isUser ? Color(red: 0.08, green: 0.14, blue: 0.21) : WorkspacePalette.text
+            )
+            .mask(ReplyReveal(progress: line == nil ? 0 : 1))
+            .accessibilityHidden(line == nil)
+        }
+          .clipped()
+          .overlay(alignment: .topLeading) {
+            if line == nil {
+              TypingDots().frame(width: 30, height: 17)
+                .transition(.opacity.combined(with: .modifier(
+                  active: DotStretch(scale: 3), identity: DotStretch(scale: 1))))
+            }
+          }
           .padding(.horizontal, 16).padding(.vertical, 12)
           .background {
             if isUser {
@@ -344,7 +458,8 @@ private struct TranscriptBubble: View {
             RoundedRectangle(cornerRadius: 17)
               .stroke(.white.opacity(isUser ? 0.25 : 0.06), lineWidth: 0.7)
           }
-        if !isUser, line.drawing != nil {
+          .animation(reduceMotion ? nil : .spring(duration: 0.44, bounce: 0.04), value: line == nil)
+        if let line, !isUser, line.drawing != nil {
           Button {
             if playing { model.stop() } else { model.replayDrawing(messageID: line.id) }
           } label: {
@@ -363,7 +478,7 @@ private struct TranscriptBubble: View {
       }.frame(maxWidth: 700, alignment: isUser ? .trailing : .leading)
       if !isUser { Spacer(minLength: 45) }
     }.frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-      .accessibilityElement(children: line.drawing == nil ? .combine : .contain)
+      .accessibilityElement(children: line?.drawing == nil ? .combine : .contain)
   }
 }
 

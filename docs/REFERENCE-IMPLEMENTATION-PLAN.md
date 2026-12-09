@@ -21,7 +21,7 @@ The existing guidance benchmark measures model response on authored screenshots.
 
 ## Results on 9 December 2026
 
-The signed project archive uses `fd125de`. Its extracted executable matched the build receipt and passed strict signature verification on the build Mac. This local build has no Apple notarization ticket. The last installation receipt still identifies `4ae487d`. Installation would replace files outside the project.
+The signed project archive uses `fd125de`. Its extracted executable matched the build receipt and passed strict signature verification on the build Mac. This local build has no Apple notarization ticket. With explicit approval for this update, the installer replaced `4ae487d` at `/Applications/OpenCompanion.app`. The installed revision and executable hash matched the archive receipt, strict signature verification passed and one instance was running from that path. The installer reported no cleanup issues. Physical interaction checks remain open.
 
 ### What happens during a turn
 

@@ -1,9 +1,32 @@
+import AppKit
+import CoreText
 import Foundation
 import Testing
 
 @testable import OpenCompanion
 
 struct PerceptionGroundingTests {
+  // Requires a Mac with Vision recognition available. Draw only synthetic pixels.
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_VISION"] == "1"))
+  func visionReadsTheSameTopLeftControlInBothCaptureModes() throws {
+    let canvas = try #require(CGContext(
+      data: nil, width: 800, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    canvas.setFillColor(CGColor(gray: 1, alpha: 1))
+    canvas.fill(CGRect(x: 0, y: 0, width: 800, height: 400))
+    let label = NSAttributedString(
+      string: "Save project", attributes: [.font: NSFont.systemFont(ofSize: 46)])
+    canvas.textPosition = CGPoint(x: 60, y: 300)
+    CTLineDraw(CTLineCreateWithAttributedString(label), canvas)
+    let image = try #require(canvas.makeImage())
+    for fast in [true, false] {
+      let observations = try CaptureService.recognizeText(in: image, fast: fast)
+      let match = try #require(observations.first { $0.label.lowercased() == "save project" })
+      #expect(match.bounds.contains(CGPoint(x: 0.23, y: 0.21)))
+      #expect(match.bounds.maxX < 0.5 && match.bounds.maxY < 0.4)
+    }
+  }
+
   @Test func exactCaptureMetadataAndRetainedCandidatesMatchTheSerializedContext() throws {
     let frameID = UUID()
     let label = candidate(frameID: frameID, index: 0, label: "Sidebar", actionable: false)

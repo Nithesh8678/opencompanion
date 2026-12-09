@@ -28,6 +28,7 @@ import CryptoKit
 
   private struct Landing: Sendable {
     let tip: CGPoint
+    let reachedEdge: TimeInterval
     let firstContact: TimeInterval
   }
 
@@ -39,14 +40,17 @@ import CryptoKit
   /// Use one monotonic clock throughout. The native admission callback follows
   /// panel mounting but can precede the animated stroke. Report those separately.
   private static func markTiming(
-    _ admission: Admission, landing: Landing, triggeredAt: TimeInterval, capture: TimeInterval?,
+    _ admission: Admission, landing: Landing?, triggeredAt: TimeInterval, capture: TimeInterval?,
     events: [[String: String]]
   ) -> [String: Double] {
     let mounted = admission.mounted
     var ms = [
       "triggerToMount": (mounted - triggeredAt) * 1_000,
-      "triggerToObservedLanding": (landing.firstContact - triggeredAt) * 1_000,
     ]
+    if let landing {
+      ms["triggerToCursorEdge"] = (landing.reachedEdge - triggeredAt) * 1_000
+      ms["triggerToObservedLanding"] = (landing.firstContact - triggeredAt) * 1_000
+    }
     if let armed = admission.armed {
       ms["triggerToArmed"] = (armed.time - triggeredAt) * 1_000
     }
@@ -280,7 +284,7 @@ import CryptoKit
       defer { samplers.forEach { $0.cancel() } }
       model.onScreenGuidanceTargetAccepted = { target, frame, generation, request in
         // Observe the landing immediately, even if the provider is still streaming.
-        // The action oracle below must still wait for the turn to complete.
+        // A dashboard user can act while the model is still streaming.
         let sampler = Task { @MainActor in
           guard let global = ScreenGuidancePolicy.targetRect(target, in: frame.screenRect)
           else { throw failure("The guidance target has no screen bounds") }
@@ -334,6 +338,10 @@ import CryptoKit
       }
       // Push-to-talk requests real narration even when typed speech is disabled.
       let speech = voiceTest || env["OPENCOMPANION_OWNED_SPEECH"] == "1"
+      let immediate = env["OPENCOMPANION_TABLE_IMMEDIATE"] == "1"
+      guard !immediate || (table && !speech) else {
+        throw failure("Immediate dashboard input interrupts narration. Run it separately without speech.")
+      }
       receipt["speechRequested"] = speech
       model.configuration.speechEnabled = speech
       model.setGuidanceModeArmed(true)
@@ -369,13 +377,15 @@ import CryptoKit
           """
       }
       if table {
-        guard !tour, !voiceTest, !wrongValue, !requireLocal else {
+        guard !tour, !voiceTest else {
           throw failure("Run dashboard navigation separately from the project form checks")
         }
         receipt["input"] = "DOM hit-tested clicks and incremental text input with authored layout, typing and visual signals. No explicit Continue."
         receipt["scenario"] = "tableDashboard"
+        receipt["actOnContour"] = immediate
+        receipt["verifyCursorLanding"] = !immediate
         receipt["timingBasis"] =
-          "Monotonic milliseconds from Send, the injected layout and mouse-up pair, or the final authored edit. Contour timing samples the native presentation tree. Physical input and display scanout are unmeasured."
+          "Monotonic milliseconds from Send, mouse-down before the DOM click, or immediately before the final edit. Confirmation requires both a live action lease and a complete contour sampled in native presentation. Cursor landing is timed separately unless interrupted intentionally. Physical input and display scanout are unmeasured."
         model.input = "Guide me through creating a table named Travel expenses in this workspace. Show one step at a time and check that it was saved."
       }
       let sentAt: TimeInterval
@@ -473,23 +483,46 @@ import CryptoKit
           try await Task.sleep(for: .milliseconds(25))
           continue
         }
-        // Speech can arm the mark after inference completes. Measure the lease
-        // in the callback above, then let narration finish before acting.
-        if !model.busy, !model.presentingGuidance, previousGeneration != generation {
+        // A user need not wait for a streamed plan or narration to finish. Act
+        // once the confirmed contour and lease exist. The ordinary run also
+        // observes the cursor landing. The immediate run interrupts that flight.
+        let dashboardReady = table && pending?.generation == generation
+          && pending?.armed != nil && firstContour[generation] != nil
+          && (!speech || firstSpeechRange[generation] != nil)
+        if table, let pending, pending.generation == generation, !dashboardReady {
+          guard ProcessInfo.processInfo.systemUptime - pending.mounted < 6 else {
+            throw failure("Dashboard admission lacked a live lease, visible contour or requested speech")
+          }
+          try await Task.sleep(for: .milliseconds(12))
+          continue
+        }
+        let finished = !model.busy && !model.presentingGuidance
+        if (finished || dashboardReady), previousGeneration != generation {
           let trace = model.diagnosticEvents.filter { $0["generation"] == String(generation) }
             .compactMap { $0["event"] }
           let local = trace.contains("guidance.local.confirmed")
+          let route = trace.contains("guidance.route.confirmed")
+          guard !route || local else { throw failure("A navigation route lacked local confirmation") }
           let routed = trace.contains(routingEvent)
           let early = trace.contains("guidance.early.confirmed")
           let provider = requestedModel == nil ? "terra" : "configured"
           let indexed = trace.contains("guidance.index.confirmed")
-          let path = indexed ? "heldScreenIndex" : (early ? "duringHold" : (local ? "local" : provider))
+          let path: String
+          if indexed {
+            path = "heldScreenIndex"
+          } else if early {
+            path = "duringHold"
+          } else if route {
+            path = "route"
+          } else {
+            path = local ? "local" : provider
+          }
           let sent = trace.contains("guidance.provider.turnSubmitted")
-          guard trace.contains("generation.completed"),
+          guard dashboardReady || trace.contains("generation.completed"),
             let submitted = page.submissions[generation], submitted.began >= triggeredAt,
             capturedFrames.insert(submitted.frameID).inserted,
             capturedPixels.insert(submitted.digest).inserted
-          else { throw failure("Missing fresh, distinct screenshot or completed check") }
+          else { throw failure("Missing fresh, distinct screenshot or admitted check") }
           if early || indexed {
             let duringHold = model.diagnosticEvents.contains {
               $0["event"] == "guidance.early.transportSent"
@@ -571,7 +604,7 @@ import CryptoKit
               throw failure("The first hold-assisted actionable outline missed the 1,000 ms release budget")
             }
             if requireLocal, quickLocalSteps != controls.count - 1 {
-              throw failure("Expected both local action leases and complete visible outlines within 1000 ms")
+              throw failure("Expected every intermediate local action lease and complete visible outline within 1000 ms")
             }
             try write(
               true, "Verified \(controls.count) grounded native marks, form effects, and the saved result")
@@ -591,12 +624,21 @@ import CryptoKit
             throw failure("No newly admitted, mounted primary mark for step \(steps.count + 1)")
           }
           let index = steps.count
-          if wrongValue, index == 1 {
+          if wrongValue, index == (table ? 3 : 1) {
             guard !local, trace.contains("guidance.local.fallback"),
               !trace.contains("guidance.preview.visible"),
               try await page.state() == "wrong", admitted.armed != nil,
               coordinator.manualStep != nil
             else { throw failure("A mismatched value did not trigger a fresh corrective model check") }
+            if table {
+              try changes.verifyRefresh(model)
+              guard firstContour[generation] != nil,
+                !requireLocal || quickLocalSteps == 2
+              else { throw failure("Dashboard correction lacked the requested verified transitions") }
+              receipt["localStepsArmedUnderOneSecond"] = quickLocalSteps
+              receipt["rejectedValue"] = "Travel expense"
+              receipt["correctiveInstruction"] = String(admitted.target.instruction.prefix(480))
+            }
             _ = try await admitted.landing.value
             _ = try await page.activate(control: "name", target: mark.targetRect, inspectOnly: true)
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
@@ -607,8 +649,14 @@ import CryptoKit
           guard try await page.state() == control else {
             throw failure("Unexpected public form state")
           }
-          let landing = try await admitted.landing.value
-          let tip = landing.tip
+          let landing: Landing?
+          if immediate {
+            guard dashboardReady else { throw failure("Missing live dashboard contour") }
+            admitted.landing.cancel()
+            landing = nil
+          } else {
+            landing = try await admitted.landing.value
+          }
           let raster = try model.overlay.renderMark(id: mark.id)
           let pixels = try ManualGuidanceLiveAcceptance.annotationRasterMetrics(
             raster, expectedTarget: mark.targetRect, shape: mark.shape)
@@ -635,26 +683,31 @@ import CryptoKit
               "confirmationPath": path,
               "target": [target.minX, target.minY, target.width, target.height],
             ] as [String: Any]
+          var nextTrigger: TimeInterval?
           if table {
             guard (control == "name") == (manual != nil) else {
               throw failure("Expected click navigation and a text-entry lease for the field")
             }
             if control == "save" { try changes.verifyRefresh(model) }
             if let click {
+              let down = ProcessInfo.processInfo.systemUptime
+              nextTrigger = down
               coordinator.receiveMouseDown(
-                at: point, timestamp: ProcessInfo.processInfo.systemUptime,
+                at: point, timestamp: down,
                 eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
               guard coordinator.hasInteractionHandoff else {
                 throw failure("The dashboard mouse-down did not own its target")
               }
             }
           }
+          let fixtureAction = nextTrigger ?? ProcessInfo.processInfo.systemUptime
           let hit = try await page.activate(control: control, target: target, wrongValue: wrongValue)
           if table, control == "name" {
-            try await changes.typeName(in: page, model: model)
+            try await changes.typeName(in: page, model: model, wrongValue: wrongValue)
           }
           let resulting = try await page.state()
-          let expected = wrongValue ? "wrong" : (index + 1 == controls.count ? "saved" : controls[index + 1])
+          let expected = wrongValue && control == "name"
+            ? "wrong" : (index + 1 == controls.count ? "saved" : controls[index + 1])
           guard resulting == expected else {
             throw failure("Control did not cause the intended DOM state change")
           }
@@ -671,20 +724,23 @@ import CryptoKit
             throw failure("No complete confirmed outline appeared in the native presentation tree")
           }
           timing["triggerToPresentedContour"] = (contour - triggeredAt) * 1_000
+          let confirmedAt = max(contour, lease.time)
+          let confirmed = (confirmedAt - triggeredAt) * 1_000
+          timing["triggerToConfirmedOutline"] = confirmed
           if voiceTest, index == 0 {
             guard lease.time >= sentAt, admitted.mounted >= sentAt else {
               throw failure("The first admission preceded key release")
             }
-            let confirmed = (max(contour, lease.time) - sentAt) * 1_000
             timing["releaseToConfirmedOutline"] = confirmed
             receipt["earlyConfirmedUnderOneSecond"] = (early || indexed) && confirmed < 1_000
           }
-          if local, let elapsed = timing["triggerToArmed"], elapsed >= 0, elapsed < 1_000,
-            contour - triggeredAt < 1
+          if table, requireLocal, local, !immediate,
+            !(0..<1_000).contains(timing["triggerToCursorEdge"] ?? .infinity)
           {
-            quickLocalSteps += 1
+            throw failure("The cursor did not reach the confirmed control within one second.")
           }
-          triggeredAt = ProcessInfo.processInfo.systemUptime
+          if local, (0..<1_000).contains(confirmed) { quickLocalSteps += 1 }
+          triggeredAt = nextTrigger ?? ProcessInfo.processInfo.systemUptime
           if table {
             if let click {
               try changes.signal(.layoutChanged, model: model)
@@ -719,8 +775,14 @@ import CryptoKit
             "trigger": index == 0 ? (voiceTest ? "keyRelease" : "send") : "previousAction", "timingMS": timing,
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
-            "submittedPointerTip": [tip.x, tip.y],
           ]
+          if let landing { step["submittedPointerTip"] = [landing.tip.x, landing.tip.y] }
+          if table {
+            timing["confirmedToFixtureAction"] = (fixtureAction - confirmedAt) * 1_000
+            step["timingMS"] = timing
+            let clock = eventClock(model.diagnosticEvents, generation: generation)
+            step["actedBeforeTurnEnd"] = (clock["generation.completed"] ?? .infinity) > fixtureAction
+          }
           if !local && !early && !indexed {
             step["modelFrameID"] = submitted.frameID.uuidString
             step["modelScreenshotSHA256"] = submitted.digest
@@ -728,7 +790,7 @@ import CryptoKit
           }
           steps.append(step)
         }
-        try await Task.sleep(for: .milliseconds(75))
+        try await Task.sleep(for: .milliseconds(table ? 12 : 75))
       }
       throw failure("The public browser workflow timed out")
     } catch {
@@ -803,6 +865,7 @@ import CryptoKit
   {
     let deadline = ContinuousClock.now + .seconds(4)
     var consecutive = 0
+    var reachedEdge: TimeInterval?
     var firstContact: TimeInterval = 0
     while ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(25))
@@ -810,6 +873,12 @@ import CryptoKit
       guard !cursor.snapshot.following, let tip = submittedTip() else {
         consecutive = 0
         continue
+      }
+      // Measure arrival separately from finishing the hand-drawn outline.
+      if reachedEdge == nil, target.insetBy(dx: -8, dy: -8).contains(tip),
+        !target.insetBy(dx: 8, dy: 8).contains(tip)
+      {
+        reachedEdge = ProcessInfo.processInfo.systemUptime
       }
       let edges = [
         CGPoint(x: target.midX, y: target.minY - 5),
@@ -820,7 +889,9 @@ import CryptoKit
       if edges.contains(where: { hypot(tip.x - $0.x, tip.y - $0.y) <= 3 }) {
         if consecutive == 0 { firstContact = ProcessInfo.processInfo.systemUptime }
         consecutive += 1
-        if consecutive >= 5 { return Landing(tip: tip, firstContact: firstContact) }
+        if consecutive >= 5, let reachedEdge {
+          return Landing(tip: tip, reachedEdge: reachedEdge, firstContact: firstContact)
+        }
       } else {
         consecutive = 0
       }
@@ -985,6 +1056,7 @@ import CryptoKit
           case 'editor':
             if (!id('name').value && id('save').disabled) return 'name';
             if (id('name').value === 'Travel expenses' && !id('save').disabled) return 'save';
+            if (id('name').value === 'Travel expense' && !id('save').disabled) return 'wrong';
         }
         return 'unexpected';
         """, contentWorld: .page)
@@ -1086,7 +1158,7 @@ import CryptoKit
     model.liveObserver.receive(reason: reason, scope: scope, timestamp: ProcessInfo.processInfo.systemUptime)
   }
 
-  func typeName(in page: PublicPage, model: AppModel) async throws {
+  func typeName(in page: PublicPage, model: AppModel, wrongValue: Bool) async throws {
     editGeneration = model.taskGeneration
     let initialChecks = page.submissions.count
     guard let scope = model.activeGuidanceObservationScope else {
@@ -1097,10 +1169,13 @@ import CryptoKit
     } else {
       try signal(.focusChanged, model: model)
     }
-    for character in "Travel expenses" {
+    // The form enables Save for either value. The guide must independently
+    // detect the missing final letter before admitting a Save instruction.
+    let value = wrongValue ? "Travel expense" : "Travel expenses"
+    for character in value {
       try await Task.sleep(for: .milliseconds(65))
-      try await page.appendToFocusedField(character)
       lastEdit = ProcessInfo.processInfo.systemUptime
+      try await page.appendToFocusedField(character)
       if visualOnly {
         model.liveObserver.receiveFrame(try await page.thumbnail(), scope: scope)
       } else {

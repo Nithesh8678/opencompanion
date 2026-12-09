@@ -4,6 +4,23 @@
 
 The [publisher's changelog](https://www.heyclicky.com/changelog) describes warming voice sessions before speech, routing simple and complex questions differently, detecting clicks, checking the current screen before continuing and fixing cursor lag caused by blocking accessibility queries. Our [earlier motion study](HEYCLICKY-REFERENCE-2026-12.md) describes visible movement and its limits. Neither source establishes the vendor's exact inference times, prediction protocol or animation constants.
 
+## Confirming the next control across pages
+
+With Screen guidance armed, the existing local observation stream watches the chosen area for changes. OpenCompanion can now ask the model for up to four likely follow-up steps alongside its current target. Including them in the same response can add time to the first mark, but keeps an immediate click from cancelling a separate planning request. The predictions contain possible labels, nearby page text and optional requested values. They have no future coordinates.
+
+While the user reads or acts, the Mac indexes the source image. After a click or relevant change it checks a fresh capture. On the automatic display path, text recognition for predicted transitions overlaps Accessibility inspection. The same recognized lines can feed a model fallback and the next comparison. Continuous monitoring stays local. The app sends scoped images for model checks under the existing guidance settings.
+
+- Navigation needs matching capture scope, continuity with the prior page, a new nearby landmark and a unique new control. The Mac locates a native action, a distinct filled button or a labelled empty field in the fresh image.
+- When an exact requested field value is expected, checking can begin after 300 ms of quiet. The field must match and the destination must still be visible. A mismatch keeps the ordinary 550 ms typing delay before model fallback.
+- A verified step uses the normal generation, visibility, expiry, cursor and input checks. A prediction cannot click, declare completion or appear as a confirmed mark on its own.
+- Unpredicted pages, duplicate labels, icons without readable names, unfamiliar styling, slow loading and ambiguous edits can still require a model turn. Timing depends on capture, recognition, device load and the app being guided. Closing or disarming guidance ends observation.
+
+### Measure navigation
+
+Run the isolated dashboard check in [the workflow guide](GUIDANCE-WORKFLOW.md#reproduce-the-checks) with `OPENCOMPANION_OWNED_TABLE=1`, `OPENCOMPANION_OWNED_WARM=1` and `OPENCOMPANION_REQUIRE_LOCAL=1`. The strict check requires all three intermediate steps to be locally confirmed and actionable in under one second. In the normal run it also checks cursor arrival within that second. The first request and final outcome check can still require the model.
+
+The clock starts before the page click or final field edit. `triggerToConfirmedOutline` includes the complete native contour and action lease. `triggerToCursorEdge` samples the displayed glyph within eight points of the control edge. `triggerToObservedLanding` tracks the later resting pose after drawing. These measurements exclude physical input delivery and display scanout. The isolated WebKit fixture supplies images and events, so live display capture costs can differ.
+
 ## First marks during push-to-talk
 
 Enable **Settings → Cursor → Analyze while I speak** and arm screen guidance. This is optional because the signed-in provider can receive the display and partial speech before key release. See [privacy](PRIVACY.md). The shortcut and the Listening → Thinking sequence are unchanged.
@@ -32,7 +49,7 @@ For a literal request such as “Point to the Export button”, OpenCompanion ca
 
 For longer tasks the model can return up to three conditional instructions for controls already visible in the original screenshot. Each transition requires a fresh capture. The Mac checks the app, display, window, crop, surrounding pixels, destination and every preceding condition. It can recognize an exact requested value newly entered in a blank single-line field, or an unambiguous square checkbox changing to the requested state. Accessibility references must resolve again in the current frame. A match goes through the ordinary mark, speech and click or Continue checks. The app never clicks for the user.
 
-The local check has a 540 ms budget. A mismatch, timeout, unfamiliar widget, changed page or missing plan returns to model analysis. Local steps cannot declare the whole task complete. The final result still needs a fresh check. OCR and visual state classification are fallible. Inspect consequential actions before clicking.
+The local check has a 540 ms budget. A mismatch, timeout, unfamiliar widget, unexpected page or missing plan returns to model analysis. Local steps cannot declare the whole task complete. The final result still needs a fresh check. OCR and visual state classification are fallible. Inspect consequential actions before clicking.
 
 ### Model comparison
 

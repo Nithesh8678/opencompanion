@@ -17,7 +17,8 @@ During active guidance, local image matching can follow a distinctive control th
 Arm **Screen guidance** for the session. The user operates the actual app. The companion never clicks, types or saves on the user’s behalf. The separate Continue panel remains available for one-shot manual guidance outside a live session.
 
 - A click can open a new page before mouse-up. Keep the pending interaction through that transition. If the release notification goes missing, wait for the button to be up and inspect the same scope again. Record no successful click from that fallback.
-- While a field is highlighted, observe edit notifications and small changes inside its bounds in the existing local screen stream. The detector compares pixels and ignores narrow caret changes. It records no keystrokes. Wait for 550 ms of quiet after edit signals, including during long typing bursts.
+- While a field is highlighted, observe edit notifications and small changes inside its bounds in the existing local screen stream. The detector compares pixels and ignores narrow caret changes. It records no keystrokes. Allow 550 ms of quiet before a model recheck. When an exact value is expected, local verification can start 250 ms earlier.
+- While waiting, index the current page and retain any predicted labels. [Navigation checks](GUIDANCE-LATENCY.md#confirming-the-next-control-across-pages) can confirm newly revealed controls locally.
 - Recheck from fresh evidence. Keep a conditional next step only when its required state and destination still match. A disabled button becoming enabled, a different value, or a new page may need another model call. An edit alone never establishes success.
 - Escape or Stop cancels pending checks. Existing scope, freshness and workflow limits apply. If an app hides its changes from both Accessibility and screen capture, use Recheck in the guidance card.
 
@@ -27,6 +28,7 @@ Arm **Screen guidance** for the session. The user operates the actual app. The c
 - Add `OPENCOMPANION_MARK_PREVIEW=1` to export the light and dark marking examples to `.build/guidance-mark-preview.png`.
 - On a signed-in Mac, launch the executable with `--owned-browser-guidance-acceptance <fresh-output-directory> scripts/fixtures/GuidancePublicPage.html`. This uses the managed model and a disposable browser form. The model sees only fixture screenshots. The independent DOM check verifies hits and the saved result. Input events are supplied by the harness.
 - Set `OPENCOMPANION_OWNED_TABLE=1` for the pinned dashboard. It exercises Tables → New table → name entry → Save table and checks the resulting row. No companion Continue action is injected. Add `OPENCOMPANION_TABLE_PIXELS=1` to omit the first release notification and drive edit detection from real page thumbnails without keyboard or Accessibility events. Both variants use a simulated foreground and injected mouse events.
+- With the dashboard, add `OPENCOMPANION_REQUIRE_LOCAL=1` for the subsecond checks. Test `OPENCOMPANION_TABLE_IMMEDIATE=1` separately to click as soon as the outline is actionable, interrupting the drawing. Use `OPENCOMPANION_OWNED_WRONG_VALUE=1` separately to check correction even when Save becomes enabled.
 - Set `OPENCOMPANION_OWNED_TOUR=1` for a separate read-only run that checks three cursor landings and completed captions. Add `OPENCOMPANION_OWNED_SPEECH=1` to exercise audible Mac narration during the tour.
 
 ## Earlier workflow implementation

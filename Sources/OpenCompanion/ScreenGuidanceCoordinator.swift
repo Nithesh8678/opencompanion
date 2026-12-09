@@ -197,6 +197,9 @@ enum ScreenGuidancePolicy {
   }
   private var displayDown: DisplayDown?
   private var suppressedUpLease: UUID?
+  // Observation only. This never participates in owns(), handingOff() or
+  // click accounting while the mark is hidden for local visual validation.
+  private var pendingProofDown: DisplayDown?
   private var consumingClickLease: UUID?
   private let authoredReleaseWait: (@MainActor () async throws -> Void)?
   private var releaseWatch: Task<Void, Never>?
@@ -383,6 +386,7 @@ enum ScreenGuidancePolicy {
     selectedWindowClick.clear()
     displayDown = nil
     suppressedUpLease = nil
+    pendingProofDown = nil
     consumingClickLease = nil
     manualStep = nil
     removeClickMonitors()
@@ -468,9 +472,16 @@ enum ScreenGuidancePolicy {
     // visibility check. Never inherit authority from an interrupted pair.
     selectedWindowClick.clear()
     displayDown = nil
+    pendingProofDown = nil
     if validationPending() {
       // A later proof cannot retroactively authenticate this physical pair.
       suppressedUpLease = owner.lease
+      if timestamp.isFinite, timestamp >= owner.admittedAt, let point, owner.rect.contains(point),
+        eventTargetPID == owner.evidence.foregroundPID,
+        owner.evidence.windowID.map({ $0 == handlingWindowID }) ?? true
+      {
+        pendingProofDown = DisplayDown(lease: lease, timestamp: timestamp)
+      }
       return
     }
     guard owns(owner) else {
@@ -506,7 +517,17 @@ enum ScreenGuidancePolicy {
     else { return }
     if suppressedUpLease == lease {
       // Stay suppressed until a fresh authenticated down, including duplicate
-      // or late ups delivered after the local proof completed.
+      // or late ups delivered after the local proof completed. A matching pair
+      // can still request fresh perception once, without reporting a click.
+      let down = pendingProofDown
+      pendingProofDown = nil
+      if let down, down.lease == lease, timestamp.isFinite, timestamp >= down.timestamp,
+        let point, owner.rect.contains(point), eventTargetPID == owner.evidence.foregroundPID,
+        ownsBase(owner)
+      {
+        model?.recheckPendingGuidanceRelease(
+          generation: owner.generation, request: owner.request, frame: owner.evidence)
+      }
       return
     }
     guard ownsBase(owner) else {

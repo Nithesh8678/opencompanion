@@ -185,7 +185,8 @@ actor CaptureService {
   func capture(
     displayID: CGDirectDisplayID?, foregroundPID: pid_t, foregroundName: String,
     region: CGRect? = nil, windowID: CGWindowID? = nil, screens: [CGDirectDisplayID: CGRect],
-    fastGuidance: Bool = false, indexNavigation: Bool = false
+    fastGuidance: Bool = false, indexNavigation: Bool = false,
+    preparedText: GuidanceNavigationText? = nil
   ) async throws -> ScreenEvidence {
     guard CGPreflightScreenCaptureAccess() else {
       throw ProviderError.message(Self.screenRecordingRepairMessage)
@@ -271,8 +272,14 @@ actor CaptureService {
     else { throw ProviderError.message("Screen image could not be encoded.") }
     // For predicted transitions share one complete Vision pass between the
     // local verifier and the provider fallback while Accessibility runs.
-    let navigation = indexNavigation
-      ? await GuidanceNavigationVerifier.read(data, width: imageWidth, height: imageHeight) : nil
+    let navigation: GuidanceNavigationText?
+    if !indexNavigation {
+      navigation = nil
+    } else if let preparedText, preparedText.matches(data, width: imageWidth, height: imageHeight) {
+      navigation = preparedText
+    } else {
+      navigation = await GuidanceNavigationVerifier.read(data, width: imageWidth, height: imageHeight)
+    }
     let ocr: [OCRGroundingObservation]
     if let navigation {
       ocr = navigation.observations

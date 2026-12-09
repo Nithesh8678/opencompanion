@@ -10,6 +10,85 @@ import Testing
 /// callbacks. These tests perform no capture, OS observation, model, microphone,
 /// audio playback, displayed window, or external input.
 @Suite @MainActor struct AppModelActiveGuidanceTests {
+  @Test(arguments: [ScreenGuidanceContinuationObservation.click, .releaseUnobserved])
+  func delayedPageReplacesStalePostClickInferenceWithoutWaiting(
+    _ observation: ScreenGuidanceContinuationObservation
+  ) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [
+      [voiceMark("Open the album editor.")], [voiceMark("Repeat the stale opener.")],
+      [voiceMark("Choose a cover.")],
+    ]
+    probe.blockedCalls = [1]
+    let model = try makeFixture(probe).model
+    defer { model.stop(); probe.releaseAll() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Help me change the album cover"
+    model.send()
+    try await until { probe.finishedCalls == 1 && !model.busy }
+    let request = try #require(model.activeGuidanceRequest)
+    let frame = try #require(model.evidence)
+    model.continueScreenGuidance(
+      request: request, expectedEvidence: ScreenEvidenceIdentity(frame),
+      generation: model.taskGeneration, observation: observation)
+    try await until { probe.gates[1]?.entered == true }
+    let stale = model.taskGeneration
+    let scope = try #require(model.activeGuidanceObservationScope)
+    probe.replacementImage = try jpeg(red: 1)
+    for sequence in 1...4 {
+      model.receiveGuidanceObservation(scope: scope, event: event(.visualChange, sequence: UInt64(sequence)))
+    }
+    try await until { probe.inputs.count == 3 && !model.busy }
+    #expect(model.taskGeneration > stale)
+    #expect(probe.frames.last?.image == probe.replacementImage)
+    #expect(probe.requests.last?.prompt == request.prompt)
+    #expect(model.diagnosticEvents.filter { $0["event"] == "guidance.navigation.lateChange" }.count == 1)
+    do {
+      try await probe.handlers[1](voiceMark("Repeat the stale opener."))
+      Issue.record("The delayed page kept an obsolete provider callback.")
+    } catch { #expect(error is CancellationError) }
+    #expect(model.guidanceSession.workflow?.actions.count == 2)
+    #expect(model.error == nil)
+  }
+
+  @Test(arguments: [true, false])
+  func hiddenReleaseCanOnlyRequestOneFreshCheckInTheSameApp(_ sameApp: Bool) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Open the editor.")], [voiceMark("Choose a cover.")]]
+    let model = try makeFixture(probe).model
+    let coordinator = ScreenGuidanceCoordinator(
+      model: model, observeInput: false, foregroundPID: { probe.foregroundPID },
+      validationPending: { true })
+    defer { coordinator.shutdown(); model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Help me change the album cover"
+    model.send()
+    try await until { !model.busy && probe.finishedCalls == 1 }
+    let frame = try #require(model.evidence)
+    let request = try #require(model.activeGuidanceRequest)
+    let target = try #require(probe.replies[0][0].target)
+    coordinator.accept(target: target, evidence: frame, generation: model.taskGeneration, request: request)
+    let lease = try #require(coordinator.clickObservationLeaseID)
+    let rect = try #require(ScreenGuidancePolicy.targetRect(target, in: frame.screenRect))
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    let now = ProcessInfo.processInfo.systemUptime
+    coordinator.receiveMouseDown(
+      at: point, timestamp: now, eventTargetPID: probe.foregroundPID, handlingWindowID: nil, lease: lease)
+    for _ in 0..<2 {
+      coordinator.receiveMouseUp(
+        at: point, timestamp: now, eventTargetPID: sameApp ? probe.foregroundPID : 991,
+        handlingWindowID: nil, lease: lease)
+    }
+    if sameApp { try await until { probe.inputs.count == 2 && !model.busy } }
+    #expect(probe.inputs.count == (sameApp ? 2 : 1))
+    #expect(model.diagnosticEvents.filter {
+      $0["event"] == "guidance.navigation.unverifiedRelease"
+    }.count == (sameApp ? 1 : 0))
+    #expect(!model.diagnosticEvents.contains { $0["event"] == "guidance.userClick.observed" })
+    #expect(model.guidanceSession.workflow?.actions.first?.observation == nil)
+    #expect(!coordinator.hasInteractionHandoff)
+  }
+
   @Test func fieldEditsSettleOnceAndRecheckTheOriginalGoalWithoutContinue() async throws {
     let probe = ActiveGuidanceProbe()
     let entry = ProviderUnit(type: "target", target: ProviderTarget(

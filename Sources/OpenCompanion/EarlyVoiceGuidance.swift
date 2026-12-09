@@ -9,6 +9,19 @@ enum VoiceGoal {
       .trimmingCharacters(in: CharacterSet(charactersIn: " ?!"))
   }
 
+  /// Keep building the local index during lead-in words. Save the two
+  /// permitted speculative model requests for phrases with a subject.
+  static func hasSubject(_ goal: String) -> Bool {
+    let words = goal.lowercased().split { !$0.isLetter && !$0.isNumber }
+    guard let last = words.last else { return false }
+    let incomplete: Set<Substring> = [
+      "a", "an", "the", "my", "to", "how", "do", "can", "could", "i", "you", "me",
+      "please", "show", "guide", "through", "help", "open", "create", "make", "new",
+      "find", "where", "is", "called", "named", "in", "on", "and", "with",
+    ]
+    return !incomplete.contains(last)
+  }
+
   private static let endings: [String] = {
     var phrases = ["please", "step by step", "one step at a time", "please show me how",
       "on this screen", "on the current screen", "on this page", "from here"]

@@ -232,6 +232,9 @@ struct ResponseInputPlan: Sendable {
   let credentials = CredentialStore()
   private(set) var store: LocalStore?
   private var turn: Task<Void, Never>?
+  @Published private(set) var lastVoiceMarkTiming: String?
+  private var releasedVoice: (id: UUID, time: TimeInterval)?
+  private var firstMarkClock: (generation: UInt64, release: TimeInterval)?
   private var voiceStartTask: Task<Void, Never>?
   private var voiceSessionID: UUID?
   var earlyVoiceConsent: @MainActor () -> Bool = {
@@ -243,6 +246,8 @@ struct ResponseInputPlan: Sendable {
   private var earlyAttempts = 0
   private var activeEarly: EarlyVoiceGuidance?
   private var indexTask: Task<Void, Never>?
+  private var heldTextTask: Task<Void, Never>?
+  private var heldText: GuidanceNavigationText?
   private var heldIndex: (ScreenEvidence, VisibleFormIndex)?
   private var voiceMode: VoiceInputMode?
   private var voiceDraftGuard: VoiceDraftGuard?
@@ -269,6 +274,10 @@ struct ResponseInputPlan: Sendable {
   private var previewRect: CGRect?
   private var nextHint: GuidanceLookahead?
   private var refreshHint: GuidanceLookahead?
+  // Only the first check after a click can be preempted by a late page render.
+  // Subsequent animation must not continually cancel the replacement inference.
+  private var postClickGeneration: UInt64?
+  private var delayedPageScope: ScreenEvidenceIdentity?
   private var hintSource: ProviderTarget?
   var onCursorResponseStarted: ((UInt64, Bool) -> Void)?
   var onCursorTextPreview: ((UInt64, ProviderTextPreview) -> Bool)?
@@ -655,7 +664,8 @@ struct ResponseInputPlan: Sendable {
     transcriptText: String? = nil, continuingWorkflow: Bool = false,
     automaticSceneRecheck: Bool = false, recoveringMissingTarget: Bool = false,
     retainedFrameScope: ScreenEvidenceIdentity? = nil, preview: GuidanceLookahead? = nil,
-    early: EarlyVoiceGuidance? = nil, indexedField: (ScreenEvidence, ProviderTarget)? = nil
+    early: EarlyVoiceGuidance? = nil, preparedText: GuidanceNavigationText? = nil,
+    indexedField: (ScreenEvidence, ProviderTarget)? = nil
   ) {
     var transferred = false
     defer { if !transferred { early?.cancel() } }
@@ -902,7 +912,8 @@ struct ResponseInputPlan: Sendable {
           } else {
             frame = try await self.prepareAutomaticGuidanceEvidence(
               request: request, generation: current, captureToken: captureToken,
-              expectedForegroundPID: expectedGuidanceForegroundPID, retainedScope: retainedFrameScope)
+              expectedForegroundPID: expectedGuidanceForegroundPID, retainedScope: retainedFrameScope,
+              preparedText: self.earlyVoiceConsent() ? preparedText : nil)
           }
           if let scope = retainedFrameScope {
             guard frame.frameID != scope.frameID, frame.foregroundPID == scope.foregroundPID,
@@ -956,11 +967,21 @@ struct ResponseInputPlan: Sendable {
           let turnEvidence, turnEvidence.matches(frame)
         {
           let target: ProviderTarget?
+          let first = !continuingWorkflow && request.step == 0
+          let goal = VoiceGoal.core(request.prompt, partial: false)
           if let preview, preview.requiresProof {
             self.record("guidance.local.check")
             target = await preview.confirmed(in: frame, goal: self.guidanceRuntime.goal)
-          } else if !continuingWorkflow && request.step == 0 {
-            target = DirectGuidance.target(for: request.prompt, in: frame)
+          } else if first {
+            if let direct = DirectGuidance.target(for: request.prompt, in: frame) {
+              target = direct
+            } else if GuidanceFirstNavigation.supports(goal) {
+              target = await GuidanceLocalPlan.bounded {
+                await GuidanceFirstNavigation.target(for: goal, in: frame)
+              }
+            } else {
+              target = nil
+            }
           } else {
             target = nil
           }
@@ -981,11 +1002,35 @@ struct ResponseInputPlan: Sendable {
             guard current == self.generation, self.acceptedGuidanceTarget else {
               throw CancellationError()
             }
-            self.nextHint = preview?.following(target, on: frame)
+            if first {
+              // A fast click may arrive before a separate model plan. Keep only
+              // label predictions and require independent proof on the next page.
+              let steps = GuidanceFirstNavigation.predictions(for: goal, first: target)
+              self.prepareRoute(steps, previous: target, source: frame)
+              self.record("guidance.first.confirmed")
+            } else {
+              self.nextHint = preview?.following(target, on: frame)
+            }
             if preview?.route != nil { self.record("guidance.route.confirmed") }
             self.record("guidance.local.confirmed")
             confirmedLocally = true
           } else if preview?.requiresProof == true {
+            // Some apps leave the entire page unchanged for a few hundred
+            // milliseconds after mouse-up. Give a new frame priority. If the
+            // observer misses the transition, inspect the same scope once.
+            if self.postClickGeneration == current, let preview, preview.route != nil,
+              preview.source.image == frame.image
+            {
+              try await Task.sleep(for: .milliseconds(350))
+              guard current == self.generation, self.postClickGeneration == current,
+                turnEvidence.matches(self.evidence), !self.guidanceRuntime.isDirty
+              else { throw CancellationError() }
+              self.postClickGeneration = nil
+              self.delayedPageScope = turnEvidence
+              self.record("guidance.navigation.unchangedRetry")
+              self.receiveLiveGuidanceDirty(reason: "visualTargetChanged")
+              return
+            }
             // Only an exact local match can advance during the typing debounce.
             // Give more keystrokes time to invalidate this check before upload.
             let remaining = editDeadline - ProcessInfo.processInfo.systemUptime
@@ -1526,12 +1571,14 @@ struct ResponseInputPlan: Sendable {
   /// Selected file/memory context stays in the UI and is never part of this payload.
   private func prepareAutomaticGuidanceEvidence(
     request: ScreenGuidanceRequest, generation: UInt64, captureToken: UInt64,
-    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?
+    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?,
+    preparedText: GuidanceNavigationText?
   ) async throws -> ScreenEvidence {
     guard let acquire = automaticGuidanceCapture else {
       return try await captureGuidanceEvidence(
         request: request, generation: generation, captureToken: captureToken,
-        expectedForegroundPID: expectedForegroundPID, retainedScope: retainedScope)
+        expectedForegroundPID: expectedForegroundPID, retainedScope: retainedScope,
+        preparedText: preparedText)
     }
     // A supplied acquisition transaction cannot publish after Stop, a replaced
     // turn, a removed context, or a disabled guidance preference.
@@ -1550,7 +1597,7 @@ struct ResponseInputPlan: Sendable {
     let expectedPID = expectedForegroundPID ?? guidanceForegroundPID()
     setGuidanceStage(.capture, generation: generation)
     record("guidance.capture.started")
-    let frame = try await acquire(request, generation, captureToken, expectedForegroundPID)
+    var frame = try await acquire(request, generation, captureToken, expectedForegroundPID)
     try Task.checkCancellation()
     guard owns() else { throw CancellationError() }
     let now = ProcessInfo.processInfo.systemUptime
@@ -1575,6 +1622,10 @@ struct ResponseInputPlan: Sendable {
     guard frame.imageWidth > 0, frame.imageHeight > 0,
       frame.imageWidth == Int(size.width), frame.imageHeight == Int(size.height)
     else { throw ProviderError.message("The current screenshot could not be verified. Ask again.") }
+    if let preparedText, preparedText.matches(frame.image, width: frame.imageWidth, height: frame.imageHeight) {
+      frame.navigationText = preparedText
+      record("guidance.hold.textReused")
+    }
     explicitManualEvidence = nil
     selectedCaptureSelectionID = nil
     evidence = frame
@@ -1590,7 +1641,8 @@ struct ResponseInputPlan: Sendable {
 
   private func captureGuidanceEvidence(
     request: ScreenGuidanceRequest, generation: UInt64, captureToken: UInt64,
-    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?
+    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?,
+    preparedText: GuidanceNavigationText?
   ) async throws -> ScreenEvidence {
     try Task.checkCancellation()
     guard request.selectedScope == nil, generation == self.generation,
@@ -1650,7 +1702,14 @@ struct ResponseInputPlan: Sendable {
       displayID: displayID, foregroundPID: foregroundPID,
       foregroundName: foregroundPID == 0 ? "Desktop" : (app?.localizedName ?? "Application"),
       screens: screens, fastGuidance: guidanceRuntime.isActive,
-      indexNavigation: guidanceRuntime.isActive && refreshHint?.route != nil)
+      indexNavigation: guidanceRuntime.isActive && (refreshHint?.route != nil
+        || (request.step == 0 && GuidanceFirstNavigation.supports(VoiceGoal.core(request.prompt, partial: false)))),
+      preparedText: preparedText)
+    if let preparedText, frame.navigationText != nil,
+      preparedText.matches(frame.image, width: frame.imageWidth, height: frame.imageHeight)
+    {
+      record("guidance.hold.textReused")
+    }
     try Task.checkCancellation()
     guard generation == self.generation, activeGuidanceRequest == request,
       ProcessInfo.processInfo.systemUptime < request.expires,
@@ -1824,6 +1883,8 @@ struct ResponseInputPlan: Sendable {
     let oldID = guidanceRuntime.id ?? (preservingPrewarm ? nil : preparedGuidanceID)
     // Revoke synchronously before any actor/process cleanup can suspend.
     guidanceRuntime.stop()
+    postClickGeneration = nil
+    delayedPageScope = nil
     editSource = nil
     editQuietUntil = 0
     refreshHint = nil
@@ -2163,10 +2224,34 @@ struct ResponseInputPlan: Sendable {
       continuingWorkflow: true, retainedFrameScope: ScreenEvidenceIdentity(frame))
   }
 
+  /// A release during visual validation cannot authenticate a click. It can
+  /// ask the same armed session to inspect its original area once more.
+  func recheckPendingGuidanceRelease(
+    generation owner: UInt64, request: ScreenGuidanceRequest, frame: ScreenEvidenceIdentity
+  ) {
+    guard guidanceModeArmed, guidanceRuntime.isActive, screenGuidanceEnabled(),
+      owner == generation, activeGuidanceRequest == request, frame.matches(evidence),
+      guidanceForegroundPID() == frame.foregroundPID,
+      request.selectedScope.map(ownsSelectedGuidanceScope) ?? true
+    else { return }
+    delayedPageScope = frame
+    record("guidance.navigation.unverifiedRelease")
+    receiveLiveGuidanceDirty(reason: "visualTargetChanged")
+  }
+
   private func receiveLiveGuidanceDirty(reason: String) {
     clearCheckingPreview()
     guard let id = guidanceRuntime.id else { return }
     let change = GuidanceObservationEvent.Reason(rawValue: reason)
+    // A navigation can start well after mouse-up. The first capture may still
+    // show the old button. Retire that inference before it can repeat the opener.
+    let latePage = change == .visualChange && busy && !acceptedGuidanceTarget
+      && postClickGeneration == generation
+    if latePage {
+      postClickGeneration = nil
+      delayedPageScope = evidence.map(ScreenEvidenceIdentity.init)
+      record("guidance.navigation.lateChange")
+    }
     let isEdit = change == .typing
     if let mark = displayedGuidanceMark, mark.target.awaitUser == true,
       isEdit || change == .focusChanged || change == .layoutChanged || reason == "visualTargetChanged"
@@ -2174,6 +2259,7 @@ struct ResponseInputPlan: Sendable {
       editSource = ScreenEvidenceIdentity(mark.evidence)
     }
     if let change, [.foregroundChanged, .windowChanged, .geometryChanged, .scroll].contains(change) {
+      delayedPageScope = nil
       liveObserver.watchEntry(nil)
       editSource = nil
       editQuietUntil = 0
@@ -2190,7 +2276,7 @@ struct ResponseInputPlan: Sendable {
     guard
       guidanceRuntime.change(
         sessionID: id, sequence: liveEventSequence, at: ProcessInfo.processInfo.systemUptime,
-        visualOnly: reason == GuidanceObservationEvent.Reason.visualChange.rawValue)
+        visualOnly: change == .visualChange && !latePage)
     else { return }
     if reason == GuidanceObservationEvent.Reason.visualChange.rawValue,
       !guidanceRuntime.hasHardChange
@@ -2252,7 +2338,8 @@ struct ResponseInputPlan: Sendable {
       while self.guidanceRuntime.id == sessionID, !Task.isCancelled {
         if self.listening { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let settle = self.guidanceRuntime.settleDelay(now: now) else { return }
+        let quiet = self.delayedPageScope == nil ? 0.25 : 0.09
+        guard let settle = self.guidanceRuntime.settleDelay(now: now, quiet: quiet) else { return }
         // Overlap fresh capture and exact text verification with the end of
         // the quiet interval. A mismatch still observes the full upload delay.
         let overlap = self.refreshHint?.route?.expectsExactEdit == true ? 0.25 : 0
@@ -2296,7 +2383,9 @@ struct ResponseInputPlan: Sendable {
           return
         }
         let edited = self.editSource
-        if let edited, self.guidanceForegroundPID() != edited.foregroundPID {
+        let retained = edited ?? self.delayedPageScope
+        self.delayedPageScope = nil
+        if let retained, self.guidanceForegroundPID() != retained.foregroundPID {
           self.stop()
           return
         }
@@ -2314,7 +2403,7 @@ struct ResponseInputPlan: Sendable {
             + runtime.goal,
           voiceOnly: true, speakAloud: runtime.speakAloud, guidanceRequest: request,
           transcriptText: "Check changed screen", continuingWorkflow: true,
-          automaticSceneRecheck: true, retainedFrameScope: edited, preview: self.refreshHint)
+          automaticSceneRecheck: true, retainedFrameScope: retained, preview: self.refreshHint)
         return
       }
     }
@@ -2340,6 +2429,10 @@ struct ResponseInputPlan: Sendable {
         guard stillOwned() else { throw CancellationError() }
         let coveredEpoch = self.guidanceRuntime.sceneEpoch
         let fresh = try await self.refreshGuidanceEvidence(mark.evidence)
+        // A drawer can leave the original control intact. Its unchanged
+        // geometry says nothing about newly visible actions alongside it.
+        guard !ScreenTargetFreshness.revealsControls(original: mark.evidence, refreshed: fresh)
+        else { throw CancellationError() }
         do {
           _ = try await ScreenTargetFreshness.verified(
             target: mark.target, original: mark.evidence, refreshed: fresh)
@@ -2366,6 +2459,9 @@ struct ResponseInputPlan: Sendable {
       } catch {
         guard stillOwned(), !Task.isCancelled else { return }
         self.liveVisualProofTask = nil
+        // The stream may be our only evidence of a missed click. Keep the
+        // original display even if the pointer moved while the page opened.
+        self.delayedPageScope = ScreenEvidenceIdentity(mark.evidence)
         self.receiveLiveGuidanceDirty(reason: "visualTargetChanged")
       }
     }
@@ -2710,6 +2806,9 @@ struct ResponseInputPlan: Sendable {
       // A missing release is never click evidence. A route can independently
       // prove a new page and control from the fresh image, without a click.
       preview: observation == .releaseUnobserved && nextHint?.route == nil ? nil : nextHint)
+    if observation != .explicitContinue, guidanceRuntime.isActive, activeGuidanceRequest == next {
+      postClickGeneration = self.generation
+    }
   }
 
   private func guidanceContinuationText(
@@ -3145,8 +3244,38 @@ struct ResponseInputPlan: Sendable {
       }
       guidanceRuntime.wait()
       record("guidance.target.nativeSubmitted")
+      measureFirstVoiceMark(frameID: pending.evidence.frameID)
     } catch {
       finishTurnFailure(error: error, generation: context.generation, policy: responsePolicy)
+    }
+  }
+
+  /// Sample native presentation after submission. No screenshot, transcript
+  /// or app identity is retained in this session-only latency readout.
+  private func measureFirstVoiceMark(frameID: UUID) {
+    guard let clock = firstMarkClock, clock.generation == generation else { return }
+    firstMarkClock = nil
+    Task { @MainActor [weak self] in
+      for _ in 0..<60 {
+        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+        guard let self, self.generation == clock.generation else { return }
+        guard self.overlay.hasPresentedContour(frameID: frameID, owner: clock.generation)
+        else { continue }
+        let ms = Int(((ProcessInfo.processInfo.systemUptime - clock.release) * 1_000).rounded())
+        let events = Set(self.trace.reversed().prefix(128).filter {
+          $0["generation"] == String(clock.generation)
+        }.compactMap { $0["event"] })
+        let path: String
+        if events.contains("guidance.first.confirmed") || events.contains("guidance.index.confirmed") {
+          path = "verified on this Mac"
+        } else if events.contains("guidance.early.confirmed") {
+          path = "model analysis started during speech"
+        } else {
+          path = "model checked after release"
+        }
+        self.lastVoiceMarkTiming = "Last visible voice mark took \(ms) ms from release (\(path))."
+        return
+      }
     }
   }
 
@@ -3509,6 +3638,8 @@ struct ResponseInputPlan: Sendable {
   private func cancelActiveTurn(
     preservingLiveGuidance: Bool = false, preservingScrollPreview: Bool = false
   ) {
+    firstMarkClock = nil
+    releasedVoice = nil
     clearCheckingPreview()
     nextHint = nil
     hintSource = nil
@@ -3582,6 +3713,7 @@ struct ResponseInputPlan: Sendable {
     guard voiceMode == .pushToTalk, let id = voiceSessionID else { return }
     voiceStartTask?.cancel()
     voiceStartTask = nil
+    releasedVoice = (id, ProcessInfo.processInfo.systemUptime)
     record("ptt.released")
     voice.finishListening(id: id)
   }
@@ -3684,6 +3816,9 @@ struct ResponseInputPlan: Sendable {
       ? heldIndex.flatMap { frame, index in
         index.target(for: VoiceGoal.core(completion.transcript, partial: false)).map { (frame, $0) }
       } : nil
+    let release = releasedVoice.flatMap { $0.id == completion.sessionID ? $0.time : nil }
+    releasedVoice = nil
+    let preparedText = canAnalyzeDuringSpeech && earlyPID == guidanceForegroundPID() ? heldText : nil
     let early = takeEarlyVoice(completion)
     let continuation = voiceGuidanceContinuation
     voiceGuidanceContinuation = nil
@@ -3722,7 +3857,10 @@ struct ResponseInputPlan: Sendable {
       // fresh capture; ordinary voice questions omit selected file/memory/image evidence.
       send(
         textOverride: completion.transcript, voiceOnly: true, speakAloud: true, early: early,
-        indexedField: indexedField)
+        preparedText: preparedText, indexedField: indexedField)
+      if let release, activeGuidanceRequest != nil {
+        firstMarkClock = (generation, release)
+      }
     } else {
       notice = "Transcript ready. Review the draft and send when ready."
       updateBadge()
@@ -4364,6 +4502,9 @@ extension AppModel {
     indexTask?.cancel()
     indexTask = nil
     heldIndex = nil
+    heldTextTask?.cancel()
+    heldTextTask = nil
+    heldText = nil
     earlyFrame?.cancel()
     earlyFrame = nil
     earlyAttempts = 0
@@ -4415,6 +4556,16 @@ extension AppModel {
     if earlyFrame == nil {
       let snapshot = Task { try await self.heldFrame(goal: goal, pid: pid) }
       earlyFrame = snapshot
+      // This private text index carries no action permission. Reuse it only
+      // for byte-identical fresh pixels, with fresh native control metadata.
+      heldTextTask = Task { [weak self] in
+        guard let frame = try? await snapshot.value, !Task.isCancelled,
+          let text = await GuidanceNavigationVerifier.read(
+            frame.image, width: frame.imageWidth, height: frame.imageHeight),
+          !Task.isCancelled, self?.voiceSessionID == id else { return }
+        self?.heldText = text
+        self?.record("guidance.hold.textReady")
+      }
       indexTask = Task { [weak self] in
         guard let frame = try? await snapshot.value, !Task.isCancelled else { return }
         let index = await VisibleFormIndex.build(frame)
@@ -4423,7 +4574,7 @@ extension AppModel {
         self?.record("guidance.index.ready")
       }
     }
-    guard let capture = earlyFrame else { return }
+    guard let capture = earlyFrame, VoiceGoal.hasSubject(goal) else { return }
     let draft = EarlyVoiceGuidance(goal: goal, session: id)
     earlyVoice = draft
     draft.work = Task { [weak self, weak draft] in

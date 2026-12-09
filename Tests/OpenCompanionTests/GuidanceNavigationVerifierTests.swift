@@ -103,7 +103,34 @@ struct GuidanceNavigationVerifierTests {
     }
   }
 
-  private enum Page { case home, list, duplicate, plain, muted, wrongHeading, editor, correct, incorrect }
+  @MainActor @Test func drawerRequiresNewContextAndReviewsOccupiedNativeFields() async throws {
+    let list = try page(.behindDrawer, at: 1)
+    let step = GuidanceRouteStep(labels: ["Name"], entryValue: "Glacier", previousValue: nil,
+      landmarks: ["New album", "Create new album"])
+    for variant in [Page.drawer, .unrelatedDrawer, .wrongLocation] {
+      var drawer = try page(variant, at: 2)
+      let pixelsAlone = await GuidanceNavigationVerifier.confirmed(
+        previous: click, source: list, refreshed: drawer, step: step, goal: "Create Glacier")
+      #expect(pixelsAlone == nil)
+      drawer.groundingCandidates = [
+        .init(id: ScreenGrounding.candidateID(frameID: drawer.frameID, index: 1),
+          source: .accessibility, role: "AXTextField", label: "Name", enabled: true,
+          actionable: false, x: variant == .wrongLocation ? 0.03 : 0.46, y: 0.40,
+          width: 0.49, height: 0.12)
+      ]
+      let result = await GuidanceNavigationVerifier.confirmed(
+        previous: click, source: list, refreshed: drawer, step: step, goal: "Create Glacier")
+      if variant == .drawer {
+        #expect(result?.instruction == "Check the Name field.")
+        #expect(result?.awaitUser == true)
+      } else { #expect(result == nil) }
+    }
+  }
+
+  private enum Page {
+    case home, list, duplicate, plain, muted, wrongHeading, editor, correct, incorrect
+    case behindDrawer, drawer, unrelatedDrawer, wrongLocation
+  }
 
   @MainActor private func page(_ page: Page, at time: TimeInterval) throws -> ScreenEvidence {
     let bitmap = try #require(NSBitmapImageRep(
@@ -131,6 +158,19 @@ struct GuidanceNavigationVerifierTests {
     text("Photo library", 50, 612)
     switch page {
     case .home: text("Overview", 300, 500)
+    case .behindDrawer, .drawer, .unrelatedDrawer, .wrongLocation:
+      // The original opener and a matching list column remain visible.
+      text("New album", 60, 500)
+      text("Name", 60, 420)
+      if page != .behindDrawer {
+        text(page == .unrelatedDrawer ? "Edit old album" : "Create a new album under public", 460, 520)
+        text("Name", 460, 445)
+        NSColor.darkGray.setStroke()
+        let box = NSBezierPath(rect: CGRect(x: 460, y: 336, width: 490, height: 84))
+        box.lineWidth = 4
+        box.stroke()
+        text("Existing title", 485, 359)
+      }
     case .editor, .correct, .incorrect:
       text("Edit details", 300, 510)
       text("Album title", 300, 422)

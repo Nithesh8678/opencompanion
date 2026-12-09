@@ -10,6 +10,25 @@ enum ScreenTargetFreshness {
   // rounding while bounding decode memory before any raster is allocated.
   private static let maximumDimension = 2_048
 
+  /// A stable opener can stay visible behind a newly opened form or menu.
+  /// New actionable native controls or multiple new visible labels warrant a
+  /// fresh task check. These signals alone cannot grant a new interaction.
+  static func revealsControls(original: ScreenEvidence, refreshed: ScreenEvidence) -> Bool {
+    func labels(_ frame: ScreenEvidence, native: Bool) -> Set<String> {
+      Set(frame.groundingCandidates.compactMap { candidate in
+        if native {
+          guard candidate.source == .accessibility, candidate.enabled, candidate.actionable
+          else { return nil }
+        } else if candidate.source != .ocr { return nil }
+        let label = candidate.label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard label.contains(where: \.isLetter) else { return nil }
+        return label
+      })
+    }
+    if !labels(refreshed, native: true).isSubset(of: labels(original, native: true)) { return true }
+    return labels(refreshed, native: false).subtracting(labels(original, native: false)).count >= 2
+  }
+
   static func verified(
     target: ProviderTarget, original: ScreenEvidence, refreshed: ScreenEvidence
   ) async throws -> ProviderTarget {

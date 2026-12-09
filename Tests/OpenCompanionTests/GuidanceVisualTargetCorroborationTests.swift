@@ -8,6 +8,20 @@ import Testing
 /// Authored images/native tables only. These checks neither capture the desktop
 /// nor establish persistent AX identity, model correctness or task completion.
 struct GuidanceVisualTargetCorroborationTests {
+  @Test func newFormBesideAnUnchangedOpenerRequiresAnotherTaskCheck() throws {
+    let original = try evidence(image: image(), revision: 1, age: 2)
+    var fresh = try evidence(image: image(outsideChange: true), revision: 2)
+    #expect(!ScreenTargetFreshness.revealsControls(original: original, refreshed: fresh))
+    let button = copy(fresh.groundingCandidates[0], label: "Save")
+    fresh.groundingCandidates.append(button)
+    #expect(ScreenTargetFreshness.revealsControls(original: original, refreshed: fresh))
+    fresh.groundingCandidates.removeLast()
+    fresh.groundingCandidates.append(copy(button, source: .ocr, actionable: false))
+    #expect(!ScreenTargetFreshness.revealsControls(original: original, refreshed: fresh))
+    fresh.groundingCandidates.append(copy(button, source: .ocr, label: "Album title", actionable: false))
+    #expect(ScreenTargetFreshness.revealsControls(original: original, refreshed: fresh))
+  }
+
   @Test func unrelatedAnimationCanKeepAnExactlyCorroboratedCurrentNativeControl() async throws {
     let original = try evidence(image: image(), revision: 1, age: 2)
     let current = try evidence(image: image(outsideChange: true), revision: 2)

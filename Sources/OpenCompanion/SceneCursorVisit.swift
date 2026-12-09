@@ -3,6 +3,16 @@ import Foundation
 /// Local motion toward a host-verified own-scene surface. This value has no
 /// screenshot, pointer-control, accessibility, model or wall-clock capability.
 struct SceneCursorVisit: Sendable {
+  /// The tip stays pinned to the projected feature. A tiny wrist movement
+  /// rotates the body around it while a thin open ring marks the contact.
+  struct Emphasis: Sendable, Equatable {
+    let tilt: CGFloat
+    let radius: CGFloat
+    let opacity: Float
+
+    static let still = Self(tilt: 0, radius: 12, opacity: 0.88)
+  }
+
   struct Pose: Sendable {
     let point: CGPoint
     let tangent: CGPoint
@@ -20,10 +30,11 @@ struct SceneCursorVisit: Sendable {
   private(set) var target: CGPoint
   private var flight: CursorFlight
   private var began: TimeInterval
+  private var contactAt: TimeInterval
 
   init?(
     authority: SceneFocusAuthority, from: CGPoint, point: CGPoint, bounds: CGRect,
-    at uptime: TimeInterval
+    at uptime: TimeInterval, initialVelocity: CGPoint = .zero
   ) {
     guard Self.valid(point: point, in: bounds), Self.finite(from), uptime.isFinite, uptime >= 0
     else {
@@ -31,8 +42,14 @@ struct SceneCursorVisit: Sendable {
     }
     self.authority = authority
     target = point
-    flight = CursorFlight(start: from, end: Self.bodyCenter(for: point))
+    // Tiny residual wrist motion at rest should still launch an arced flight.
+    // Interrupted translation carries its measured velocity instead.
+    let moving = hypot(initialVelocity.x, initialVelocity.y) >= 3
+    flight = CursorFlight(
+      start: from, end: Self.bodyCenter(for: point),
+      initialVelocity: moving ? initialVelocity : nil)
     began = uptime
+    contactAt = uptime + flight.duration
   }
 
   /// Retarget from the current flight position, never from its old origin.
@@ -51,7 +68,13 @@ struct SceneCursorVisit: Sendable {
     target = point
     flight = CursorFlight(
       start: presentationPoint ?? current.point, end: Self.bodyCenter(for: point),
-      initialVelocity: reduceMotion ? .zero : current.velocity)
+      initialVelocity: reduceMotion ? .zero : current.velocity, trackingProjection: true)
+    // Preserve a landed gesture while the same animated feature drifts.
+    // A large re-projection gets a fresh landing only at its new location.
+    let end = Self.bodyCenter(for: point)
+    if uptime < contactAt || hypot(current.point.x - end.x, current.point.y - end.y) > 6 {
+      contactAt = uptime + flight.duration
+    }
     began = uptime
     return true
   }
@@ -63,6 +86,21 @@ struct SceneCursorVisit: Sendable {
       point: flight.point(at: progress), tangent: flight.tangent(at: progress),
       velocity: reduceMotion ? .zero : flight.velocity(at: progress),
       travelling: progress < 1)
+  }
+
+  func emphasis(at uptime: TimeInterval, reduceMotion: Bool) -> Emphasis? {
+    guard uptime.isFinite, uptime >= began else { return nil }
+    if reduceMotion { return .still }
+    let elapsed = uptime - contactAt
+    guard elapsed >= 0 else { return nil }
+    // One quick contraction on landing, then a much quieter, slower breath.
+    // Evaluate from elapsed time so late frames and high refresh rates agree.
+    let settle = exp(-10 * elapsed)
+    let breath = sin(2 * Double.pi * elapsed / 2.8)
+    return Emphasis(
+      tilt: 0.08 * breath + 0.22 * settle * sin(19 * elapsed),
+      radius: 12 + 5 * settle + breath,
+      opacity: Float((1 - exp(-28 * elapsed)) * (0.84 + 0.09 * breath)))
   }
 
   static func valid(point: CGPoint, in bounds: CGRect) -> Bool {

@@ -90,10 +90,23 @@ struct CursorCompanionSnapshot: Codable {
   private var phase = NotchActivityPhase.idle
   private var reveal = CursorTextReveal()
   private var narration: CursorNarrationCaption?
+  /// Full prefix length before the rolling caption window clips older words.
+  var onNarrationReveal: ((VoiceNarrationContext, Int) -> Void)?
   var onNarrationCaptionCompleted: ((VoiceNarrationContext) -> Void)?
   private var highestAcceptedPreviewID: Int?
   private var guidance: Guidance?
   private var sceneVisit: SceneCursorVisit?
+  // A completed beat releases every scene lease immediately. Briefly keep
+  // only the painted position while the next part is submitted. Otherwise
+  // the follower races back to the mouse between consecutive teaching beats.
+  private var resumeAfterBeat: TimeInterval = 0
+  private struct Handoff {
+    let context: VoiceNarrationContext
+    let focusID: String
+    let velocity: CGPoint
+    let began: TimeInterval
+  }
+  private var handoff: Handoff?
   /// Returns the current own-scene panel only while this exact narration and
   /// presentation lease is active. Absence revokes the visit, never the caption.
   var sceneNodeVisitBounds: ((SceneFocusAuthority) -> CGRect?)?
@@ -470,6 +483,19 @@ struct CursorCompanionSnapshot: Codable {
     dispatchNarrationCompletion(context)
   }
 
+  /// The overlay revokes the old projection before resolving the next one.
+  /// Carry only motion across that gap. A new point still needs fresh authority.
+  func prepareSceneTransition(context: VoiceNarrationContext, focusID: String?) {
+    handoff = nil
+    guard let focusID, let previous = sceneVisit?.authority, !reduceMotion,
+      previous.generation == context.generation, previous.beatID == context.narrationID,
+      previous.focusID != focusID
+    else { return }
+    handoff = Handoff(
+      context: context, focusID: focusID, velocity: lastBodyVelocity,
+      began: ProcessInfo.processInfo.systemUptime)
+  }
+
   /// A generated explanation uses its admitted document/presentation lease;
   /// this path has no screen-capture evidence or desktop automation authority.
   @discardableResult func visitSceneNode(
@@ -491,13 +517,26 @@ struct CursorCompanionSnapshot: Codable {
     let now = ProcessInfo.processInfo.systemUptime
     let body = hasRenderedBody ? lastBodyCenter : CGPoint(x: x.value, y: y.value)
     let offset = heading.sceneCenterOffset
+    var velocity = lastBodyVelocity
+    if let handoff, handoff.context.generation == authority.generation,
+      handoff.context.narrationID == authority.beatID, handoff.focusID == authority.focusID,
+      now < handoff.began + 0.12
+    {
+      let carry = exp(-32 * (now - handoff.began))
+      velocity = CGPoint(x: handoff.velocity.x * carry, y: handoff.velocity.y * carry)
+    }
+    handoff = nil
     guard
       let next = SceneCursorVisit(
         authority: authority,
         from: CGPoint(x: body.x - offset.x, y: body.y - offset.y),
-        point: point, bounds: bounds, at: now)
+        point: point, bounds: bounds, at: now,
+        initialVelocity: reduceMotion || !hasRenderedBody ? .zero : CGPoint(
+          x: velocity.x - heading.sceneCenterVelocity.x,
+          y: velocity.y - heading.sceneCenterVelocity.y))
     else { return false }
     let replaced = sceneVisit?.authority
+    resumeAfterBeat = 0
     sceneVisit = next
     if let replaced { reportSceneNodeVisitEnded(replaced, reason: .replacedByNewVisit) }
     guard sceneVisit?.authority == authority else { return false }
@@ -601,6 +640,14 @@ struct CursorCompanionSnapshot: Codable {
     guard let previous = sceneVisit else { return }
     sceneVisit = nil
     resumeFollower()
+    if let handoff, reason == .explicitScopedCancellation,
+      handoff.context.generation == previous.authority.generation,
+      handoff.context.narrationID == previous.authority.beatID
+    {
+      resumeAfterBeat = handoff.began + 0.12
+    } else if !reduceMotion && (reason == .nativeNarrationFinished || reason == .localCaptionCompleted) {
+      resumeAfterBeat = ProcessInfo.processInfo.systemUptime + 0.32
+    }
     reportSceneNodeVisitEnded(previous.authority, reason: reason)
   }
 
@@ -685,6 +732,8 @@ struct CursorCompanionSnapshot: Codable {
   func pointerMoved(to point: CGPoint) {
     guard point.x.isFinite, point.y.isFinite else { return }
     pointer = point
+    handoff = nil
+    resumeAfterBeat = 0
     let target = followTarget
     if !initialized || reduceMotion {
       x = NotchSpring(target.x, frequency: 38)
@@ -780,6 +829,8 @@ struct CursorCompanionSnapshot: Codable {
 
   private func clearPresentation(reason: SceneCursorVisitEndReason) {
     endSceneNodeVisit(reason: reason)
+    resumeAfterBeat = 0
+    handoff = nil
     abandonNarration()
     if guidance != nil {
       resumeFollower()
@@ -853,7 +904,7 @@ struct CursorCompanionSnapshot: Codable {
     validateGuidanceExplanation()
     validateGuidanceFlight(at: now)
     validateSceneNodeVisit()
-    if guidance == nil && sceneVisit == nil {
+    if guidance == nil && sceneVisit == nil && (reduceMotion || now >= resumeAfterBeat) {
       let target = followTarget
       if reduceMotion {
         x = NotchSpring(target.x, frequency: 38)
@@ -870,10 +921,16 @@ struct CursorCompanionSnapshot: Codable {
     if guidance == nil || (narration != nil && guidance?.isManualExplanation == false) {
       if var owned = narration {
         let previous = owned.visibleText
-        if owned.advance(by: min(elapsed, 0.1), reduceMotion: reduceMotion) {
+        let advanced = owned.advance(by: min(elapsed, 0.1), reduceMotion: reduceMotion)
+        if advanced {
           word = nextWord(previous: previous, current: owned.visibleText)
         }
         narration = owned
+        // Publish after storing the caption. A focus change can synchronously
+        // render, replace the current visit or cancel this response.
+        if advanced, !isGuidance, !owned.nativeSpeech, owned.visibleText != previous {
+          onNarrationReveal?(owned.context, owned.visibleText.utf16.count)
+        }
       } else {
         let previous = reveal.visibleText
         let previousID = reveal.currentUnitID
@@ -917,12 +974,14 @@ struct CursorCompanionSnapshot: Codable {
     if !mounted { validateGuidanceFlight(at: now) }
     var center = CGPoint(x: x.value, y: y.value)
     var rotation: CGFloat = 0
+    var emphasis: SceneCursorVisit.Emphasis?
     var text =
       preferences.showReplies && (!isGuidance || showingGuidanceExplanation)
       ? (narration?.visibleText ?? reveal.visibleText) : ""
     if let visit = sceneVisit, let pose = visit.pose(at: now, reduceMotion: reduceMotion) {
       center = pose.point
-      if pose.travelling { rotation = atan2(-pose.tangent.y, pose.tangent.x) }
+      emphasis = visit.emphasis(at: now, reduceMotion: reduceMotion)
+      rotation = emphasis?.tilt ?? atan2(-pose.tangent.y, pose.tangent.x)
     }
     if let guidance {
       let progress = reduceMotion ? 1 : min(1, (now - guidance.began) / guidance.flight.duration)
@@ -981,15 +1040,23 @@ struct CursorCompanionSnapshot: Codable {
       hidePanel()
       return
     }
+    let owner = sceneVisit?.authority
+    let sceneBounds = owner.flatMap { currentSceneBounds(for: $0) }
+    // The bounds callback can re-enter and submit a replacement visit.
+    guard sceneVisit?.authority == owner else { return }
+    if owner != nil, sceneBounds == nil {
+      endSceneNodeVisit(reason: .hostBoundsUnavailable)
+      renderNow()
+      return
+    }
     var placement = CursorCompanionLayout.placement(
       anchor: center, bubbleSize: view.measure(text: visibleText, maxWidth: 300),
-      display: display, visible: visibleFrame, previous: lastPlacement)
+      display: display, visible: visibleFrame, previous: lastPlacement,
+      sceneTarget: sceneVisit?.target, sceneBounds: sceneBounds)
     if sceneVisit != nil {
       placement = SceneCursorVisit.anchoring(placement, bodyCenter: center)
     }
-    if let visit = sceneVisit, let bounds = currentSceneBounds(for: visit.authority),
-      sceneVisit?.authority == visit.authority
-    {
+    if sceneVisit != nil, let bounds = sceneBounds {
       placement = SceneCursorVisit.avoidingScene(
         placement, bounds: bounds, display: display, visible: visibleFrame)
     }
@@ -1008,7 +1075,7 @@ struct CursorCompanionSnapshot: Codable {
       phase: phase, text: visibleText, level: model?.microphoneLevel ?? 0,
       bodyPoint: placement.bodyPoint, bubbleFrame: placement.bubbleFrame,
       rotation: heading.radians, reduceMotion: reduceMotion,
-      word: guidance == nil || guidanceCaptionActive ? word : nil)
+      word: guidance == nil || guidanceCaptionActive ? word : nil, emphasis: emphasis)
     lastBodyCenter = CGPoint(
       x: placement.frame.minX + placement.bodyPoint.x,
       y: placement.frame.maxY - placement.bodyPoint.y)
@@ -1180,6 +1247,7 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func resumeFollower() {
+    resumeAfterBeat = 0
     // A visible return starts at the submitted glyph. After an exclusion,
     // resume at the real mouse without repainting the former screen target.
     let target = followTarget
@@ -1192,6 +1260,8 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func hidePanel() {
+    handoff = nil
+    resumeAfterBeat = 0
     fixtureMounted = false
     heading = CursorHeading()
     initialized = false

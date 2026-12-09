@@ -367,6 +367,9 @@ import SwiftUI
       model.onNarrationCaptionFinished = { [weak self] context in
         self?.cursor?.finishNarration(context: context)
       }
+      cursor?.onNarrationReveal = { [weak self] context, end in
+        self?.model.advanceExplanationFocus(context, revealedUTF16End: end)
+      }
       cursor?.onNarrationCaptionCompleted = { [weak self] context in
         self?.model.completeExplanationCaption(context: context)
       }
@@ -379,6 +382,7 @@ import SwiftUI
         }
       }
       model.onExplanationFocusStarted = { [weak self] context, presentation in
+        self?.cursor?.prepareSceneTransition(context: context, focusID: presentation.focusID)
         self?.explanationOverlay?.beginSceneFocus(context: context, presentation: presentation)
       }
       model.onExplanationFocusEnded = { [weak self] context in

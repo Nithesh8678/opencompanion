@@ -1,4 +1,6 @@
 import AppKit
+import struct CompanionCore.SceneDocument
+import struct CompanionCore.SceneNode
 import Testing
 
 @testable import OpenCompanion
@@ -17,6 +19,116 @@ import Testing
     #expect(receipt?["result"] as? String == "passed")
     #expect(receipt?["mode"] as? String == "offscreen")
     #expect(receipt?["frontmostUnchanged"] == nil)
+  }
+
+  @Test func silentTeachingReportsCumulativeUTF16AndAllowsSynchronousCancellation() async throws {
+    let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
+    let display = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    let context = VoiceNarrationContext(generation: model.taskGeneration, narrationID: UUID())
+    cursor.beginResponse(generation: context.generation)
+    var ends: [Int] = []
+    cursor.onNarrationReveal = { [weak cursor] owner, end in
+      #expect(owner == context)
+      ends.append(end)
+      if ends.count == 2 { cursor?.cancel(generation: owner.generation) }
+    }
+    let text = "Egg🦋 then caterpillar"
+    let accepted = cursor.beginNarration(text: text, context: context, nativeSpeech: false)
+    #expect(accepted)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ends.count < 2 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    let first = try #require(ends.first)
+    let second = try #require(ends.last)
+    #expect(first < second && second <= text.utf16.count)
+    #expect(second >= "Egg🦋".utf16.count)
+    #expect(cursor.snapshot.text.isEmpty)
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(ends.count == 2 && cursor.snapshot.text.isEmpty)
+  }
+
+  @Test func sameSentenceCanSwitchPartsWithoutDetouringToTheMouse() async throws {
+    let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
+    let display = CGRect(x: 0, y: 0, width: 1_200, height: 800)
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    let document = SceneDocument(
+      id: "lesson", nodes: [
+        SceneNode(id: "first", kind: .rectangle, width: 40, height: 30, fill: "#55BBEE"),
+        SceneNode(id: "second", kind: .ellipse, x: 100, width: 50, height: 50, fill: "#EE8833"),
+      ])
+    model.scene = document
+    model.busy = true
+    let context = VoiceNarrationContext(generation: model.taskGeneration, narrationID: UUID())
+    let lease = UUID()
+    func authority(_ id: String) throws -> SceneFocusAuthority {
+      try .make(presentationLease: lease, generation: context.generation,
+        beatID: context.narrationID, document: document, focusID: id)
+    }
+    let first = try authority("first")
+    let second = try authority("second")
+    cursor.sceneNodeVisitBounds = { _ in display }
+    cursor.beginResponse(generation: context.generation)
+    let caption = "First, notice the tiny egg on this leaf."
+    let speaking = cursor.beginNarration(text: caption, context: context, nativeSpeech: true)
+    #expect(speaking)
+    cursor.updateNarration(
+      .init(
+        token: UUID(), context: context, kind: .range, observedUptime: 1,
+        revealedUTF16End: caption.utf16.count))
+    let started = cursor.visitSceneNode(authority: first, point: CGPoint(x: 210, y: 240))
+    #expect(started)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while cursor.snapshot.bodyCenter.x > 215 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    if ProcessInfo.processInfo.environment["OPENCOMPANION_OFFSCREEN_CURSOR"] == "1" {
+      // Sample the settled contact ring and the actual caption on owned layers.
+      try await Task.sleep(for: .milliseconds(250))
+      let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      let output = root.appendingPathComponent(".build/cursor-acceptance")
+        .appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+      try await cursor.exportSnapshot(to: output.appendingPathComponent("teaching-contact.png"))
+    }
+    let previous = cursor.snapshot.bodyCenter
+    #expect(previous.x < 215)
+    cursor.prepareSceneTransition(context: context, focusID: second.focusID)
+    cursor.cancelSceneNodeVisit(authority: first)
+    #expect(cursor.sceneNodeVisitAuthority == nil)
+    let accepted = cursor.visitSceneNode(authority: second, point: CGPoint(x: 375, y: 230))
+    #expect(accepted && cursor.sceneNodeVisitAuthority == second)
+    #expect(cursor.snapshot.text == caption)
+    #expect(abs(cursor.snapshot.bodyCenter.x - previous.x) < 1)
+    cursor.cancelSceneNodeVisit(authority: first)
+    #expect(cursor.sceneNodeVisitAuthority == second)
+    cursor.cancel(generation: context.generation)
+    #expect(cursor.sceneNodeVisitAuthority == nil && cursor.snapshot.following)
+  }
+
+  @Test func contactRingTracksTheRotatedTipAndClearsOnCancellation() throws {
+    let view = CursorCompanionView(frame: CGRect(x: 0, y: 0, width: 120, height: 100))
+    view.update(
+      phase: .speaking, text: "", level: 0, bodyPoint: CGPoint(x: 50, y: 50),
+      bubbleFrame: .zero, rotation: 0.7, reduceMotion: false, emphasis: .still)
+    let ring = try #require(view.layer?.sublayers?.first { $0.name == "cursor.scene.contact" })
+    let tip = try #require(view.submittedBodyTip)
+    #expect(!ring.isHidden)
+    #expect(hypot(ring.position.x - tip.x, ring.position.y - tip.y) < 0.001)
+    view.reset()
+    #expect(ring.isHidden)
   }
 
   @Test func returningFromAnExclusionWakesTheFollowerWithoutPaintingARevokedFlight() throws {

@@ -12,6 +12,7 @@ struct CursorCaptionWord: Equatable, Sendable {
 /// Passive native presentation only. The coordinator supplies the latest pose
 /// and visible text prefix; this view never samples input or owns a reveal clock.
 @MainActor final class CursorCompanionView: NSView {
+  private let focusRing = CAShapeLayer()
   private let bodyLayer = CAShapeLayer()
   private let bubbleLayer = CAGradientLayer()
   private let bubbleView = CursorCaptionContainer()
@@ -111,7 +112,8 @@ struct CursorCaptionWord: Equatable, Sendable {
   /// 18×22 triangle, pointing right at zero radians. The host owns positioning.
   func update(
     phase: NotchActivityPhase, text: String, level: Double, bodyPoint: CGPoint,
-    bubbleFrame: CGRect, rotation: CGFloat, reduceMotion: Bool, word: CursorCaptionWord? = nil
+    bubbleFrame: CGRect, rotation: CGFloat, reduceMotion: Bool, word: CursorCaptionWord? = nil,
+    emphasis: SceneCursorVisit.Emphasis? = nil
   ) {
     let phaseChanged = self.phase != phase || self.reduceMotion != reduceMotion
     self.phase = phase
@@ -137,6 +139,15 @@ struct CursorCaptionWord: Equatable, Sendable {
       bodyLayer.setAffineTransform(
         CGAffineTransform(rotationAngle: rotation.isFinite ? rotation : 0))
       bodyLayer.shadowOpacity = phase == .idle || phase == .preparing ? 0.20 : 0.45
+      focusRing.isHidden = !validBody || emphasis == nil
+      if let emphasis, validBody {
+        let tip = CursorCompanionGlyph.tipOffset.applying(
+          CGAffineTransform(rotationAngle: rotation.isFinite ? rotation : 0))
+        focusRing.position = CGPoint(x: bodyPoint.x + tip.x, y: bodyPoint.y + tip.y)
+        let scale = emphasis.radius / 12
+        focusRing.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        focusRing.opacity = emphasis.opacity
+      }
       bubbleView.isHidden = !showBubble
       bubbleLayer.isHidden = !showBubble
       bubbleLayer.opacity = captionDismissing ? 0 : 1
@@ -211,6 +222,7 @@ struct CursorCaptionWord: Equatable, Sendable {
     lastWordSerial = nil
     wordView.layer?.removeAllAnimations()
     withoutImplicitAnimations {
+      focusRing.isHidden = true
       bodyLayer.isHidden = false
       bodyLayer.shadowOpacity = 0.20
       bubbleView.isHidden = true
@@ -279,6 +291,19 @@ struct CursorCaptionWord: Equatable, Sendable {
     guard let layer else { return }
     layer.isGeometryFlipped = true
     layer.masksToBounds = true
+    focusRing.name = "cursor.scene.contact"
+    focusRing.bounds = CGRect(x: 0, y: 0, width: 28, height: 28)
+    focusRing.path = CGPath(ellipseIn: focusRing.bounds.insetBy(dx: 2, dy: 2), transform: nil)
+    focusRing.fillColor = nil
+    focusRing.strokeColor = NSColor(srgbRed: 1, green: 0.62, blue: 0.63, alpha: 1).cgColor
+    focusRing.lineWidth = 1.5
+    focusRing.shadowColor = NSColor.black.cgColor
+    focusRing.shadowOffset = .zero
+    focusRing.shadowOpacity = 0.8
+    focusRing.shadowRadius = 1.5
+    focusRing.shadowPath = focusRing.path?.copy(strokingWithWidth: 2, lineCap: .round,
+      lineJoin: .round, miterLimit: 1)
+    layer.addSublayer(focusRing)
     bodyLayer.name = "cursor.body"
     bodyLayer.bounds = CGRect(origin: .zero, size: CursorCompanionGlyph.size)
     let triangle = CGMutablePath()
@@ -342,6 +367,7 @@ struct CursorCaptionWord: Equatable, Sendable {
 
   private func updateScale() {
     let scale = window?.backingScaleFactor ?? 2
+    focusRing.contentsScale = scale
     bodyLayer.contentsScale = scale
     captionView.layer?.contentsScale = scale
     wordView.layer?.contentsScale = scale

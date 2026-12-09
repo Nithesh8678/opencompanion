@@ -23,6 +23,58 @@ struct SceneCursorVisitTests {
     #expect(last.tangent.x.isFinite && last.tangent.y.isFinite)
   }
 
+  @Test func teachingEmphasisBeginsOnlyAtContactAndReducedMotionIsStatic() throws {
+    let visit = try #require(
+      SceneCursorVisit(
+        authority: try authority(), from: origin, point: target, bounds: bounds, at: 10))
+    #expect(visit.emphasis(at: 10.2, reduceMotion: false) == nil)
+    let first = try #require(visit.emphasis(at: 11, reduceMotion: false))
+    let second = try #require(visit.emphasis(at: 12, reduceMotion: false))
+    #expect(first.tilt != second.tilt && first.radius != second.radius)
+    #expect(first.opacity > 0.6 && second.opacity > 0.6)
+    #expect(visit.pose(at: 11)?.point == visit.pose(at: 12)?.point)
+    #expect(visit.emphasis(at: 10, reduceMotion: true) == .still)
+    #expect(visit.emphasis(at: 12, reduceMotion: true) == .still)
+  }
+
+  @Test func nextPartInheritsVelocityAndMovingProjectionDoesNotFallFarBehind() throws {
+    let owner = try authority()
+    let velocity = CGPoint(x: 320, y: -40)
+    var visit = try #require(
+      SceneCursorVisit(
+        authority: owner, from: origin, point: target, bounds: bounds,
+        at: 10, initialVelocity: velocity))
+    #expect(visit.pose(at: 10)?.velocity == velocity)
+    for frame in 1...60 {
+      let time = 11 + Double(frame) / 60
+      let next = CGPoint(x: target.x + CGFloat(frame), y: target.y)
+      let accepted = visit.update(authority: owner, point: next, bounds: bounds, at: time)
+      #expect(accepted)
+      let tipX = try #require(visit.pose(at: time)?.point.x) + SceneCursorVisit.bodyTipOffset.x
+      #expect(abs(tipX - next.x) < 3)
+    }
+    #expect(visit.pose(at: 12.08)?.travelling == false)
+  }
+
+  @Test func teachingCaptionOpensAwayFromCenterAndLeavesThePointClear() {
+    let display = CGRect(x: 0, y: 0, width: 1_440, height: 900)
+    let tray = CGRect(x: 520, y: 230, width: 400, height: 440)
+    for point in [CGPoint(x: 610, y: 590), CGPoint(x: 810, y: 310)] {
+      var last: CursorCompanionPlacement?
+      for width: CGFloat in [45, 140, 285] {
+        let placement = CursorCompanionLayout.placement(
+          anchor: point, bubbleSize: CGSize(width: width, height: 58),
+          display: display, visible: display, previous: last, sceneTarget: point, sceneBounds: tray)
+        let bubble = globalBubble(placement)
+        #expect((bubble.midX < point.x) == (point.x < tray.midX))
+        #expect((bubble.midY < point.y) == (point.y < tray.midY))
+        #expect(!bubble.insetBy(dx: -10, dy: -10).contains(point))
+        #expect(captionBodyGap(placement) <= SceneCursorVisit.maximumCaptionBodyGap)
+        last = placement
+      }
+    }
+  }
+
   @Test func sameAndSubpixelProjectionCallbacksDoNotRestartArrival() throws {
     let authority = try authority()
     var visit = try #require(

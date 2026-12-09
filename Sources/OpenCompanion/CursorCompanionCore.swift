@@ -347,7 +347,7 @@ struct CursorCompanionLayout: Sendable {
   /// The returned panel encloses only the painted body/glow and optional bubble.
   static func placement(
     anchor: CGPoint, bubbleSize: CGSize, display: CGRect, visible: CGRect,
-    previous: CursorCompanionPlacement? = nil
+    previous: CursorCompanionPlacement? = nil, sceneTarget: CGPoint? = nil, sceneBounds: CGRect? = nil
   ) -> CursorCompanionPlacement {
     let display = usable(display) ?? CGRect(x: 0, y: 0, width: 1024, height: 768)
     let intersection = usable(visible).map { display.intersection($0) }
@@ -385,6 +385,13 @@ struct CursorCompanionLayout: Sendable {
         let oldRoom = wasAbove ? above : below
         if oldRoom >= desiredHeight || abs(above - below) < 12 { placeAbove = wasAbove }
       }
+      // Use the final feature, not the moving cursor, to choose the outward
+      // quadrant. Reserve room for later words so a growing caption stays put.
+      if let sceneTarget, let sceneBounds {
+        let preferAbove = sceneTarget.y >= sceneBounds.midY
+        let room = preferAbove ? above : below
+        if room >= max(80, desiredHeight) { placeAbove = preferAbove }
+      }
       let bubbleHeight = min(desiredHeight, placeAbove ? above : below)
       if bubbleHeight > 0 {
         let right = max(0, safe.maxX - body.maxX - gap)
@@ -394,6 +401,11 @@ struct CursorCompanionLayout: Sendable {
           let wasLeft = previous.bubbleFrame.midX < previous.bodyPoint.x
           let oldRoom = wasLeft ? left : right
           if oldRoom >= bubbleWidth || abs(left - right) < 12 { placeLeft = wasLeft }
+        }
+        if let sceneTarget, let sceneBounds {
+          let preferLeft = sceneTarget.x < sceneBounds.midX
+          let room = preferLeft ? left : right
+          if room >= max(260, bubbleWidth) { placeLeft = preferLeft }
         }
         let x = placeLeft ? body.minX - gap - bubbleWidth : body.maxX + gap
         let y = placeAbove ? body.maxY + gap : body.minY - gap - bubbleHeight
@@ -468,7 +480,10 @@ struct CursorFlight: Sendable {
   private let control: CGPoint
   private let initialVelocity: CGPoint?
 
-  init(start: CGPoint, end: CGPoint, initialVelocity: CGPoint? = nil) {
+  init(
+    start: CGPoint, end: CGPoint, initialVelocity: CGPoint? = nil,
+    trackingProjection: Bool = false
+  ) {
     let start = Self.safe(start, fallback: .zero)
     let end = Self.safe(end, fallback: start)
     self.start = start
@@ -480,7 +495,11 @@ struct CursorFlight: Sendable {
     let dx = end.x - start.x
     let dy = end.y - start.y
     let distance = hypot(dx, dy)
-    duration = min(0.65, max(0.18, Double(distance) / 1400))
+    // A moving projected part can update every frame. Repeatedly starting a
+    // full teaching flight for a two-point change leaves the pointer behind.
+    duration = trackingProjection
+      ? min(0.48, max(0.055, Double(distance) / 1_800))
+      : min(0.65, max(0.18, Double(distance) / 1_400))
     var normal = distance > 0 ? CGPoint(x: -dy / distance, y: dx / distance) : .zero
     if normal.y < 0 { normal = CGPoint(x: -normal.x, y: -normal.y) }
     let bow = min(60, distance * 0.12)

@@ -207,8 +207,12 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
       switch phase {
       case .queued:
         if let document = beat.document {
+          // Compare against the last presented snapshot, never a newer queued
+          // revision. An explicit, admission-checked focus always takes priority.
+          let focus = beat.focusID
+            ?? SceneFocus.introducedPart(in: document, after: currentPresentation?.document)
           let presentation = ExplanationPresentation(
-            beatID: beat.id, generation: owner.generation, document: document, focusID: beat.focusID
+            beatID: beat.id, generation: owner.generation, document: document, focusID: focus
           )
           currentPresentation = presentation
           phase = Self.hasRenderableContent(document) ? .awaitingRender : .readyForNarration

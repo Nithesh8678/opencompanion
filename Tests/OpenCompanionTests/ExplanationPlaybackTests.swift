@@ -181,6 +181,25 @@ import Testing
     #expect(presentations[0].document == first && presentations[1].document == second)
   }
 
+  @Test func inferredCueUsesPresentationOrderAndExplicitFocusWins() throws {
+    let playback = ExplanationPlayback()
+    var contexts: [VoiceNarrationContext] = []
+    playback.onNarration = { context, _ in contexts.append(context) }
+    playback.begin(generation: 27)
+    try playback.enqueue(document: document(), narration: nil)
+    try playback.enqueue(document: document(revision: 2, count: 2), narration: "Next part.")
+    try playback.enqueue(
+      document: document(revision: 3, count: 3), narration: "Return to the first.", focusID: "part-0")
+    let first = try #require(playback.currentPresentation)
+    #expect(first.focusID == "part-0")
+    #expect(ack(first, playback))
+    let second = try #require(playback.currentPresentation)
+    #expect(second.focusID == "part-1")
+    #expect(ack(second, playback))
+    #expect(playback.completeNarration(context: try #require(contexts.first)))
+    #expect(playback.currentPresentation?.focusID == "part-0")
+  }
+
   @Test func activityCallbackCanInvalidateBeforePresentation() throws {
     let playback = ExplanationPlayback()
     var presentations = 0

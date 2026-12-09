@@ -12,7 +12,7 @@ struct CodexSceneStartModeTests {
     // Guidance includes
     // bounded workflow assessments and visible checkbox hit-area grounding. Notebook
     // snapshots intentionally include the richer native geometry vocabulary and
-    // shared organic-form/process guidance. New NDJSON lessons also use the compact
+    // spoken label cues and shared organic-form/process guidance. New NDJSON lessons also use the compact
     // first-mesh contract; retained edits and implicit intro-first stay distinct.
     let cases: [(ResponsePolicy, String)] = [
       (
@@ -25,11 +25,11 @@ struct CodexSceneStartModeTests {
       ),
       (
         .init(route: .notebook, includesExistingNotebook: false),
-        "9acd06bfde14bd50215cede7de4ffb6ee870482446496356041c5e7f519de356"
+        "04be7691d927e680b128a31ab0ae7805378ee25d32f4fafd29f238de413a684f"
       ),
       (
         .init(route: .notebook, includesExistingNotebook: true),
-        "8459c043ebac3cde81a1ce1ae736f0cc0fc5eec1fad8e593f9eb26eff3b0f4c3"
+        "93b0ab213e0e9c76033684090f6b2b5f549c2911346dab40f6076798eb2d5cfb"
       ),
     ]
     for (policy, expected) in cases {

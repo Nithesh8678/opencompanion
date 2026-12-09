@@ -5,6 +5,35 @@ import Testing
 @testable import OpenCompanion
 
 struct SceneFocusTests {
+  @Test func initialTeachingCueRequiresAnUnambiguousNewPart() throws {
+    let first = try fixture().validated()
+    #expect(SceneFocus.introducedPart(in: first, after: nil) == "part")
+    #expect(SceneFocus.introducedPart(in: first, after: first) == nil)
+    var next = first
+    next.revision += 1
+    next.nodes.append(mesh("second"))
+    #expect(SceneFocus.introducedPart(in: next, after: first) == "second")
+    #expect(SceneFocus.introducedPart(in: next, after: nil) == nil)
+    next.nodes.append(.init(
+      id: "name", kind: .text, width: 120, height: 40, text: "Rotor",
+      spatial3D: .init(labelAnchor: .init(targetID: "second"))))
+    let labeled = try next.validated()
+    #expect(SceneFocus.introducedPart(in: labeled, after: nil) == "second")
+    next.nodes.append(.init(
+      id: "other", kind: .text, width: 120, height: 40, text: "Axle",
+      spatial3D: .init(labelAnchor: .init(targetID: "part"))))
+    #expect(SceneFocus.introducedPart(in: next, after: nil) == nil)
+  }
+
+  @Test func inferredFocusCannotBypassAncestryOrChooseTextByName() {
+    let hidden = SceneNode(id: "hidden", kind: .group, opacity: 0)
+    let box = SceneNode(id: "box", kind: .rectangle, width: 40, height: 20, parentID: hidden.id)
+    let label = SceneNode(id: "label", kind: .text, text: "Box")
+    let document = SceneDocument(nodes: [hidden, box, label])
+    #expect(SceneFocus.introducedPart(in: document, after: nil) == nil)
+    #expect(SceneFocus.introducedPart(in: .init(nodes: [label]), after: nil) == nil)
+  }
+
   @Test func absentFocusAddsNoCapabilityAndExactIDsRemainUnmodified() throws {
     let document = try fixture().validated()
     #expect(try SceneFocus.validate(nil, in: document) == nil)

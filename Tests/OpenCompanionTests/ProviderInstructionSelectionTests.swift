@@ -5,6 +5,29 @@ import Testing
 @testable import OpenCompanion
 
 struct ProviderInstructionSelectionTests {
+  @Test func teachingDirectionsMatchEachTransportAndStayOutOfScreenGuidance() {
+    let spatial = ResponsePolicy(
+      route: .notebook, includesExistingNotebook: false, requiredVisual: .spatial3D)
+    let diagram = ResponsePolicy(
+      route: .notebook, includesExistingNotebook: false, requiredVisual: .diagram2D)
+    for policy in [spatial, diagram] {
+      let prompt = ReasoningProvider.baseInstructions(for: policy)
+      #expect(prompt.contains("exact short label in the spoken sentence"))
+      #expect(prompt.contains("set focusID to the exact stable node ID"))
+      #expect(prompt.contains("characteristic silhouettes with filled paths"))
+    }
+    let structured = ReasoningProvider.standaloneStructuredSceneInstructions(for: spatial)
+    #expect(structured.contains("Immediately follow each teaching scene with its spoken text unit"))
+    #expect(!structured.contains("Attach narration to its scene"))
+    #expect(!structured.contains(#""connectors":["#))
+    let steps = ReasoningProvider.standaloneStructuredSpatialStepsInstructions
+    #expect(steps.contains("exact short label in the spoken sentence"))
+    #expect(!steps.contains("set focusID"))
+    let guidance = ReasoningProvider.baseInstructions(
+      for: .init(route: .screenGuidance, includesExistingNotebook: false))
+    #expect(!guidance.contains("exact short label in the spoken sentence"))
+  }
+
   @Test func compactStartupRequiresARealPartAndCompletesLabelsWithoutChangingOtherFormats() {
     let policy = ResponsePolicy(route: .notebook, includesExistingNotebook: false)
     for mode in [CodexSceneStartMode.introductionFirst, .geometryFirst] {

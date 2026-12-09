@@ -14,6 +14,38 @@ enum SceneFocus {
     return focusID
   }
 
+  /// Recover a missing teaching cue from scene structure alone. Only a newly
+  /// introduced drawable or its explicit spatial label link can identify a part.
+  /// This never grants desktop authority. The renderer still verifies visibility.
+  static func introducedPart(in document: SceneDocument, after previous: SceneDocument?) -> String? {
+    guard document.nodes.count <= 1_024 else { return nil }
+    let priorIDs: Set<String>
+    if let previous, previous.id == document.id {
+      guard previous.revision < document.revision else { return nil }
+      priorIDs = Set(previous.nodes.map(\.id))
+    } else {
+      priorIDs = []
+    }
+
+    var parts = Set<String>()
+    var labeled = Set<String>()
+    for node in document.nodes where !priorIDs.contains(node.id) && node.opacity > 0 {
+      if node.kind == .text {
+        if let anchor = node.spatial3D?.labelAnchor,
+          !node.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          labeled.insert(anchor.targetID)
+        }
+      } else if drawable(node) {
+        parts.insert(node.id)
+      }
+    }
+    // Never choose by insertion order when a step adds multiple objects.
+    let candidates = parts.count == 1 ? parts : parts.intersection(labeled)
+    guard candidates.count == 1, let id = candidates.first else { return nil }
+    return try? validate(id, in: document)
+  }
+
   fileprivate struct Snapshot: Equatable, Sendable {
     let target: SceneNode
     /// Immediate parent first; exact rendering properties remain authoritative.

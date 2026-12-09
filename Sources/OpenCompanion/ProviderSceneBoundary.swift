@@ -8,6 +8,14 @@ enum ProviderSceneBoundary {
     _ unit: ProviderUnit, to document: SceneDocument, baseRevision: Int,
     limits: SceneLimits = .init()
   ) throws -> SceneDocument {
+    try admit(unit, to: document, baseRevision: baseRevision, limits: limits).document
+  }
+
+  /// Keep the exact normalized operations for replay, including compiled connectors.
+  static func admit(
+    _ unit: ProviderUnit, to document: SceneDocument, baseRevision: Int,
+    limits: SceneLimits = .init()
+  ) throws -> (document: SceneDocument, transaction: SceneTransaction) {
     if let narration = unit.narration, narration.utf8.count > 32_000 {
       throw ProviderError.message("Oversized scene narration.")
     }
@@ -92,12 +100,11 @@ enum ProviderSceneBoundary {
     }
     var candidate = document
     if let title = unit.title { candidate.title = String(title.prefix(200)) }
-    let accepted = try candidate.applying(
-      SceneTransaction(
-        baseDocumentRevision: baseRevision, operations: operations, surfaceID: document.id),
-      limits: limits)
+    let transaction = SceneTransaction(
+      baseDocumentRevision: baseRevision, operations: operations, surfaceID: document.id)
+    let accepted = try candidate.applying(transaction, limits: limits)
     _ = try SceneFocus.validate(unit.focusID, in: accepted, limits: limits)
-    return accepted
+    return (accepted, transaction)
   }
 
   private static func replacementFields(_ node: SceneNode) -> ScenePatch {

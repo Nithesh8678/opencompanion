@@ -27,10 +27,10 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
 /// Sequential presentation and narration admission. No timer estimates speech progress.
 /// The host admits canonical transactions first, then enqueues immutable snapshots.
 @MainActor final class ExplanationPlayback {
-  static let maximumPendingBeats = 64
-  static let maximumNodeReferences = 8_192
-  static let maximumNarrationBytes = 128 * 1_024
-  static let maximumParagraphBytes = 32_000
+  nonisolated static let maximumPendingBeats = 64
+  nonisolated static let maximumNodeReferences = 8_192
+  nonisolated static let maximumNarrationBytes = 128 * 1_024
+  nonisolated static let maximumParagraphBytes = 32_000
 
   var onPresent: ((ExplanationPresentation) -> Void)?
   var onNarration: ((VoiceNarrationContext, String) -> Void)?
@@ -232,7 +232,7 @@ enum ExplanationPlaybackError: Error, Equatable, LocalizedError {
   }
 
   /// Matches ExplanationOverlay's first-group/anchored-label mounting policy.
-  private static func hasRenderableContent(_ document: SceneDocument) -> Bool {
+  nonisolated static func hasRenderableContent(_ document: SceneDocument) -> Bool {
     document.nodes.contains { node in
       switch node.kind {
       case .group: false

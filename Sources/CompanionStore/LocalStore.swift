@@ -52,6 +52,17 @@ public actor LocalStore {
     }
   }
 
+  /// Encode potentially large local drawings on the same serial actor as the
+  /// write so a later, smaller transcript cannot finish encoding ahead of it.
+  @discardableResult
+  public func saveConversation<Transcript: Encodable & Sendable>(
+    id: String, title: String, body: String, encoding transcript: Transcript
+  ) throws -> StoredRecord? {
+    try Task.checkCancellation()
+    return try saveConversation(
+      id: id, title: title, body: body, payload: JSONEncoder().encode(transcript))
+  }
+
   private func writeRecord(
     id: String, kind: String, title: String, body: String, payload: Data?
   ) throws -> StoredRecord {
@@ -241,7 +252,9 @@ public actor LocalStore {
     return record
   }
 
-  public func records(kind: String? = nil, query: String = "") throws -> [StoredRecord] {
+  public func records(
+    kind: String? = nil, query: String = "", includeConversationPayloads: Bool = true
+  ) throws -> [StoredRecord] {
     var predicates: [String] = []
     var values: [SQLValue] = []
     if let kind {
@@ -255,8 +268,15 @@ public actor LocalStore {
       values += [.text("%\(escaped)%"), .text("%\(escaped)%")]
     }
     let filter = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+    // Library rows reopen the latest transcript by ID. Avoid materializing
+    // every saved drawing during a search or sidebar refresh.
+    let columns =
+      includeConversationPayloads
+      ? "*"
+      : "id,kind,title,body,CASE WHEN kind='conversation' THEN NULL ELSE payload END,created_at,updated_at"
     return try database.query(
-      "SELECT * FROM records" + filter + " ORDER BY updated_at DESC, id", values, map: Self.record)
+      "SELECT " + columns + " FROM records" + filter + " ORDER BY updated_at DESC, id",
+      values, map: Self.record)
   }
 
   public func deleteRecord(id: String) throws {

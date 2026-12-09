@@ -160,6 +160,22 @@ struct ChatLine: Identifiable, Codable, Sendable {
   var id = UUID()
   var role: String
   var text: String
+  /// Local transcript attachment, removed before constructing any provider input.
+  var drawing: Data? = nil
+}
+
+extension ChatLine {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(UUID.self, forKey: .id)
+    role = try values.decode(String.self, forKey: .role)
+    text = try values.decode(String.self, forKey: .text)
+    if role == "assistant", let encoded = try? values.decode(String.self, forKey: .drawing),
+      encoded.utf8.count <= ((DrawingReplay.maximumBytes + 2) / 3) * 4
+    {
+      drawing = Data(base64Encoded: encoded)
+    }
+  }
 }
 
 actor ReasoningProvider {

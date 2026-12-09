@@ -38,7 +38,7 @@ struct CompanionTranscriptView: View {
               VStack(spacing: 0) {
                 LazyVStack(alignment: .leading, spacing: 15) {
                   ForEach(model.messages) { line in
-                    TranscriptBubble(line: line).id(line.id)
+                    TranscriptBubble(model: model, line: line).id(line.id)
                   }
                   if showsFollowUps { FollowUpPills(model: model) }
                   if model.busy {
@@ -312,8 +312,10 @@ private struct TranscriptEdgePreference: PreferenceKey {
 }
 
 private struct TranscriptBubble: View {
+  @ObservedObject var model: AppModel
   let line: ChatLine
   private var isUser: Bool { line.role == "user" }
+  private var playing: Bool { model.replayedDrawingID == line.id && model.presentingExplanation }
   var body: some View {
     HStack(alignment: .bottom, spacing: 0) {
       if isUser { Spacer(minLength: 55) }
@@ -342,10 +344,26 @@ private struct TranscriptBubble: View {
             RoundedRectangle(cornerRadius: 17)
               .stroke(.white.opacity(isUser ? 0.25 : 0.06), lineWidth: 0.7)
           }
+        if !isUser, line.drawing != nil {
+          Button {
+            if playing { model.stop() } else { model.replayDrawing(messageID: line.id) }
+          } label: {
+            Label(
+              playing ? "Stop replay" : "Replay drawing",
+              systemImage: playing ? "stop.fill" : "arrow.counterclockwise")
+              .font(.system(size: 12, weight: .medium))
+              .padding(.horizontal, 12).padding(.vertical, 7)
+              .background(WorkspacePalette.raised, in: Capsule())
+          }
+          .buttonStyle(.plain)
+          .disabled(model.busy || model.listening || model.pushToTalkActive)
+          .accessibilityIdentifier("chat.drawing.\(line.id)")
+          .help(playing ? "Stop this drawing" : "Play the original drawing and explanation again")
+        }
       }.frame(maxWidth: 700, alignment: isUser ? .trailing : .leading)
       if !isUser { Spacer(minLength: 45) }
     }.frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-      .accessibilityElement(children: .combine)
+      .accessibilityElement(children: line.drawing == nil ? .combine : .contain)
   }
 }
 

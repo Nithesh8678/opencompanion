@@ -813,7 +813,9 @@ import SwiftUI
           pendingSpeech: model.voice.hasPendingSpeech,
           explanationVisible: model.presentingExplanation || explanationPanel?.isVisible == true
             || generatedImageCard.isVisible
-            || model.scene.map { explanationOverlay?.isVisible(documentID: $0.id) == true } == true,
+            || model.explanationDisplayDocument.map {
+              explanationOverlay?.isVisible(documentID: $0.id) == true
+            } == true,
           hasDraft: !model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
         mode: mode)
       NSApp.terminate(nil)
@@ -859,10 +861,12 @@ import SwiftUI
     guard let document = model.explanationDisplayDocument else { return }
     // An explicitly opened editor keeps its editing surface during same-doc
     // revisions. A newly generated document uses the passive presentation.
-    if notebookEditorCanvas()?.renderedDocumentID == document.id { return }
+    if model.replayedDrawingID == nil, notebookEditorCanvas()?.renderedDocumentID == document.id {
+      return
+    }
     guard let screen = boundExplanationDisplay() else { return }
     generatedImageCard.dismiss()
-    unmountNotebookEditor()
+    if model.replayedDrawingID == nil { unmountNotebookEditor() }
     if explanationOverlay == nil {
       explanationOverlay = ExplanationOverlay(model: model) { [weak self] in self?.model.stop() }
       explanationOverlay?.onSceneFocusPoint = { [weak self] authority, point in

@@ -64,6 +64,7 @@ enum ExplanationOverlayLayout {
   private var availability = ExplanationOverlayAvailability()
   private var displayID: CGDirectDisplayID?
   private(set) var documentID: String?
+  private var replayGeneration: UInt64?
   private(set) var presentationLease: UUID?
   private struct NarratedFocus {
     let context: VoiceNarrationContext
@@ -132,6 +133,7 @@ enum ExplanationOverlayLayout {
     dismiss()
     guard availability.canPresent else { return }
     documentID = document.id
+    if let model, model.replayedDrawingID != nil { replayGeneration = model.taskGeneration }
     presentationLease = UUID()
     displayID =
       (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
@@ -216,6 +218,7 @@ enum ExplanationOverlayLayout {
     orbitHint = nil
     titleLabel = nil
     documentID = nil
+    replayGeneration = nil
     presentationLease = nil
     displayID = nil
     canvas?.onTimeChange = nil
@@ -399,8 +402,11 @@ enum ExplanationOverlayLayout {
   }
 
   private func refresh() {
-    guard let documentID, let model, let document = model.explanationDisplayDocument else { return }
-    guard document.id == documentID else {
+    guard let documentID, let model else { return }
+    let activeReplay = model.replayedDrawingID == nil ? nil : model.taskGeneration
+    guard replayGeneration == activeReplay, let document = model.explanationDisplayDocument,
+      document.id == documentID
+    else {
       dismiss()
       return
     }
@@ -419,11 +425,20 @@ enum ExplanationOverlayLayout {
       return
     }
     titleLabel?.stringValue = String(document.title.prefix(100))
-    canvas.onTimeChange = { [weak model] time in model?.playTime = time }
-    canvas.configureClock(
-      documentID: document.id, time: model.playTime,
-      playing: model.playing && !document.animations.isEmpty,
-      speed: model.speed, seekRevision: model.seekRevision)
+    if replayGeneration != nil {
+      // The fresh overlay owns this clock. Seeking an old answer must never
+      // move the editor's playhead or inherit a later notebook's paused state.
+      canvas.onTimeChange = nil
+      canvas.configureClock(
+        documentID: document.id, time: 0, playing: !document.animations.isEmpty,
+        speed: model.speed, seekRevision: 0)
+    } else {
+      canvas.onTimeChange = { [weak model] time in model?.playTime = time }
+      canvas.configureClock(
+        documentID: document.id, time: model.playTime,
+        playing: model.playing && !document.animations.isEmpty,
+        speed: model.speed, seekRevision: model.seekRevision)
+    }
     let submitted = canvas.render(
       document, time: canvas.currentTime, selectedID: nil,
       presentationGeneration: model.taskGeneration)
@@ -459,16 +474,7 @@ enum ExplanationOverlayLayout {
   }
 
   static func hasRenderableContent(_ document: SceneDocument) -> Bool {
-    document.nodes.contains { node in
-      switch node.kind {
-      case .group: return false
-      case .mesh: return node.spatial3D?.geometry != nil || node.spatial3D == nil
-      case .text: return node.spatial3D?.labelAnchor == nil && !node.text.isEmpty
-      case .path, .line, .arrow:
-        return node.points.count >= 2 || node.subpaths.contains { $0.count >= 2 }
-      case .rectangle, .ellipse: return node.width > 0 && node.height > 0
-      }
-    }
+    ExplanationPlayback.hasRenderableContent(document)
   }
 }
 

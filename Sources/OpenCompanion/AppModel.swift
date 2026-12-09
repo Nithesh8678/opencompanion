@@ -90,6 +90,8 @@ struct ResponseInputPlan: Sendable {
   @Published var busy = false
   @Published private(set) var presentingExplanation = false
   @Published private(set) var explanationPresentation: ExplanationPresentation?
+  @Published private(set) var replayedDrawingID: UUID?
+  private var drawingRecording: DrawingReplay.Recording?
   @Published var listening = false
   @Published var pushToTalkActive = false
   @Published var voiceInputState = "Ready"
@@ -498,7 +500,7 @@ struct ResponseInputPlan: Sendable {
   func reload() async {
     guard let store else { return }
     do {
-      records = try await store.records(query: search)
+      records = try await store.records(query: search, includeConversationPayloads: false)
       jobs = try await store.jobs()
     } catch { showError(error) }
   }
@@ -545,7 +547,9 @@ struct ResponseInputPlan: Sendable {
     }
   }
   private var notebookContextIsVisible: Bool {
-    guard section == "Notebook", let documentID = scene?.id else { return false }
+    guard replayedDrawingID == nil, section == "Notebook", let documentID = scene?.id else {
+      return false
+    }
     return isScenePresentationVisible?(documentID) == true
   }
 
@@ -751,7 +755,9 @@ struct ResponseInputPlan: Sendable {
     record("turn.declaredEnd.textSubmit")
     // Provider control instructions never become visible or persisted messages.
     // Guidance history below still receives the full private continuation text.
-    messages.append(ChatLine(role: "user", text: transcriptText ?? text))
+    let question = ChatLine(role: "user", text: transcriptText ?? text)
+    messages.append(question)
+    if policy.allowsNotebook { drawingRecording = .init(questionID: question.id) }
     // Guidance needs the current goal and preceding step, rather than unrelated
     // lesson/chat history that increases both latency and evidence ambiguity.
     let history: [ChatLine]
@@ -863,8 +869,9 @@ struct ResponseInputPlan: Sendable {
           try await self?.acceptTextPreview(value, generation: current)
         }
         self.setGuidanceStage(.provider, generation: current)
+        let providerHistory = history.map { ChatLine(id: $0.id, role: $0.role, text: $0.text) }
         let reasoningInput = ReasoningTurnInput(
-          messages: history, context: turnContext, image: turnImage, scene: activeScene,
+          messages: providerHistory, context: turnContext, image: turnImage, scene: activeScene,
           responsePolicy: turnPolicy)
         if let responseStream = self.responseStream {
           try await responseStream(reasoningInput, handler, preview)
@@ -909,6 +916,10 @@ struct ResponseInputPlan: Sendable {
           try Task.checkCancellation()
           guard current == self.generation, self.scene == document else { throw CancellationError() }
           guard drawable else { throw ProviderError.message(required.missingResultMessage) }
+        }
+        if self.committedSceneForTurn {
+          await self.attachDrawingReplay(generation: current)
+          guard current == self.generation else { return }
         }
         if liveTurn {
           if !self.acceptedGuidanceTarget { self.scrollPreview.stop() }
@@ -2175,7 +2186,9 @@ struct ResponseInputPlan: Sendable {
         try explanationPlayback.checkCapacity(document: nil, narration: text)
       }
       if followUpRow != nil { clearFollowUps() }
-      messages.append(ChatLine(role: "assistant", text: text))
+      let line = ChatLine(role: "assistant", text: text)
+      messages.append(line)
+      drawingRecording?.appendText(line)
       if responsePolicy.route == .screenGuidance { guidanceNarration = text }
       record("semantic.text.accepted")
       if explanationPlaybackEnabled {
@@ -2195,12 +2208,13 @@ struct ResponseInputPlan: Sendable {
       if !outputSceneIncludesExistingNotebook, let base = unit.baseDocumentRevision, base != 0 {
         throw ProviderError.message("A new notebook must start at document revision zero.")
       }
-      let document = try ProviderSceneBoundary.applying(
+      let accepted = try ProviderSceneBoundary.admit(
         unit,
         to: outputSceneIncludesExistingNotebook
           ? scene ?? SceneDocument(title: unit.title ?? "Explanation", width: 900, height: 560)
           : SceneDocument(title: unit.title ?? "Explanation", width: 900, height: 560),
         baseRevision: outputSceneIncludesExistingNotebook ? expectedBase : 0)
+      let document = accepted.document
       if let narration = unit.narration, narration.utf8.count > 32_000 {
         throw ProviderError.message("Oversized scene narration.")
       }
@@ -2235,9 +2249,15 @@ struct ResponseInputPlan: Sendable {
           onSceneReady?()
         }
       }
-      if let narration = unit.narration, !narration.isEmpty {
-        messages.append(ChatLine(role: "assistant", text: narration))
-        if !explanationPlaybackEnabled { speakNarration(narration) }
+      guard self.generation == generation else { throw CancellationError() }
+      let narration = unit.narration.flatMap {
+        $0.isEmpty ? nil : ChatLine(role: "assistant", text: $0)
+      }
+      drawingRecording?.appendScene(
+        document, transaction: accepted.transaction, narration: narration, focusID: unit.focusID)
+      if let narration {
+        messages.append(narration)
+        if !explanationPlaybackEnabled { speakNarration(narration.text) }
       }
       record("visual.accepted")
     case "target":
@@ -2418,15 +2438,96 @@ struct ResponseInputPlan: Sendable {
     if voice.speak(text) { _ = narrationGate.admit(text) }
   }
 
+  private func attachDrawingReplay(generation: UInt64) async {
+    guard let recording = drawingRecording, let document = scene,
+      messages.last(where: { $0.role == "user" })?.id == recording.questionID
+    else { return }
+    drawingRecording = nil
+    let answerID = recording.answerID ?? UUID()
+    let remaining = messages.reduce(DrawingReplay.conversationBudget) {
+      $0 - ($1.drawing?.count ?? 0)
+    }
+    do {
+      let data = try await recording.encode(
+        answerID: answerID, final: document, remaining: remaining)
+      guard self.generation == generation, !Task.isCancelled, scene == document,
+        messages.last(where: { $0.role == "user" })?.id == recording.questionID
+      else { return }
+      if recording.answerID == nil {
+        messages.append(
+          ChatLine(id: answerID, role: "assistant", text: document.title, drawing: data))
+      } else if let index = messages.lastIndex(where: {
+        $0.id == answerID && $0.role == "assistant"
+      }) {
+        messages[index].drawing = data
+      }
+    } catch {
+      guard self.generation == generation, !Task.isCancelled else { return }
+      notice =
+        "The drawing is available now, but replay could not be saved. " + error.localizedDescription
+    }
+  }
+
+  /// A replay owns only a presentation generation. No notebook edit, transcript
+  /// message, screen request or provider call is issued by this path.
+  @discardableResult func replayDrawing(messageID: UUID) -> Task<Void, Never>? {
+    guard !busy, !listening, !pushToTalkActive,
+      let index = messages.firstIndex(where: { $0.id == messageID }),
+      messages[index].role == "assistant", let data = messages[index].drawing,
+      let questionID = messages[..<index].last(where: { $0.role == "user" })?.id
+    else { return nil }
+    stop()
+    error = nil
+    let policy = ResponsePolicy(
+      route: .notebook, includesExistingNotebook: false, permitsScreenEvidence: false)
+    let current = beginResponseGeneration(policy)
+    outputSceneBinding = nil
+    explanationPresentation = nil
+    replayedDrawingID = messageID
+    turn = Task { @MainActor [weak self] in
+      do {
+        let beats = try await DrawingReplay.playback(
+          data, questionID: questionID, answerID: messageID)
+        guard let self, self.generation == current, self.replayedDrawingID == messageID,
+          !Task.isCancelled
+        else { return }
+        self.onCursorResponseStarted?(current, false)
+        for beat in beats {
+          guard self.generation == current, self.replayedDrawingID == messageID else { return }
+          try self.explanationPlayback.enqueue(
+            document: beat.document, narration: beat.narration, focusID: beat.focusID)
+        }
+      } catch {
+        guard let self, self.generation == current else { return }
+        self.finishTurnFailure(error: error, generation: current, policy: policy)
+      }
+    }
+    return turn
+  }
+
   func acknowledgeExplanationRenderSubmitted(_ presentation: ExplanationPresentation) {
     guard explanationPlaybackEnabled, presentation == explanationPresentation,
       presentation.generation == generation, scene == explanationCanonicalTip
     else { return }
-    if explanationRenderWaitID == presentation.beatID {
-      explanationRenderWait?.cancel()
-      explanationRenderWait = nil
-      explanationRenderWaitID = nil
+    guard explanationRenderWaitID == presentation.beatID else { return }
+    explanationRenderWait?.cancel()
+    explanationRenderWaitID = nil
+    if replayedDrawingID != nil {
+      // Cached steps can otherwise replace each other within a single display frame.
+      explanationRenderWait = Task { @MainActor [weak self] in
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        self?.advanceRenderedExplanation(presentation)
+      }
+    } else {
+      advanceRenderedExplanation(presentation)
     }
+  }
+
+  private func advanceRenderedExplanation(_ presentation: ExplanationPresentation) {
+    guard presentation == explanationPresentation, presentation.generation == generation,
+      explanationPlaybackEnabled, scene == explanationCanonicalTip
+    else { return }
+    explanationRenderWait = nil
     if explanationPlayback.acknowledgeRenderSubmitted(
       beatID: presentation.beatID, generation: presentation.generation,
       documentID: presentation.document.id, revision: presentation.document.revision)
@@ -2553,6 +2654,11 @@ struct ResponseInputPlan: Sendable {
   }
 
   private func cancelExplanationPlayback(stopSpeech: Bool) {
+    drawingRecording = nil
+    if replayedDrawingID != nil {
+      replayedDrawingID = nil
+      explanationPresentation = nil
+    }
     let owned = explanationPlaybackEnabled
     let endedFocus = currentExplanationNarration?.context
     explanationPlaybackEnabled = false
@@ -3067,7 +3173,11 @@ struct ResponseInputPlan: Sendable {
           guard latest.kind == "conversation", let data = latest.payload else {
             throw StoreError.invalidValue("The saved conversation has no readable transcript.")
           }
-          let lines = try JSONDecoder().decode([ChatLine].self, from: data)
+          let lines = try await DrawingReplay.restoreTranscript(data)
+          try Task.checkCancellation()
+          guard generation == expectedGeneration, conversationID == emptyConversationID else {
+            return
+          }
           conversationID = latest.id
           messages = lines
           section = "Companion"
@@ -3155,7 +3265,7 @@ struct ResponseInputPlan: Sendable {
     do {
       let saved = try await store.saveConversation(
         id: id, title: String(lines.first?.text.prefix(90) ?? "Conversation"),
-        body: lines.map(\.text).joined(separator: "\n"), payload: JSONEncoder().encode(lines))
+        body: lines.map(\.text).joined(separator: "\n"), encoding: lines)
       if saved == nil, conversationID == id {
         notice = "This conversation was deleted. Start a new chat to save another conversation."
       }

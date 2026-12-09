@@ -26,6 +26,8 @@ Global voice observation needs macOS Input Monitoring or Accessibility access. V
 
 For a walkthrough, turn on **Screen guidance**, hold **Control + Option**, ask for a task or a tour and release. The cursor traces the relevant control and explains it. Try “Walk me through the controls on this page” or “Guide me through creating a table and check that it was saved.” You perform the clicks. Keep the result visible so the guide can check it. A solid action outline is ready to use. Supported field and checkbox changes can be verified on the Mac in under a second. Unfamiliar screens still need model time. [How tracking and completion work](docs/GUIDANCE-WORKFLOW.md) · [Measured timings](docs/GUIDANCE-LATENCY.md).
 
+For faster first marks, enable **Settings → Cursor → Analyze while I speak**. With screen guidance armed, the Mac can inspect the display under the pointer and send a screenshot and partial speech to the signed-in model during the hold. Release still triggers a fresh check. Leave this off if you need to finish speaking before sharing. See [privacy](docs/PRIVACY.md).
+
 If the shortcut is unavailable, choose **Set up voice** in the peek, then **Allow global voice shortcut…** in Settings. Enable the installed OpenCompanion in macOS Input Monitoring and quit/reopen it. Allow the first Microphone/Speech prompts, release the keys to interact with the prompt, then start a fresh hold.
 
 Visual lessons start with a diagram or a rotatable 3D model. The assistant can add up to two small canvases for key ideas, equations or worked examples. The cursor points to parts, writes labels and notes progressively, then returns to the illustration. Replay follows the saved teaching order. Reduce Motion shows the text immediately.

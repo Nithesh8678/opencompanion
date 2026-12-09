@@ -73,15 +73,15 @@ import CryptoKit
     if let captured = clock["guidance.capture.accepted"] {
       ms["captureToAccepted"] = (captured - capture) * 1_000
     }
-    if let request = clock["guidance.provider.requestStarted"] {
+    if let request = clock["guidance.provider.requestStarted"], request <= mounted {
       ms["requestToMount"] = (mounted - request) * 1_000
       if let stage = clock["guidance.stage.provider"] {
         ms["providerStageToRequest"] = (request - stage) * 1_000
       }
     }
-    if let sent = clock["guidance.provider.turnSubmitted"] {
+    if let sent = clock["guidance.provider.turnSubmitted"], sent <= mounted {
       ms["submissionToMount"] = (mounted - sent) * 1_000
-      if let first = clock["guidance.provider.firstTextDelta"] {
+      if let first = clock["guidance.provider.firstTextDelta"], first <= mounted {
         ms["submissionToFirstDelta"] = (first - sent) * 1_000
         ms["firstDeltaToMount"] = (mounted - first) * 1_000
       }
@@ -303,7 +303,14 @@ import CryptoKit
         ? "guidance.model.terraGuidance" : "guidance.model.configuredGuidance"
       receipt["requestedModel"] = requestedModel ?? "terra"
       let wrongValue = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_WRONG_VALUE"] == "1"
-      let speech = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_SPEECH"] == "1"
+      let env = ProcessInfo.processInfo.environment
+      let voiceTest = env["OPENCOMPANION_EARLY_VOICE_TEST"] == "1"
+      let requireEarly = env["OPENCOMPANION_REQUIRE_EARLY"] == "1"
+      guard (!voiceTest || !tour), (!requireEarly || (voiceTest && !wrongValue)) else {
+        throw failure("Early timing requires the authored push-to-talk form workflow")
+      }
+      // Push-to-talk requests real narration even when typed speech is disabled.
+      let speech = voiceTest || env["OPENCOMPANION_OWNED_SPEECH"] == "1"
       receipt["speechRequested"] = speech
       model.configuration.speechEnabled = speech
       model.setGuidanceModeArmed(true)
@@ -338,9 +345,22 @@ import CryptoKit
           I only want to learn what they mean. Do not ask me to click or type anything.
           """
       }
-      let sentAt = ProcessInfo.processInfo.systemUptime
+      let sentAt: TimeInterval
+      if voiceTest {
+        receipt["timingBasis"] =
+          "First trigger is the authored key release. Includes recognition tail, fresh capture and confirmation. The later of the live lease and sampled complete native contour counts. Physical keyboard, microphone, ASR and display scanout are unmeasured."
+        receipt["input"] =
+          "Authored cumulative recognizer callbacks, then DOM hit-test and injected Continue or click"
+        let result = try await submitAuthoredVoice(
+          model: model, page: page, exact: env["OPENCOMPANION_EARLY_EXACT_TEST"] == "1",
+          hasAdmission: { !samplers.isEmpty })
+        sentAt = result.release
+        receipt["authoredVoice"] = result.timing
+      } else {
+        sentAt = ProcessInfo.processInfo.systemUptime
+        model.send()
+      }
       var triggeredAt = sentAt
-      model.send()
       guard let workflowID = model.guidanceSession.workflow?.id, model.guidanceRuntime.isActive
       else { throw failure("Active guidance did not start") }
       let controls = ["name", "protect", "save"]
@@ -421,14 +441,28 @@ import CryptoKit
             .compactMap { $0["event"] }
           let local = trace.contains("guidance.local.confirmed")
           let routed = trace.contains(routingEvent)
-          let path = local ? "local" : (requestedModel == nil ? "terra" : "configured")
+          let early = trace.contains("guidance.early.confirmed")
+          let provider = requestedModel == nil ? "terra" : "configured"
+          let indexed = trace.contains("guidance.index.confirmed")
+          let path = indexed ? "heldScreenIndex" : (early ? "duringHold" : (local ? "local" : provider))
           let sent = trace.contains("guidance.provider.turnSubmitted")
           guard trace.contains("generation.completed"),
             let submitted = page.submissions[generation], submitted.began >= triggeredAt,
             capturedFrames.insert(submitted.frameID).inserted,
             capturedPixels.insert(submitted.digest).inserted
           else { throw failure("Missing fresh, distinct screenshot or completed check") }
-          if local {
+          if early || indexed {
+            let duringHold = model.diagnosticEvents.contains {
+              $0["event"] == "guidance.early.transportSent"
+                && ($0["time"].flatMap(Double.init) ?? .infinity) < sentAt
+            }
+            guard voiceTest, steps.isEmpty, !local, routed, (indexed || duringHold),
+              page.holdCaptures.contains(where: {
+                $0.began < sentAt && $0.frameID != submitted.frameID && $0.digest == submitted.digest
+              })
+            else { throw failure("Missing independent hold inference and matching release frame") }
+            modelChecks += 1
+          } else if local {
             guard !trace.contains(where: { $0.hasPrefix("guidance.model.") }),
               !sent, steps.count > 0, steps.count < controls.count
             else {
@@ -480,6 +514,9 @@ import CryptoKit
             receipt["finalModelAssessment"] = "goalComplete"
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
             receipt["localStepsArmedUnderOneSecond"] = quickLocalSteps
+            if requireEarly, receipt["earlyConfirmedUnderOneSecond"] as? Bool != true {
+              throw failure("The first hold-assisted actionable outline missed the 1,000 ms release budget")
+            }
             if requireLocal, quickLocalSteps != controls.count - 1 {
               throw failure("Expected both local action leases and complete visible outlines within 1000 ms")
             }
@@ -564,6 +601,14 @@ import CryptoKit
             throw failure("No complete confirmed outline appeared in the native presentation tree")
           }
           timing["triggerToPresentedContour"] = (contour - triggeredAt) * 1_000
+          if voiceTest, index == 0 {
+            guard lease.time >= sentAt, admitted.mounted >= sentAt else {
+              throw failure("The first admission preceded key release")
+            }
+            let confirmed = (max(contour, lease.time) - sentAt) * 1_000
+            timing["releaseToConfirmedOutline"] = confirmed
+            receipt["earlyConfirmedUnderOneSecond"] = (early || indexed) && confirmed < 1_000
+          }
           if local, let elapsed = timing["triggerToArmed"], elapsed >= 0, elapsed < 1_000,
             contour - triggeredAt < 1
           {
@@ -586,12 +631,12 @@ import CryptoKit
             "frameID": admitted.frame.frameID.uuidString, "screenshotSHA256": submitted.digest,
             "target": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
             "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
-            "trigger": index == 0 ? "send" : "previousAction", "timingMS": timing,
+            "trigger": index == 0 ? (voiceTest ? "keyRelease" : "send") : "previousAction", "timingMS": timing,
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
             "submittedPointerTip": [tip.x, tip.y],
           ]
-          if !local {
+          if !local && !early && !indexed {
             step["modelFrameID"] = submitted.frameID.uuidString
             step["modelScreenshotSHA256"] = submitted.digest
             step["modelTarget"] = step["target"]
@@ -605,6 +650,55 @@ import CryptoKit
       try write(false, String(error.localizedDescription.prefix(600)))
       throw error
     }
+  }
+
+  /// Supply recognition events only. Capture, inference, release, final transcript
+  /// handling, target admission and rendering use the production path.
+  private static func submitAuthoredVoice(
+    model: AppModel, page: PublicPage, exact: Bool, hasAdmission: () -> Bool
+  ) async throws -> (release: TimeInterval, timing: [String: Any]) {
+    let question = exact
+      ? "Help me name this public project Release QA, turn off Protect data, and save it."
+      : "I want this project to be called Release QA with Protect data turned off and the result saved. Please guide me through it one step at a time."
+    model.input = ""
+    model.earlyVoiceConsent = { true }
+    model.voice.usesAuthoredRecognition = true
+    page.holding = true
+    let down = ProcessInfo.processInfo.systemUptime
+    model.beginPushToTalk()
+    guard let id = model.voice.authoredSessionID else {
+      throw failure("Push-to-talk did not start")
+    }
+    let words = question.split(separator: " ")
+    for end in 1...words.count {
+      // Independent of provider progress. Never stretch the hold to meet the budget.
+      try await Task.sleep(for: .milliseconds(333))
+      guard model.pushToTalkActive else { throw failure("Voice hold ended prematurely") }
+      model.voice.acceptTranscript(
+        id: id, text: words.prefix(end).joined(separator: " "), final: false)
+    }
+    let lastPartial = ProcessInfo.processInfo.systemUptime
+    try await Task.sleep(for: .milliseconds(150))
+    guard !hasAdmission(), model.overlay.presentationDiagnostics.isEmpty else {
+      throw failure("A mark appeared before release")
+    }
+    page.holding = false
+    let sentAt = ProcessInfo.processInfo.systemUptime
+    model.endPushToTalk()
+    try await Task.sleep(for: .milliseconds(130))
+    let final = ProcessInfo.processInfo.systemUptime
+    model.voice.acceptTranscript(id: id, text: question, final: true)
+    let timing: [String: Any] = [
+      "question": question, "partials": words.count,
+      "holdMS": (sentAt - down) * 1_000,
+      "lastPartialBeforeReleaseMS": (sentAt - lastPartial) * 1_000,
+      "recognitionTailMS": (final - sentAt) * 1_000,
+      "holdCaptures": page.holdCaptures.map { [
+        "frameID": $0.frameID.uuidString, "screenshotSHA256": $0.digest,
+        "beforeReleaseMS": (sentAt - $0.began) * 1_000,
+      ] as [String: Any] },
+    ]
+    return (sentAt, timing)
   }
 
   private static func submittedTip() -> CGPoint? {
@@ -666,6 +760,8 @@ import CryptoKit
   private let output: URL
   private let displayID: CGDirectDisplayID
   private(set) var captureCount = 0
+  var holding = false
+  private(set) var holdCaptures: [Submission] = []
   private(set) var submissions: [UInt64: Submission] = [:]
 
   init(output: URL) throws {
@@ -709,6 +805,7 @@ import CryptoKit
 
   func capture(generation: UInt64? = nil) async throws -> ScreenEvidence {
     let began = ProcessInfo.processInfo.systemUptime
+    let duringHold = holding
     guard captureCount < 12, view.window === window, window.isVisible else {
       throw OwnedBrowserGuidanceAcceptance.failure(
         "Scoped browser capture budget or window identity changed")
@@ -730,7 +827,10 @@ import CryptoKit
     let context = CaptureGroundingContext.make(
       frameID: frameID, foregroundName: "Public browser", imageWidth: width, imageHeight: height,
       accessibility: .init(candidates: [], status: "Screenshot only."), ocr: [])
-    if let generation {
+    if duringHold {
+      holdCaptures.append(.init(
+        frameID: frameID, digest: OwnedBrowserGuidanceAcceptance.digest(jpeg), began: began))
+    } else if let generation {
       guard submissions[generation] == nil else {
         throw OwnedBrowserGuidanceAcceptance.failure("A screen check reused its generation")
       }

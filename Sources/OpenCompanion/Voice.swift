@@ -531,7 +531,16 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
     return locale
   }
 
+  // Isolated acceptance runs supply recognition callbacks without touching the microphone.
+  var usesAuthoredRecognition = false
+  var authoredSessionID: UUID? { usesAuthoredRecognition ? input.snapshot.sessionID : nil }
+
   func startListening(id: UUID) async throws {
+    if usesAuthoredRecognition {
+      guard input.microphoneReady(id: id) else { throw CancellationError() }
+      publishInputState()
+      return
+    }
     do {
       let locale = try preparingLocale(id: id, supported: SFSpeechRecognizer.supportedLocales())
       let mic = await AVCaptureDevice.requestAccess(for: .audio)
@@ -635,7 +644,7 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
     guard input.canStart(id: id) else { throw CancellationError() }
   }
 
-  private func acceptTranscript(id: UUID, text: String, final: Bool) {
+  func acceptTranscript(id: UUID, text: String, final: Bool) {
     guard input.isActive(id: id), input.snapshot.phase.acceptsRecognition,
       let mode = input.snapshot.mode
     else { return }

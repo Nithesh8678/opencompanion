@@ -17,6 +17,7 @@ import SwiftUI
   @State private var permissions = CompanionPermissionSnapshot.current()
   @AppStorage(VoiceRecognitionLanguage.preferenceKey)
   private var speechLocale = VoiceRecognitionLanguage.defaultIdentifier
+  @AppStorage("earlyVoiceGuidance") private var earlyVoiceGuidance = false
   @State private var recognitionLocales: [Locale]?
 
   var body: some View {
@@ -281,7 +282,7 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 5) {
           Text("Screen guidance").fontWeight(.medium)
           detail(
-            "Arm guidance for this session. Hold Control + Option to ask; while a guide is active, observe the current screen and refresh after changes. Escape or Stop ends observation."
+            "Arm guidance for this session. Hold Control + Option to ask. An active guide checks the screen for changes. Escape or Stop ends observation."
           )
         }
       }
@@ -290,6 +291,20 @@ import SwiftUI
       detail(
         model.activeGuidanceStatus ?? "Guidance is inactive. Ordinary questions still support one-shot on-screen help."
       )
+      rowDivider
+      Toggle(isOn: $earlyVoiceGuidance) {
+        VStack(alignment: .leading, spacing: 5) {
+          Text("Analyze while I speak").fontWeight(.medium)
+          detail(
+            "When screen guidance is armed, OpenCompanion can send a screenshot and your partial transcript to your provider while you hold Control + Option. This can speed up the first highlight. Canceling or changing your request cannot recall data already sent."
+          )
+        }
+      }
+      .toggleStyle(.switch).controlSize(.small)
+      .accessibilityIdentifier("companion.settings.cursor.earlyVoiceGuidance")
+      .onChange(of: earlyVoiceGuidance) { _, enabled in
+        if !enabled { model.revokeEarlyVoice() }
+      }
       detail("Changes apply immediately.")
     }
   }
@@ -301,8 +316,13 @@ import SwiftUI
           .toggleStyle(.switch).controlSize(.small)
           .accessibilityIdentifier("settings.shortcuts.voiceHold")
         detail(
-          "Release either modifier to send. Another key, Command, Shift or Fn cancels the hold. If this conflicts with VoiceOver, turn it off here."
+          "Release either modifier to finish. Another key, Command, Shift or Fn cancels the hold. If this conflicts with VoiceOver, turn it off here."
         )
+        if earlyVoiceGuidance {
+          detail(
+            "With screen guidance armed, your provider may receive the screen and partial transcript before release. Change this in Cursor."
+          )
+        }
         Label(
           model.voiceShortcutStatus,
           systemImage: model.voiceShortcutAvailable ? "checkmark.circle" : "keyboard"
@@ -451,7 +471,7 @@ import SwiftUI
         permissionRow(
           "Screen Recording", status: permissions.screen ? "Allowed" : "Needs permission",
           granted: permissions.screen,
-          explanation: "Used when you ask for screen guidance or choose Add screen context.",
+          explanation: "Used for screen guidance and Add screen context. With Analyze while I speak enabled, guidance can share a screenshot before you release the shortcut.",
           buttonTitle: permissions.screen ? "Settings…" : "Request…"
         ) {
           if permissions.screen {

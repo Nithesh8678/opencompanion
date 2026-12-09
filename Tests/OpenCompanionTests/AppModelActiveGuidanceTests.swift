@@ -10,6 +10,128 @@ import Testing
 /// callbacks. These tests perform no capture, OS observation, model, microphone,
 /// audio playback, displayed window, or external input.
 @Suite @MainActor struct AppModelActiveGuidanceTests {
+  private let voiceGoal = "How do I change the project settings"
+
+  @Test(arguments: [false, true])
+  func heldAnalysisIsPrivateUntilFreshReleaseAdmission(_ stillStreaming: Bool) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Open project settings.")]]
+    if stillStreaming { probe.blockedCalls = [0] }
+    let (model, id) = try await hold(probe)
+    defer { model.stop(); probe.releaseAll() }
+    try await until { stillStreaming ? probe.gates[0]?.entered == true : probe.finishedCalls == 1 }
+    #expect(model.pushToTalkActive && model.messages.isEmpty)
+    #expect(model.evidence == nil && model.guidanceSession.workflow == nil)
+    #expect(model.overlay.presentationDiagnostics.isEmpty && probe.nativeSpeechCalls == 0)
+    #expect(probe.inputs.first?.image == probe.frames.first?.image)
+    let final = voiceGoal + " please guide me step by step"
+    release(model, id, final)
+    try await until { probe.frames.count == 2 }
+    probe.releaseAll()
+    try await until { !model.busy }
+    #expect(model.error == nil)
+    #expect(probe.inputs.count == 1)
+    #expect(model.guidanceRuntime.goal == final)
+    #expect(model.guidanceSession.workflow?.actions.count == 1)
+    #expect(model.evidence?.frameID == probe.frames.last?.frameID)
+    #expect(model.diagnosticEvents.contains { $0["event"] == "guidance.early.confirmed" })
+  }
+
+  @Test func withoutConsentCaptureAndInferenceWaitForRelease() async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Open project settings.")]]
+    let (model, id) = try await hold(probe, consent: false)
+    defer { model.stop() }
+    try await Task.sleep(for: .milliseconds(600))
+    #expect(probe.frames.isEmpty && probe.inputs.isEmpty)
+    release(model, id, voiceGoal)
+    try await until { probe.finishedCalls == 1 && !model.busy }
+    #expect(probe.frames.count == 1 && model.guidanceSession.workflow?.actions.count == 1)
+  }
+
+  @Test(arguments: ["correction", "screen", "revoked"])
+  func changedReleaseDiscardsHeldMarkAndUsesFreshInference(_ change: String) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Discard this mark.")], [voiceMark("Use this fresh mark.")]]
+    let (model, id) = try await hold(probe)
+    defer { model.stop() }
+    try await until { probe.finishedCalls == 1 }
+    if change == "screen" { probe.replacementImage = try jpeg(red: 1) }
+    if change == "revoked" { model.earlyVoiceConsent = { false } }
+    let final = change == "correction" ? "How do I change the account settings" : voiceGoal
+    release(model, id, final)
+    try await until { !model.busy && probe.finishedCalls >= 2 }
+    #expect(model.error == nil && probe.inputs.count == 2 && probe.frames.count == 2)
+    #expect(probe.inputs.last?.messages.last?.text == final)
+    #expect(probe.inputs.last?.image == probe.frames.last?.image)
+    #expect(model.guidanceSession.workflow?.actions.count == 1)
+    #expect(!model.diagnosticEvents.contains { $0["event"] == "guidance.early.confirmed" })
+    #expect(!model.messages.contains { $0.text.contains("Discard this mark") })
+  }
+
+  @Test(arguments: [false, true])
+  func spokenOptOutPreventsFurtherSharingAndDiscardsAnyHeldResult(_ late: Bool) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Discard this mark.")]]
+    let privateGoal = voiceGoal + " without inspecting my screen?"
+    let (model, id) = try await hold(probe, partial: late ? voiceGoal : privateGoal)
+    defer { model.stop() }
+    if late {
+      try await until { probe.finishedCalls == 1 }
+      model.voice.acceptTranscript(id: id, text: privateGoal, final: false)
+    }
+    release(model, id, privateGoal)
+    try await until { !model.busy && probe.inputs.last?.responsePolicy.route == .conversation }
+    #expect(probe.frames.count == (late ? 1 : 0))
+    #expect(probe.inputs.count == (late ? 2 : 1))
+    #expect(probe.inputs.last?.image == nil && model.evidence == nil)
+    #expect(model.guidanceSession.workflow == nil && model.overlay.presentationDiagnostics.isEmpty)
+  }
+
+  @Test(arguments: [false, true])
+  func stoppingHeldAnalysisIgnoresLateProviderAndFinalSpeech(_ disarm: Bool) async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Discard this mark.")]]
+    probe.blockedCalls = [0]
+    let (model, id) = try await hold(probe)
+    defer { model.stop(); probe.releaseAll() }
+    try await until { probe.gates[0]?.entered == true }
+    if disarm { model.setGuidanceModeArmed(false) } else { model.stop() }
+    probe.releaseAll()
+    release(model, id, voiceGoal)
+    try await until { probe.finishedCalls == 1 }
+    #expect(!model.busy && !model.pushToTalkActive && model.messages.isEmpty)
+    #expect(model.evidence == nil && model.guidanceSession.workflow == nil)
+    #expect(model.overlay.presentationDiagnostics.isEmpty && probe.nativeSpeechCalls == 0)
+    #expect(probe.inputs.count == 1 && probe.frames.count == 1)
+  }
+
+  private func hold(
+    _ probe: ActiveGuidanceProbe, consent: Bool = true, partial: String? = nil
+  ) async throws -> (AppModel, UUID) {
+    let model = try makeFixture(probe).model
+    model.earlyVoiceConsent = { consent }
+    model.voice.usesAuthoredRecognition = true
+    model.setGuidanceModeArmed(true)
+    model.beginPushToTalk()
+    let id = try #require(model.voice.authoredSessionID)
+    try await until { model.voiceInputState == VoiceInputPhase.listening.label }
+    model.voice.acceptTranscript(id: id, text: partial ?? voiceGoal, final: false)
+    return (model, id)
+  }
+
+  private func release(_ model: AppModel, _ id: UUID, _ final: String) {
+    model.endPushToTalk()
+    model.voice.acceptTranscript(id: id, text: final, final: true)
+  }
+
+  private func voiceMark(_ instruction: String) -> ProviderUnit {
+    ProviderUnit(
+      type: "target", text: nil, title: nil, nodes: nil, removeIDs: nil,
+      target: ProviderTarget(
+        x: 0.1, y: 0.1, width: 0.2, height: 0.1, instruction: instruction, advanceOn: "click"))
+  }
+
   @Test func exactNamedClickArmsTheNormalActionWithoutInference() async throws {
     let probe = ActiveGuidanceProbe()
     probe.includeNativeControl = true
@@ -539,7 +661,8 @@ import Testing
           frameID: frameID, revision: UInt64(probe.frames.count + 1),
           capturedAt: ProcessInfo.processInfo.systemUptime, displayID: probe.displayID,
           foregroundPID: probe.foregroundPID, foregroundName: "Authored public application",
-          screenRect: .init(x: -800, y: -200, width: 800, height: 600), image: bytes,
+          screenRect: .init(x: -800, y: -200, width: 800, height: 600),
+          image: probe.replacementImage ?? bytes,
           semanticText: "PUBLIC_FRAME_\(probe.frames.count + 1) " + candidate.id,
           groundingCandidates: candidates, imageWidth: 32, imageHeight: 24)
         probe.requests.append(request)
@@ -621,13 +744,13 @@ import Testing
     .init(type: "text", text: text, title: nil, nodes: nil, removeIDs: nil, target: nil)
   }
 
-  private func jpeg() throws -> Data {
+  private func jpeg(red: CGFloat = 0.2) throws -> Data {
     let context = try #require(
       CGContext(
         data: nil, width: 32, height: 24, bitsPerComponent: 8, bytesPerRow: 128,
         space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-    context.setFillColor(CGColor(red: 0.2, green: 0.3, blue: 0.7, alpha: 1))
+    context.setFillColor(CGColor(red: red, green: 0.3, blue: 0.7, alpha: 1))
     context.fill(.init(x: 0, y: 0, width: 32, height: 24))
     let image = try #require(context.makeImage())
     let bytes = NSMutableData()
@@ -661,6 +784,7 @@ import Testing
   var requests: [ScreenGuidanceRequest] = []
   var inputs: [ReasoningTurnInput] = []
   var handlers: [@Sendable (ProviderUnit) async throws -> Void] = []
+  var replacementImage: Data?
   var includeNativeControl = false
   var geometry: ProviderTarget?
   var blockedCalls: Set<Int> = []

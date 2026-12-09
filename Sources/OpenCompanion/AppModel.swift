@@ -154,7 +154,7 @@ struct ResponseInputPlan: Sendable {
   let guidanceSession = GuidanceSessionController()
   @Published private(set) var guidanceModeArmed = false
   @Published private(set) var guidanceRuntime = ActiveGuidanceRuntime()
-  private let warmGuidanceProvider = CodexProvider()
+  private var warmGuidanceProvider = CodexProvider()
   private var guidanceWarmTask: Task<Void, Never>?
   private var preparedGuidanceID: UUID?
   private var guidanceRefreshTask: Task<Void, Never>?
@@ -230,6 +230,16 @@ struct ResponseInputPlan: Sendable {
   private var turn: Task<Void, Never>?
   private var voiceStartTask: Task<Void, Never>?
   private var voiceSessionID: UUID?
+  var earlyVoiceConsent: @MainActor () -> Bool = {
+    UserDefaults.standard.bool(forKey: "earlyVoiceGuidance")
+  }
+  private var earlyVoice: EarlyVoiceGuidance?
+  private var earlyFrame: Task<ScreenEvidence, Error>?
+  private var earlyPID: pid_t?
+  private var earlyAttempts = 0
+  private var activeEarly: EarlyVoiceGuidance?
+  private var indexTask: Task<Void, Never>?
+  private var heldIndex: (ScreenEvidence, VisibleFormIndex)?
   private var voiceMode: VoiceInputMode?
   private var voiceDraftGuard: VoiceDraftGuard?
   private var voiceGuidanceContinuation: ManualGuidanceVoiceContinuation?
@@ -640,8 +650,11 @@ struct ResponseInputPlan: Sendable {
     expectedGuidanceForegroundPID: pid_t? = nil,
     transcriptText: String? = nil, continuingWorkflow: Bool = false,
     automaticSceneRecheck: Bool = false, recoveringMissingTarget: Bool = false,
-    retainedFrameScope: ScreenEvidenceIdentity? = nil, preview: GuidanceLookahead? = nil
+    retainedFrameScope: ScreenEvidenceIdentity? = nil, preview: GuidanceLookahead? = nil,
+    early: EarlyVoiceGuidance? = nil, indexedField: (ScreenEvidence, ProviderTarget)? = nil
   ) {
+    var transferred = false
+    defer { if !transferred { early?.cancel() } }
     let text = (textOverride ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
     if guidanceRequest == nil, let enabled = FollowUpPreferences.requestedSetting(text) {
@@ -828,7 +841,13 @@ struct ResponseInputPlan: Sendable {
     // Voice can prepare on key-down. A typed guide can overlap the same
     // account/catalog handshake with capture, before any image is submitted.
     if liveTurn { prepareLiveGuidanceProvider() }
+    activeEarly = early
+    transferred = true
     turn = Task { [weak self] in
+      defer {
+        early?.cancel()
+        if self?.activeEarly === early { self?.activeEarly = nil }
+      }
       guard let self else { return }
       do {
         if policy.route == .picture {
@@ -959,8 +978,38 @@ struct ResponseInputPlan: Sendable {
             self.record("guidance.local.fallback")
           }
         }
+        var anchor: VoicePlanAnchor?
+        if !confirmedLocally, liveTurn, let (old, field) = indexedField, let frame = self.evidence,
+          turnEvidence?.matches(frame) == true, declaredGuidance?.selectedScope == nil,
+          let target = try? await VoiceTargetRebind.verified(
+            target: field, original: old, refreshed: frame),
+          self.earlyVoiceConsent(), current == self.generation, !self.guidanceRuntime.isDirty
+        {
+          try await handler(ProviderUnit(type: "target", target: target))
+          guard current == self.generation, self.acceptedGuidanceTarget else {
+            throw CancellationError()
+          }
+          self.record("guidance.index.confirmed")
+          anchor = VoicePlanAnchor(field: target, frame: frame)
+        }
+        let planAnchor = anchor
+        let deliver: @Sendable (ProviderUnit) async throws -> Void = { unit in
+          if let planAnchor, !(await planAnchor.accepts(unit)) { return }
+          try await handler(unit)
+        }
+        if !confirmedLocally, liveTurn, let early, let frame = self.evidence,
+          turnEvidence?.matches(frame) == true, declaredGuidance?.selectedScope == nil
+        {
+          confirmedLocally = try await self.admitEarlyVoice(
+            early, frame: frame, generation: current, handler: deliver, planningOnly: anchor != nil)
+          if !confirmedLocally { self.record("guidance.early.fallback") }
+          if anchor != nil { confirmedLocally = true }
+        }
+        early?.cancel()
+        try Task.checkCancellation()
         let preview: @Sendable (ProviderTextPreview) async throws -> Void = { [weak self] value in
           try Task.checkCancellation()
+          guard planAnchor == nil else { return }
           if let geometry = value.guidanceGeometry {
             await self?.previewStreamedGeometry(
               geometry, generation: current, expected: turnEvidence)
@@ -977,7 +1026,7 @@ struct ResponseInputPlan: Sendable {
         while !confirmedLocally {
           do {
             if let responseStream = self.responseStream {
-              try await responseStream(reasoningInput, handler, preview)
+              try await responseStream(reasoningInput, deliver, preview)
             } else if turnProviderMode == "ChatGPT via Codex" {
               let adapter = liveTurn ? self.warmGuidanceProvider : CodexProvider()
               self.codex = adapter
@@ -992,7 +1041,7 @@ struct ResponseInputPlan: Sendable {
                 },
                 onTiming: { [weak self] event in
                   await self?.acceptGuidanceTiming(event, generation: current)
-                }, onUnit: handler, onText: preview,
+                }, onUnit: deliver, onText: preview,
                 responsePolicy: reasoningInput.responsePolicy,
                 guidanceSessionID: liveTurn ? self.guidanceRuntime.id : nil)
             } else {
@@ -1006,6 +1055,7 @@ struct ResponseInputPlan: Sendable {
             break
           } catch {
             try Task.checkCancellation()
+            if anchor != nil { break }
             guard !attemptedRepair, current == self.generation,
               turnProviderMode == "ChatGPT via Codex" || self.responseStream != nil,
               self.explanationPlaybackEnabled, self.scene == self.explanationCanonicalTip,
@@ -1725,10 +1775,11 @@ struct ResponseInputPlan: Sendable {
     let executable = codexPath
     let model = codexModel
     let preference = guidanceModelPreference
+    let adapter = warmGuidanceProvider
     guidanceWarmTask = Task { [weak self] in
       guard let self else { return }
       do {
-        try await self.warmGuidanceProvider.prepareGuidanceSession(
+        try await adapter.prepareGuidanceSession(
           executable: executable, model: model, guidanceModel: preference, sessionID: id)
         guard !Task.isCancelled else { return }
         self.record("guidance.provider.prepared")
@@ -3463,6 +3514,7 @@ struct ResponseInputPlan: Sendable {
     voiceMode = mode
     voiceDraftGuard = VoiceDraftGuard(draft: input)
     record(mode == .pushToTalk ? "keyDown.ptt" : "manualVoice.started")
+    if mode == .pushToTalk && canAnalyzeDuringSpeech { earlyPID = guidanceForegroundPID() }
     voice.beginInput(id: id, mode: mode)
     onCursorInputStarted?(generation)
     voiceStartTask = Task { [weak self] in
@@ -3476,6 +3528,7 @@ struct ResponseInputPlan: Sendable {
 
   private func acceptVoiceState(_ snapshot: VoiceInputSnapshot) {
     guard let id = snapshot.sessionID, id == voiceSessionID else { return }
+    if snapshot.phase == .failed || snapshot.phase == .cancelled { discardEarlyVoice() }
     voiceInputState = snapshot.phase.label
     voiceTranscript = snapshot.transcript
     if snapshot.phase != .listening { microphoneLevel = 0 }
@@ -3488,6 +3541,9 @@ struct ResponseInputPlan: Sendable {
   private func acceptVoiceTranscript(id: UUID, mode: VoiceInputMode, text: String) {
     guard voiceSessionID == id else { return }
     voiceTranscript = text
+    if mode == .pushToTalk, pushToTalkActive, earlyPID != nil {
+      considerEarlyVoice(text, id: id)
+    }
     guard mode == .manualReview else { return }
     guard
       let replacement = voiceDraftGuard?.replacement(
@@ -3511,6 +3567,11 @@ struct ResponseInputPlan: Sendable {
 
   private func completeVoiceInput(_ completion: VoiceInputCompletion) {
     guard voiceSessionID == completion.sessionID else { return }
+    let indexedField = canAnalyzeDuringSpeech && earlyPID == guidanceForegroundPID()
+      ? heldIndex.flatMap { frame, index in
+        index.target(for: VoiceGoal.core(completion.transcript, partial: false)).map { (frame, $0) }
+      } : nil
+    let early = takeEarlyVoice(completion)
     let continuation = voiceGuidanceContinuation
     voiceGuidanceContinuation = nil
     voiceSessionID = nil
@@ -3547,7 +3608,8 @@ struct ResponseInputPlan: Sendable {
       // Keep the typed draft and ordinary conversation. Screen help uses one
       // fresh capture; ordinary voice questions omit selected file/memory/image evidence.
       send(
-        textOverride: completion.transcript, voiceOnly: true, speakAloud: true)
+        textOverride: completion.transcript, voiceOnly: true, speakAloud: true, early: early,
+        indexedField: indexedField)
     } else {
       notice = "Transcript ready. Review the draft and send when ready."
       updateBadge()
@@ -3599,6 +3661,8 @@ struct ResponseInputPlan: Sendable {
     return true
   }
   private func invalidateCapture() {
+    revokeEarlyVoice()
+    activeEarly = nil
     captureGate.invalidate()
     captureTask?.cancel()
     captureTask = nil
@@ -4172,5 +4236,187 @@ extension AppModel {
         id: UUID().uuidString, kind: .path, color: "#2458A6", strokeWidth: 3, points: points))
     document.revision += 1
     do { scene = try document.validated() } catch { showError(error) }
+  }
+}
+
+extension AppModel {
+  func revokeEarlyVoice() {
+    discardEarlyVoice()
+    activeEarly?.cancel()
+  }
+
+  private func discardEarlyVoice() {
+    earlyVoice?.cancel()
+    earlyVoice = nil
+    indexTask?.cancel()
+    indexTask = nil
+    heldIndex = nil
+    earlyFrame?.cancel()
+    earlyFrame = nil
+    earlyAttempts = 0
+    earlyPID = nil
+  }
+
+  private var canAnalyzeDuringSpeech: Bool {
+    guidanceModeArmed && screenGuidanceEnabled() && earlyVoiceConsent()
+      && !guidanceRuntime.isActive && voiceGuidanceContinuation == nil
+      && explicitManualEvidence == nil && selectedCaptureSelectionID == nil
+      && !invalidatedManualGuidanceScope && selectedContext.isEmpty
+      && (providerMode == "ChatGPT via Codex" || responseStream != nil)
+  }
+
+  // Take a private snapshot without changing focus, hiding windows, requesting
+  // permissions, publishing evidence or starting an interaction lease.
+  private func heldFrame(goal: String, pid: pid_t) async throws -> ScreenEvidence {
+    try Task.checkCancellation()
+    guard canAnalyzeDuringSpeech, pushToTalkActive, guidanceForegroundPID() == pid
+    else { throw CancellationError() }
+    if let acquire = automaticGuidanceCapture {
+      return try await acquire(.init(prompt: goal), generation, captureGate.generation, pid)
+    }
+    guard CGPreflightScreenCaptureAccess(), pid != ProcessInfo.processInfo.processIdentifier,
+      let app = NSRunningApplication(processIdentifier: pid) else { throw CancellationError() }
+    let screens = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
+      (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+        .map { ($0.uint32Value, screen.frame) }
+    })
+    guard let display = screens.first(where: { $0.value.contains(NSEvent.mouseLocation) })?.key
+    else { throw CancellationError() }
+    return try await capture.capture(
+      displayID: display, foregroundPID: pid, foregroundName: app.localizedName ?? "Application",
+      screens: screens, fastGuidance: true)
+  }
+
+  private func considerEarlyVoice(_ text: String, id: UUID) {
+    guard !text.isEmpty else { return }
+    let policy = ResponsePolicy.resolve(text: text, screenGuidanceEnabled: true)
+    guard canAnalyzeDuringSpeech, policy.permitsScreenEvidence,
+      policy.route != .notebook, policy.route != .picture, !ResponsePolicy.isExplicitTextOnly(text),
+      let pid = earlyPID, pid == guidanceForegroundPID()
+    else { discardEarlyVoice(); return }
+    let goal = VoiceGoal.core(text, partial: true)
+    guard earlyVoice?.goal != goal else { return }
+    earlyVoice?.cancel()
+    earlyVoice = nil
+    guard goal.split(separator: " ").count >= 2, earlyAttempts < 2 else { return }
+    if earlyFrame == nil {
+      let snapshot = Task { try await self.heldFrame(goal: goal, pid: pid) }
+      earlyFrame = snapshot
+      indexTask = Task { [weak self] in
+        guard let frame = try? await snapshot.value, !Task.isCancelled else { return }
+        let index = await VisibleFormIndex.build(frame)
+        guard !Task.isCancelled, self?.voiceSessionID == id else { return }
+        self?.heldIndex = (frame, index)
+        self?.record("guidance.index.ready")
+      }
+    }
+    guard let capture = earlyFrame else { return }
+    let draft = EarlyVoiceGuidance(goal: goal, session: id)
+    earlyVoice = draft
+    draft.work = Task { [weak self, weak draft] in
+      guard let draft else { return }
+      defer { draft.channel.continuation.finish() }
+      do {
+        // Avoid uploading each recognition revision. A trailing request for
+        // step-by-step presentation leaves the substantive goal unchanged.
+        let trailingWords = VoiceGoal.clean(text).count - goal.count
+        try await Task.sleep(for: .milliseconds(trailingWords >= 5 ? 70 : 420))
+        let frame = try await capture.value
+        await self?.guidanceWarmTask?.value
+        try Task.checkCancellation()
+        guard let self, self.earlyVoice === draft, self.voiceSessionID == id,
+          self.pushToTalkActive, self.canAnalyzeDuringSpeech,
+          self.guidanceForegroundPID() == pid, frame.foregroundPID == pid,
+          frame.windowID == nil, frame.capturedWindowBounds == nil,
+          self.automaticGuidanceCapture != nil || frame.screenRect.contains(NSEvent.mouseLocation),
+          (0..<15).contains(ProcessInfo.processInfo.systemUptime - frame.capturedAt),
+          !frame.image.isEmpty, DirectGuidance.target(for: goal, in: frame) == nil
+        else { return }
+        let input = ReasoningTurnInput(
+          messages: [ChatLine(role: "user", text: goal)], context: frame.semanticText,
+          image: frame.image, scene: nil,
+          responsePolicy: .resolve(text: goal, screenGuidanceEnabled: true, explicitGuidance: true))
+        guard input.responsePolicy.route == .screenGuidance, input.responsePolicy.permitsScreenEvidence
+        else { return }
+        draft.frame = frame
+        draft.submitted = true
+        self.earlyAttempts += 1
+        self.record("guidance.early.submitted")
+        let sink = draft.channel.continuation
+        let collect: @Sendable (ProviderUnit) async throws -> Void = { unit in
+          try Task.checkCancellation()
+          guard case .enqueued = sink.yield(unit) else { throw CancellationError() }
+        }
+        if let stream = self.responseStream {
+          try await stream(input, collect, { _ in })
+        } else {
+          // Transfer the prepared transport exclusively to this draft. A
+          // correction or a new turn must never share an in-flight request.
+          let warmID = self.preparedGuidanceID
+          draft.provider = self.warmGuidanceProvider
+          self.warmGuidanceProvider = CodexProvider()
+          self.guidanceWarmTask = nil
+          self.preparedGuidanceID = nil
+          try await draft.provider.stream(
+            executable: self.codexPath, model: self.codexModel, messages: input.messages,
+            context: input.context, image: input.image, scene: nil,
+            guidanceModel: self.guidanceModelPreference,
+            onRouting: { [weak draft] selection in await draft?.receive(selection) },
+            onTiming: { [weak self] event in
+              if event.stage == .turnSubmitted { await self?.record("guidance.early.transportSent") }
+            },
+            onUnit: collect, responsePolicy: input.responsePolicy, guidanceSessionID: warmID)
+        }
+      } catch {
+        // The normal post-release request remains available.
+      }
+    }
+  }
+
+  private func takeEarlyVoice(_ completion: VoiceInputCompletion) -> EarlyVoiceGuidance? {
+    defer { discardEarlyVoice() }
+    guard canAnalyzeDuringSpeech, let draft = earlyVoice, draft.submitted,
+      draft.session == completion.sessionID, earlyPID == guidanceForegroundPID(),
+      VoiceGoal.core(completion.transcript, partial: false) == draft.goal
+    else { return nil }
+    earlyVoice = nil
+    return draft
+  }
+
+  private func admitEarlyVoice(
+    _ draft: EarlyVoiceGuidance, frame: ScreenEvidence, generation owner: UInt64,
+    handler: @Sendable (ProviderUnit) async throws -> Void, planningOnly: Bool
+  ) async throws -> Bool {
+    guard let old = draft.frame, earlyVoiceConsent(),
+      await VoiceTargetRebind.sameScene(original: old, refreshed: frame)
+    else { return false }
+    var admitted = false
+    for await unit in draft.channel.stream {
+      try Task.checkCancellation()
+      guard owner == generation, guidanceModeArmed, screenGuidanceEnabled(),
+        !guidanceRuntime.isDirty, guidanceForegroundPID() == frame.foregroundPID
+      else { throw CancellationError() }
+      guard earlyVoiceConsent(), ScreenEvidenceIdentity(frame).matches(evidence) else { break }
+      if unit.type == "lookahead" && admitted {
+        if let rebound = try? await EarlyVoiceGuidance.rebound(unit, from: old, to: frame) {
+          try await handler(rebound)
+        }
+      } else if unit.type == "target" {
+        guard let rebound = try? await EarlyVoiceGuidance.rebound(unit, from: old, to: frame),
+          earlyVoiceConsent() else { break }
+        if let routing = draft.routing {
+          acceptModelRouting(routing, generation: owner, policy: responsePolicy)
+        }
+        try await handler(rebound)
+        guard acceptedGuidanceTarget else { throw CancellationError() }
+        if !admitted && !planningOnly { record("guidance.early.confirmed") }
+        admitted = true
+      } else if !admitted {
+        // Ambiguity, narration and completion need the full final request.
+        break
+      }
+    }
+    try Task.checkCancellation()
+    return admitted
   }
 }

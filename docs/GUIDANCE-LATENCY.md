@@ -4,6 +4,26 @@
 
 The [publisher's changelog](https://www.heyclicky.com/changelog) describes warming voice sessions before speech, routing simple and complex questions differently, detecting clicks, checking the current screen before continuing and fixing cursor lag caused by blocking accessibility queries. Our [earlier motion study](HEYCLICKY-REFERENCE-2026-12.md) describes visible movement and its limits. Neither source establishes the vendor's exact inference times, prediction protocol or animation constants.
 
+## First marks during push-to-talk
+
+Enable **Settings → Cursor → Analyze while I speak** and arm screen guidance. This is optional because the signed-in provider can receive the display and partial speech before key release. See [privacy](PRIVACY.md). The shortcut and the Listening → Thinking sequence are unchanged.
+
+1. After the first meaningful words, the Mac privately captures the display under the pointer. It reads native controls, visible text and empty labelled fields. The held snapshot cannot draw, speak, advance the workflow or authorize clicks.
+2. A stable request can start on the prepared model connection while speech continues. A 420 ms debounce (70 ms for a recognized trailing phrase) and a two-request limit avoid sending each recognition update. A trailing request for step-by-step presentation can keep the same inference alive.
+3. Release finishes recognition and requests a fresh frame. A unique literal control can use current Accessibility and visible text. A clear entry request can use a labelled blank field found during the hold. For that field the model can still prepare later steps if its proposed first field overlaps the confirmed one.
+4. Reusing model coordinates requires matching final intent, app, display, geometry, actionable controls, surrounding image and target pixels. Candidate IDs are resolved in the new frame. Ambiguity or a changed scene returns to ordinary guidance. The normal interaction checks still apply.
+5. Stop, disarming and replacement cancel pending work. Selected captures, active follow-ups, the review microphone and unarmed chat skip early analysis. No idle screenshot loop runs for this feature.
+
+Subsecond timing depends on what the Mac can verify and how much of inference overlaps speech. If the last word determines the target, a remote request may still take several seconds. The recognition tail can itself take up to 800 ms. A preview never counts.
+
+Two development runs on the disposable form reached the saved result. The explicit field request measured **220 / 233 / 245 ms** for the three actionable outlines. Indirect wording using the prepared model measured **919 / 342 / 241 ms**. An earlier cold speculative request took **4,853 ms** after release. These are individual observations with authored speech timing, not a latency guarantee.
+
+### Measuring from release
+
+Use the isolated form command below with `OPENCOMPANION_EARLY_VOICE_TEST=1` and `OPENCOMPANION_OWNED_WARM=1`. This exercises indirect wording with real model inference. Add `OPENCOMPANION_EARLY_EXACT_TEST=1` for an explicit field request with immediate release. Add `OPENCOMPANION_REQUIRE_EARLY=1` to fail a run over budget. Both use native narration, timed cumulative recognition callbacks, a fresh pinned form screenshot, an independent browser hit test and a final saved-state check. No personal desktop content is needed.
+
+Read `releaseToConfirmedOutline` and `confirmationPath` together. The clock starts at the authored release edge and stops when both a complete native contour and an actionable interaction are observed. It includes the simulated recognition tail. Physical shortcut delivery, microphone recognition, full desktop acquisition and display scanout need a separate hardware check.
+
 ## Confirmed steps on the Mac
 
 A solid outline means the normal interaction is available. The bright cursor trace and spoken explanation can continue while the user acts. A dashed Checking outline is still provisional.

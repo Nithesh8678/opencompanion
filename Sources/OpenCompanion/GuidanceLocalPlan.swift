@@ -99,26 +99,54 @@ enum DirectGuidance {
   static func target(for prompt: String, in frame: ScreenEvidence) -> ProviderTarget? {
     let punctuation = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?.!"))
     var query = prompt.trimmingCharacters(in: punctuation).lowercased()
-    for lead in ["can you ", "could you ", "please "] where query.hasPrefix(lead) {
+    for lead in ["can you ", "could you ", "please ", "tell me ", "show me "] where query.hasPrefix(lead) {
       query.removeFirst(lead.count)
     }
-    guard let prefix = ["where is ", "point to ", "highlight ", "click ", "show me where "]
+    let navigation = ["open ", "find ", "locate ", "go to ", "access ", "view "]
+    for lead in ["how do i ", "how can i ", "where can i ", "where do i ", "help me "]
+      where query.hasPrefix(lead) {
+      query.removeFirst(lead.count)
+    }
+    if query.hasPrefix("where ") && !query.hasPrefix("where is ") {
+      query = "where is " + query.dropFirst(6)
+    }
+    for suffix in [" on this screen", " on the current screen", " on this page", " from here"]
+      where query.hasSuffix(suffix) {
+      query.removeLast(suffix.count)
+    }
+    // A creation request can point to an explicitly labelled New or Create
+    // control. Never choose between competing controls or infer an icon.
+    var creationNames: Set<String> = []
+    for verb in ["create ", "start ", "make "] where query.hasPrefix(verb) {
+      var noun = String(query.dropFirst(verb.count))
+      for article in ["a ", "an ", "new "] where noun.hasPrefix(article) {
+        noun.removeFirst(article.count)
+      }
+      guard !noun.isEmpty else { return nil }
+      creationNames = ["new " + noun, "create " + noun, "create new " + noun]
+      query = "click new " + noun
+    }
+    guard let prefix = (["where is ", "point to ", "highlight ", "click "] + navigation)
       .first(where: { query.hasPrefix($0) }) else { return nil }
     var name = query.dropFirst(prefix.count).trimmingCharacters(
       in: .whitespaces.union(CharacterSet(charactersIn: "“”\"")))
     if name.hasPrefix("the "), name.hasSuffix(" button"), name.count > 11 {
       name = String(name.dropFirst(4).dropLast(7)).trimmingCharacters(in: .whitespaces)
     }
+    for article in ["the ", "my "] where name.hasPrefix(article) {
+      name.removeFirst(article.count)
+    }
     guard (2...64).contains(name.count), !name.contains("\n") else { return nil }
-    let matching = frame.groundingCandidates.filter { $0.label.lowercased() == name }
+    let names = creationNames.isEmpty ? Set([name]) : creationNames
+    let matching = frame.groundingCandidates.filter { names.contains($0.label.lowercased()) }
     let controls = matching.filter { $0.source == .accessibility && $0.actionable }
     guard controls.count == 1, let control = controls.first, control.enabled else { return nil }
     let box = CGRect(x: control.x, y: control.y, width: control.width, height: control.height)
     let labels = matching.filter { $0.source == .ocr }
-    guard labels.count == 1, let label = labels.first,
+    guard labels.count == 1, let label = labels.first, label.label.lowercased() == control.label.lowercased(),
       box.contains(CGPoint(x: label.x + label.width / 2, y: label.y + label.height / 2))
     else { return nil }
-    let click = prefix == "click "
+    let click = prefix == "click " || ["open ", "go to ", "access ", "view "].contains(prefix)
     let target = ProviderTarget(
       x: 0, y: 0, width: 0, height: 0,
       instruction: click ? "Click \(control.label)." : "Here’s \(control.label).",

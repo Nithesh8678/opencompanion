@@ -77,9 +77,18 @@ enum CursorCompanionAcceptance {
       model.configuration.speechEnabled = originalSpeechEnabled
       cursor.shutdown()
     }
+    // A busy main actor can coalesce timer callbacks. Wait for actual clock
+    // shutdown, with a hard bound. Every caller checks the resulting pose.
+    @MainActor func waitForIdleClock() async throws {
+      let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+      repeat {
+        try await Task.sleep(for: .milliseconds(15))
+      } while cursor.snapshot.displayLinkRunning && ContinuousClock.now < deadline
+    }
+
     let first = CGPoint(x: display.midX - 190, y: display.midY + 100)
     cursor.pointerMoved(to: first)
-    try await Task.sleep(for: .milliseconds(400))
+    try await waitForIdleClock()
     let idle = cursor.snapshot
     try JSONEncoder().encode(idle).write(to: output.appendingPathComponent("cursor-initial.json"))
     try require(
@@ -105,7 +114,7 @@ enum CursorCompanionAcceptance {
         "Follower produced a nonfinite native frame while reversing.")
     }
     cursor.pointerMoved(to: first)
-    try await Task.sleep(for: .milliseconds(450))
+    try await waitForIdleClock()
     try require(!cursor.snapshot.displayLinkRunning, "Idle clock failed to stop after retargeting.")
 
     model.stop()
@@ -308,10 +317,7 @@ enum CursorCompanionAcceptance {
     model.state = "Ready"
     // Seeing the final word precedes its fade, completion callback and clock
     // shutdown. Check the resulting state within the reading hold.
-    let settleDeadline = ContinuousClock.now.advanced(by: .seconds(2))
-    while cursor.snapshot.displayLinkRunning && ContinuousClock.now < settleDeadline {
-      try await Task.sleep(for: .milliseconds(15))
-    }
+    try await waitForIdleClock()
     try JSONEncoder().encode(cursor.snapshot).write(
       to: output.appendingPathComponent("cursor-manual-hold.json"))
     try require(
@@ -396,7 +402,7 @@ enum CursorCompanionAcceptance {
     try require(!cursor.snapshot.visible, "Cursor obscured the notch surface.")
     cursor.pointerMoved(to: first)
     model.stop()
-    try await Task.sleep(for: .milliseconds(450))
+    try await waitForIdleClock()
     try require(
       cursor.snapshot.visible && !cursor.snapshot.displayLinkRunning
         && cursor.snapshot.text.isEmpty,
@@ -411,7 +417,7 @@ enum CursorCompanionAcceptance {
     try await Task.sleep(for: .milliseconds(250))
     model.busy = false
     model.state = "Ready"
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitForIdleClock()
     try require(
       !cursor.snapshot.displayLinkRunning && cursor.snapshot.text == "Done.",
       "A static reading hold kept the display clock running.")

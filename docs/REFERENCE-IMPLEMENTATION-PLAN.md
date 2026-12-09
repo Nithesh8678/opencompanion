@@ -19,6 +19,32 @@ The existing guidance benchmark measures model response on authored screenshots.
 3. Connect completed answers to replayable drawings. Validate stored scenes before rendering and keep replay data out of prompts. Test the transition from waiting to visible text.
 4. Exercise image, diagram and 3D routing with project fixtures. Build a signed archive inside the project. Leave the installed copy unchanged under the project-only deletion rule. Report device and service coverage separately.
 
+## Results on 9 December 2026
+
+The signed project archive uses `fd125de`. Its extracted executable matched the build receipt and passed strict signature verification on the build Mac. This local build has no Apple notarization ticket. The last installation receipt still identifies `4ae487d`. Installation would replace files outside the project.
+
+### What happens during a turn
+
+1. **Hold Control + Option.** The compact strip starts in Listening and takes the selected recognition language from key-down. Release hands the transcript to routing. Hover still owns the dashboard. Equivalent speech locale spellings resolve against system support. Actual language availability varies by Mac.
+2. **Choose the response.** A screen task takes a fresh image within the requested scope. A request such as “Now in three D please” can switch a preceding explanation into a spatial lesson. Explicit image generation uses its own route. Quoted examples, text-only requests and capture exclusions have dedicated checks.
+3. **Prepare the first mark.** An armed typed guide can prepare the managed model connection while capture runs. Preparation alone creates no provider thread or turn. JPEG encoding, Vision and accessibility work overlap on the capture path. OCR supplies label bounds. It cannot authorize a click.
+4. **Follow the target.** The observer can sample locally up to 30 times per second during guidance. It checks small distinctive targets and interpolates passive scroll previews using the sample interval. An ambiguous match loses its preview. A fresh check still owns advancement. Model calls do not run on every animation frame.
+5. **Present the explanation.** Waiting dots and the first accepted reply share a row. The bubble grows around already laid-out text. Reduce Motion bypasses the reveal. For new drawings, Chat can replay admitted steps, narration and focus locally while preserving the current notebook. Replay is capped at 4 MiB per answer and 16 MiB per chat. Older messages cannot recover steps that were never saved. A generated raster picture uses a separate card.
+
+### Evidence and limits
+
+| Check | Result |
+| --- | --- |
+| Compact motion | The analytic horizontal spring follows all eight published samples within 2.3 reference pixels. The check also reverses mid-flight and compares frame intervals. See the [reference fit](HEYCLICKY-REFERENCE-2026-12.md#what-the-recordings-show). |
+| Cursor and guidance | Two combined runs produced passing isolated cursor receipts. The first visible word arrived about 146–148 ms after synthetic preview input. This interval excludes recording, transcription, capture and inference. The fixture renders app-owned layers on a timer. Physical display timing remains open. |
+| Recognition | Both native Vision modes found “Save project” at the expected normalized location in an authored bitmap. The restricted runner could not initialize recognition. The native Mac rerun passed. Voice state and locale tests used synthetic callbacks. |
+| Local tests | 391 local tests passed across four runs. These covered 235 integration and component tests, 141 additional guidance and motion tests, 14 turn-policy tests and one native Vision check. The integration selection also passed with concurrent scheduling after replacing fixed cursor sleeps with bounded checks of the stopped clock. |
+| Images and lessons | Fixture tests cover image tool ownership, invalid data, cancellation, drawing admission, geometry, label focus, replay interruption and reopening saved history. Live output quality across arbitrary topics remains unmeasured. |
+
+The [full hosted run](https://github.com/Nithesh8678/opencompanion/actions/runs/48328328669) passed native tests, the Mac release build and protocol checks on the exact archive source. Hosted AppKit tests now run serially because parallel suites delayed each other past their deadlines. The two opt-in local checks are `OPENCOMPANION_TEST_VISION=1 swift test --filter visionReadsTheSameTopLeftControlInBothCaptureModes` and `OPENCOMPANION_OFFSCREEN_CURSOR=1 swift test --filter isolatedCursorAcceptance`. Both use synthetic inputs.
+
+**Remaining differences.** The compact spring is a measured reconstruction. Chat and cursor motion still need a frame-by-frame device comparison. The physical shortcut, microphone, real multi-display capture, user clicks and release-to-ring latency need a fresh device run. There is no verified match for proactive connected-app suggestions, in-place dictation revisions or all advertised languages and integrations. No other app's content was read for these checks.
+
 ## Results through 2 December 2026
 
 **Time to the first correct highlight.** Two sequential runs sent the same authored screenshot cases through the ChatGPT subscription using `gpt-6.1-terra` at low effort. Both passed 35/35. The clock started before image encoding and stopped at the first model target that matched the expected control. Microphone input, desktop capture and painting the ring were outside this measurement.

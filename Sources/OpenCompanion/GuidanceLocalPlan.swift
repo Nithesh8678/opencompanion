@@ -67,9 +67,13 @@ struct GuidanceLocalPlan: Sendable {
   /// A synchronous Vision call can outlive cancellation. Never hold the model
   /// fallback behind it. The detached verifier has no UI or workflow authority.
   func confirmed(in frame: ScreenEvidence) async -> ProviderTarget? {
+    await Self.bounded { await verify(in: frame) }
+  }
+
+  static func bounded(_ verify: @escaping @Sendable () async -> ProviderTarget?) async -> ProviderTarget? {
     let (results, sink) = AsyncStream<ProviderTarget?>.makeStream(bufferingPolicy: .bufferingOldest(1))
     let work = Task.detached(priority: .userInitiated) {
-      _ = sink.yield(await verify(in: frame))
+      _ = sink.yield(await verify())
     }
     let timeout = Task {
       do { try await Task.sleep(for: .milliseconds(540)) } catch { return }

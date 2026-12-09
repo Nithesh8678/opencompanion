@@ -4,10 +4,29 @@ import AppKit
 struct GuidanceLookahead: Sendable {
   let source: ScreenEvidence
   let previous: ProviderTarget
-  let proposed: ProviderTarget
+  var proposed: ProviderTarget? = nil
   var plan: GuidanceLocalPlan? = nil
 
+  var route: PendingGuidanceRoute? = nil
+
+  var requiresProof: Bool { plan != nil || route != nil }
+
+  func confirmed(in frame: ScreenEvidence, goal: String) async -> ProviderTarget? {
+    if let route {
+      return await GuidanceLocalPlan.bounded {
+        await route.confirmed(previous: previous, source: source, refreshed: frame, goal: goal)
+      }
+    }
+    return await plan?.confirmed(in: frame)
+  }
+
+  func following(_ target: ProviderTarget, on frame: ScreenEvidence) -> GuidanceLookahead? {
+    if let route { return route.following(target, on: frame) }
+    return plan?.following(target, on: frame)
+  }
+
   func destination(in frame: ScreenEvidence) async -> CGRect? {
+    guard let proposed else { return nil }
     let work = Task.detached(priority: .userInitiated) {
       try? ScreenTargetFreshness.previewDestination(
         previous: previous, proposed: proposed, original: source, refreshed: frame)
@@ -77,5 +96,40 @@ struct GuidanceLookahead: Sendable {
     window.contentView = view
     panel = window
     present(window)
+  }
+}
+
+/// Index the current page while the person reads the instruction. The index is
+/// private to this mark. Predictions carry labels only, never future coordinates.
+final class PendingGuidanceRoute: Sendable {
+  private let steps: [GuidanceRouteStep]
+  private let index: Task<GuidanceNavigationIndex?, Never>
+
+  var expectsExactEdit: Bool { steps.first?.previousValue != nil }
+
+  init?(steps: [GuidanceRouteStep], source: ScreenEvidence) {
+    guard (1...GuidanceRouteStep.maximumCount).contains(steps.count) else { return nil }
+    self.steps = steps
+    index = Task.detached(priority: .userInitiated) {
+      await GuidanceNavigationVerifier.index(source)
+    }
+  }
+
+  deinit { index.cancel() }
+
+  func confirmed(
+    previous: ProviderTarget, source: ScreenEvidence, refreshed: ScreenEvidence, goal: String
+  ) async -> ProviderTarget? {
+    let prepared = await index.value
+    guard !Task.isCancelled else { return nil }
+    return await GuidanceNavigationVerifier.confirmed(
+      previous: previous, source: source, refreshed: refreshed, step: steps[0],
+      goal: goal, sourceIndex: prepared)
+  }
+
+  func following(_ target: ProviderTarget, on frame: ScreenEvidence) -> GuidanceLookahead? {
+    guard let rest = PendingGuidanceRoute(steps: Array(steps.dropFirst()), source: frame)
+    else { return nil }
+    return GuidanceLookahead(source: frame, previous: target, route: rest)
   }
 }

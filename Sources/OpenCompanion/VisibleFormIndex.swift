@@ -128,7 +128,7 @@ struct VisibleFormIndex: Sendable {
 /// Find four continuous contrasting rims below a left-aligned label.
 /// Work in top-left image pixels and derive all search distances from
 /// the observed type size. A flat interior rules out prefilled fields.
-private struct FieldPixels {
+struct FieldPixels {
   let width: Int
   let height: Int
   let bytes: [UInt8]

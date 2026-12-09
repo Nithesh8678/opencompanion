@@ -19,6 +19,7 @@ struct ScreenEvidence: Sendable {
   var groundingCandidates: [ScreenGroundingCandidate] = []
   var imageWidth: Int = 0
   var imageHeight: Int = 0
+  var navigationText: GuidanceNavigationText? = nil
 }
 /// Immutable source identity carried by a reasoning turn. A newer frame cannot
 /// inherit coordinates inferred from an older image, even in the same app.
@@ -184,7 +185,7 @@ actor CaptureService {
   func capture(
     displayID: CGDirectDisplayID?, foregroundPID: pid_t, foregroundName: String,
     region: CGRect? = nil, windowID: CGWindowID? = nil, screens: [CGDirectDisplayID: CGRect],
-    fastGuidance: Bool = false
+    fastGuidance: Bool = false, indexNavigation: Bool = false
   ) async throws -> ScreenEvidence {
     guard CGPreflightScreenCaptureAccess() else {
       throw ProviderError.message(Self.screenRecordingRepairMessage)
@@ -257,7 +258,8 @@ actor CaptureService {
     // Run both local observations while encoding the exact same cropped pixels.
     // Vision can read that image directly, avoiding a JPEG round trip.
     let pixels = image
-    async let text = Self.recognizeText(in: pixels, fast: fastGuidance)
+    async let text: [OCRGroundingObservation] = indexNavigation
+      ? [] : Self.recognizeText(in: pixels, fast: fastGuidance)
     let captureSourceRect = sourceRect
     async let accessibilityResult = AccessibilityService.describe(
       pid: foregroundPID, frameID: frameID,
@@ -267,7 +269,18 @@ actor CaptureService {
     let bitmap = NSBitmapImageRep(cgImage: pixels)
     guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8])
     else { throw ProviderError.message("Screen image could not be encoded.") }
-    let ocr = try await text
+    // For predicted transitions share one complete Vision pass between the
+    // local verifier and the provider fallback while Accessibility runs.
+    let navigation = indexNavigation
+      ? await GuidanceNavigationVerifier.read(data, width: imageWidth, height: imageHeight) : nil
+    let ocr: [OCRGroundingObservation]
+    if let navigation {
+      ocr = navigation.observations
+    } else if indexNavigation {
+      ocr = try Self.recognizeText(in: pixels, fast: fastGuidance)
+    } else {
+      ocr = try await text
+    }
     let accessibility = await accessibilityResult
     try Task.checkCancellation()
     let context = CaptureGroundingContext.make(
@@ -280,7 +293,7 @@ actor CaptureService {
       screenRect: sourceRect, windowID: windowID, capturedWindowBounds: capturedWindowBounds,
       image: data,
       semanticText: context.text, groundingCandidates: context.candidates,
-      imageWidth: imageWidth, imageHeight: imageHeight
+      imageWidth: imageWidth, imageHeight: imageHeight, navigationText: navigation
     )
   }
 

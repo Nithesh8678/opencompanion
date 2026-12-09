@@ -112,6 +112,6 @@ enum VoiceGoal {
       matches = area > 0.7 * (a.width * a.height + b.width * b.height - area)
       return false
     }
-    return matches && unit.type == "lookahead" && unit.plan != nil
+    return matches && unit.type == "lookahead" && (unit.plan != nil || unit.route != nil)
   }
 }

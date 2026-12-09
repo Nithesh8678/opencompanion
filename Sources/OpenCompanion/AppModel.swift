@@ -768,9 +768,12 @@ struct ResponseInputPlan: Sendable {
       guidanceRuntime.check()
       if continuingWorkflow { guidanceSession.pause() }
     }
+    // A late layout notification can interrupt the first capture of a new page.
+    // Keep the same untrusted prediction through that retry, never its coordinates.
+    let editDeadline = automaticSceneRecheck ? editQuietUntil : 0
     if !automaticSceneRecheck { editSource = nil }
     editQuietUntil = 0
-    refreshHint = nil
+    refreshHint = liveTurn && preview?.route != nil ? preview : nil
     let continuingScroll = automaticSceneRecheck && liveTurn && continuingWorkflow
       && scrollPreview.scope != nil && scrollPreview.scope == liveObservationScope
     cancelActiveTurn(preservingLiveGuidance: liveTurn, preservingScrollPreview: continuingScroll)
@@ -928,7 +931,7 @@ struct ResponseInputPlan: Sendable {
           if automaticSceneRecheck { self.bridgeGuidanceMotion(with: frame) }
           // A failed condition may mean the user entered the wrong value.
           // Never suggest moving on while a conditional check is unresolved.
-          if let preview, preview.plan == nil {
+          if let preview, !preview.requiresProof {
             self.checkPossibleDestination(frame: frame, generation: current) {
               await preview.destination(in: frame)
             }
@@ -953,9 +956,9 @@ struct ResponseInputPlan: Sendable {
           let turnEvidence, turnEvidence.matches(frame)
         {
           let target: ProviderTarget?
-          if let plan = preview?.plan {
+          if let preview, preview.requiresProof {
             self.record("guidance.local.check")
-            target = await plan.confirmed(in: frame)
+            target = await preview.confirmed(in: frame, goal: self.guidanceRuntime.goal)
           } else if !continuingWorkflow && request.step == 0 {
             target = DirectGuidance.target(for: request.prompt, in: frame)
           } else {
@@ -978,10 +981,19 @@ struct ResponseInputPlan: Sendable {
             guard current == self.generation, self.acceptedGuidanceTarget else {
               throw CancellationError()
             }
-            self.nextHint = preview?.plan?.following(target, on: frame)
+            self.nextHint = preview?.following(target, on: frame)
+            if preview?.route != nil { self.record("guidance.route.confirmed") }
             self.record("guidance.local.confirmed")
             confirmedLocally = true
-          } else if preview?.plan != nil {
+          } else if preview?.requiresProof == true {
+            // Only an exact local match can advance during the typing debounce.
+            // Give more keystrokes time to invalidate this check before upload.
+            let remaining = editDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+              try await Task.sleep(for: .seconds(remaining))
+              guard current == self.generation, turnEvidence.matches(self.evidence),
+                !self.guidanceRuntime.isDirty else { throw CancellationError() }
+            }
             self.record("guidance.local.fallback")
           }
         }
@@ -1001,7 +1013,16 @@ struct ResponseInputPlan: Sendable {
         }
         let planAnchor = anchor
         let deliver: @Sendable (ProviderUnit) async throws -> Void = { unit in
-          if let planAnchor, !(await planAnchor.accepts(unit)) { return }
+          if let planAnchor {
+            if await planAnchor.accepts(unit) {
+              try await handler(unit)
+            } else if unit.type == "target", let route = unit.route {
+              var hint = ProviderUnit(type: "lookahead")
+              hint.route = route
+              if await planAnchor.accepts(hint) { try await handler(hint) }
+            }
+            return
+          }
           try await handler(unit)
         }
         if !confirmedLocally, liveTurn, let early, let frame = self.evidence,
@@ -1315,7 +1336,8 @@ struct ResponseInputPlan: Sendable {
       displayID: source.displayID, foregroundPID: source.foregroundPID,
       foregroundName: source.foregroundName,
       region: source.windowID == nil && source.screenRect == display ? nil : source.screenRect,
-      windowID: source.windowID, screens: screens, fastGuidance: guidanceRuntime.isActive)
+      windowID: source.windowID, screens: screens, fastGuidance: guidanceRuntime.isActive,
+      indexNavigation: guidanceRuntime.isActive && refreshHint?.route != nil)
     try Task.checkCancellation()
     try requireGuidanceForeground(source.foregroundPID)
     guard validateGuidanceRefreshScope?(fresh) ?? true else { throw CancellationError() }
@@ -1627,7 +1649,8 @@ struct ResponseInputPlan: Sendable {
     let frame = try await capture.capture(
       displayID: displayID, foregroundPID: foregroundPID,
       foregroundName: foregroundPID == 0 ? "Desktop" : (app?.localizedName ?? "Application"),
-      screens: screens, fastGuidance: guidanceRuntime.isActive)
+      screens: screens, fastGuidance: guidanceRuntime.isActive,
+      indexNavigation: guidanceRuntime.isActive && refreshHint?.route != nil)
     try Task.checkCancellation()
     guard generation == self.generation, activeGuidanceRequest == request,
       ProcessInfo.processInfo.systemUptime < request.expires,
@@ -2190,7 +2213,10 @@ struct ResponseInputPlan: Sendable {
     }
     // A field focus often precedes typing. Keep the plan across the entire
     // edit burst. Its conditions are independently checked on the fresh frame.
-    if editSource != nil || isEdit || change == .visualChange || reason == "visualTargetChanged" {
+    let pendingRoute = (nextHint ?? refreshHint)?.route != nil
+      && (change == .layoutChanged || change == .focusChanged || change == .menuChanged)
+    if pendingRoute || editSource != nil || isEdit || change == .visualChange
+      || reason == "visualTargetChanged" {
       refreshHint = nextHint ?? refreshHint
     } else {
       refreshHint = nil
@@ -2227,8 +2253,10 @@ struct ResponseInputPlan: Sendable {
         if self.listening { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard let settle = self.guidanceRuntime.settleDelay(now: now) else { return }
-        // The ordinary maximum settle interval must never split a long word.
-        let delay = max(settle, self.editQuietUntil - now)
+        // Overlap fresh capture and exact text verification with the end of
+        // the quiet interval. A mismatch still observes the full upload delay.
+        let overlap = self.refreshHint?.route?.expectsExactEdit == true ? 0.25 : 0
+        let delay = max(settle, self.editQuietUntil - now - overlap)
         if delay > 0 {
           do { try await Task.sleep(for: .seconds(delay)) } catch { return }
           continue
@@ -2679,7 +2707,9 @@ struct ResponseInputPlan: Sendable {
       transcriptText: observation == .releaseUnobserved ? "Check changed screen" : "Continue",
       continuingWorkflow: true, automaticSceneRecheck: observation == .releaseUnobserved,
       retainedFrameScope: observation == .releaseUnobserved ? expectedEvidence : nil,
-      preview: observation == .releaseUnobserved ? nil : nextHint)
+      // A missing release is never click evidence. A route can independently
+      // prove a new page and control from the fresh image, without a click.
+      preview: observation == .releaseUnobserved && nextHint?.route == nil ? nil : nextHint)
   }
 
   private func guidanceContinuationText(
@@ -2701,6 +2731,16 @@ struct ResponseInputPlan: Sendable {
       Guidance step: \(next.step)
       """
   }
+  private func prepareRoute(
+    _ steps: [GuidanceRouteStep], previous: ProviderTarget, source: ScreenEvidence
+  ) {
+    guard responsePolicy.route == .screenGuidance, guidanceRuntime.isActive, nextHint == nil,
+      let route = PendingGuidanceRoute(steps: steps, source: source)
+    else { return }
+    nextHint = GuidanceLookahead(source: source, previous: previous, route: route)
+    record("guidance.route.prepared")
+  }
+
   private func acceptTextPreview(_ preview: ProviderTextPreview, generation: UInt64) async throws {
     guard generation == self.generation else { throw CancellationError() }
     if let scope = activeGuidanceRequest?.selectedScope, !ownsSelectedGuidanceScope(scope) {
@@ -2736,6 +2776,12 @@ struct ResponseInputPlan: Sendable {
     if unit.type == "text" || unit.type == "guidanceStatus" { clearCheckingPreview() }
     switch unit.type {
     case "lookahead":
+      if let steps = unit.route, let previous = hintSource, let evidence,
+        expectedEvidence?.matches(evidence) == true
+      {
+        prepareRoute(steps, previous: previous, source: evidence)
+        return
+      }
       // Never route speculative output through the normal target/action path.
       guard responsePolicy.route == .screenGuidance, guidanceRuntime.isActive,
         nextHint == nil, let previous = hintSource,
@@ -2954,7 +3000,11 @@ struct ResponseInputPlan: Sendable {
       }
       try overlay.validate(target: target, evidence: evidence)
       clearCheckingPreview()
+      refreshHint = nil
       hintSource = primaryAction ? target : nil
+      if primaryAction, let steps = unit.route {
+        prepareRoute(steps, previous: target, source: evidence)
+      }
       motionSource = nil
       scrollPreview.stop()
       let layout = overlay.makeLayout(target: target, evidence: evidence, showInstruction: true)

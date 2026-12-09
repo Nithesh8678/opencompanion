@@ -188,8 +188,8 @@ struct ResponsePolicy: Sendable, Equatable {
     let vocabulary: Set<String>
 
     init(_ words: [String]) {
-      self.words = words
-      vocabulary = Set(words)
+      self.words = SpokenDimensions.normalize(words)
+      vocabulary = Set(self.words)
     }
 
     func has(_ phrase: [String]) -> Bool {
@@ -279,7 +279,7 @@ struct ResponsePolicy: Sendable, Equatable {
       let objects: Set<String> = [
         "diagram", "diagrams", "chart", "charts", "graph", "graphs", "drawing", "drawings",
         "notebook", "canvas", "sketch", "sketches", "animation", "animations", "visuals",
-        "model", "models", "scene", "scenes", "cutaway", "cutaways",
+        "model", "models", "scene", "scenes", "cutaway", "cutaways", "2d", "3d",
       ]
       for index in words.indices where words[index] == "no" || words[index] == "without" {
         let fillers: Set<String> = ["need", "for", "a", "an", "the", "any", "more"]
@@ -310,6 +310,9 @@ struct ResponsePolicy: Sendable, Equatable {
         "change", "edit", "update", "recolor", "recolour", "color", "colour", "rename", "resize",
         "move", "rotate", "remove", "delete", "replace", "reverse", "flip", "adjust",
       ]
+      if words.first == "now", words.count > 1, contains(["2d", "3d"]), imperative.contains(words[1]) {
+        return true
+      }
       return imperative.contains(words[0])
         || words[0] == "please" && words.count > 1 && imperative.contains(words[1])
         || [
@@ -376,7 +379,7 @@ struct ResponsePolicy: Sendable, Equatable {
         return true
       }
       if contains(["3d", "2d"]),
-        contains(["create", "make", "build", "show", "design", "generate", "render", "explain"])
+        contains(["create", "make", "build", "show", "design", "generate", "render", "explain", "visualize", "visualise"])
       {
         return true
       }
@@ -397,6 +400,7 @@ struct ResponsePolicy: Sendable, Equatable {
     var visualShorthand: RequestedVisual? {
       var phrase = words[...]
       if phrase.first == "please" { phrase = phrase.dropFirst() }
+      if phrase.first == "now" { phrase = phrase.dropFirst() }
       if phrase.last == "please" { phrase = phrase.dropLast() }
       if phrase.first == "in" { phrase = phrase.dropFirst() }
       guard phrase.count == 1 else { return nil }

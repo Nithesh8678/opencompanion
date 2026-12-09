@@ -4,6 +4,28 @@ import Testing
 @testable import OpenCompanion
 
 struct ResponsePolicyTests {
+  @Test func spokenFormatsSurviveTranscriptionAndFollowUps() {
+    for text in [
+      "Now show it in three D", "Generate a 3-D model of a rocket",
+      "Show the butterfly life cycle visually in three dimensions",
+      "Create a three-dimensional model of a water molecule",
+      "Visualize this in 3 D",
+    ] {
+      #expect(policy(text).requiredVisual == .spatial3D)
+      #expect(!GuidanceIntent.requestsScreenGuidance(text: text))
+    }
+    #expect(policy("Create a two-dimensional diagram").requiredVisual == .diagram2D)
+    let followUp = ResponsePolicy.resolve(
+      text: "Now in three D please", screenGuidanceEnabled: true, hasPreviousTopic: true)
+    #expect(followUp.requiredVisual == .spatial3D)
+    #expect(policy("Now in three D please").route == .conversation)
+    #expect(policy("What is a three-dimensional model?").route == .conversation)
+    #expect(policy("Repeat ‘show a three D model’").route == .conversation)
+    #expect(policy("Explain it without a three-dimensional model").route == .conversation)
+    #expect(policy("Show it in three D, text only").route == .conversation)
+    #expect(policy("No screenshot. Show it in three D").permitsScreenEvidence == false)
+  }
+
   private func policy(
     _ text: String, screenEnabled: Bool = true, explicit: Bool = false,
     inNotebook: Bool = false, hasNotebook: Bool = false

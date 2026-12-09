@@ -1,5 +1,30 @@
 import Foundation
 
+/// Speech recognition can split a dimension into two tokens. Both routing
+/// decisions must see the same format while the original transcript stays intact.
+enum SpokenDimensions {
+  static func normalize(_ words: [String]) -> [String] {
+    var result: [String] = []
+    for word in words {
+      if word == "d" || word == "dimensional"
+        || (word == "dimensions" && result.dropLast().last == "in")
+      {
+        switch result.last {
+        case "three", "3":
+          result[result.count - 1] = "3d"
+          continue
+        case "two", "2":
+          result[result.count - 1] = "2d"
+          continue
+        default: break
+        }
+      }
+      result.append(word)
+    }
+    return result
+  }
+}
+
 /// A bounded English heuristic, not language understanding or permission to act.
 /// A positive result requests one screen-evidence capture; it never authorizes
 /// continuous observation, clicks, file access, or sending retained evidence.
@@ -10,8 +35,8 @@ enum GuidanceIntent {
     // Never classify a truncated prefix that could omit a later privacy choice.
     guard text.utf8.prefix(maximumTextBytes + 1).count <= maximumTextBytes else { return false }
     let request = outsideQuotedContent(text)
-    let words = normalizeAppNames(
-      request.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    let tokens = request.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    let words = normalizeAppNames(SpokenDimensions.normalize(tokens))
     guard !words.isEmpty else { return false }
     let vocabulary = Set(words)
     func has(_ phrase: [String]) -> Bool {

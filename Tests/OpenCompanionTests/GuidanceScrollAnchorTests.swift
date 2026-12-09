@@ -255,25 +255,23 @@ struct GuidanceScrollAnchorTests {
 
   private func pixels(_ offsets: [CGPoint], changedSidebar: Bool = false) -> Data {
     var data = Data(repeating: 35, count: width * height * 4)
-    data.withUnsafeMutableBytes { buffer in
-      let bytes = buffer.bindMemory(to: UInt8.self)
-      if changedSidebar {
-        for y in 0..<height {
-          for x in 0..<20 { bytes[(y * width + x) * 4] = UInt8((y * 3) % 255) }
-        }
+    if changedSidebar {
+      for y in 0..<height {
+        for x in 0..<20 { data[(y * width + x) * 4] = UInt8((y * 3) % 255) }
       }
-      for offset in offsets {
-        for y in 0..<12 {
-          for x in 0..<16 {
-            let px = 32 + Int(offset.x) + x
-            let py = 12 + Int(offset.y) + y
-            guard (0..<width).contains(px), (0..<height).contains(py) else { continue }
-            let idx = (py * width + px) * 4
-            let value = UInt8(28 + (37 * x + 83 * y + 13 * x * y) % 170)
-            bytes[idx] = value
-            bytes[idx + 1] = value + 12
-            bytes[idx + 2] = value + 31
-          }
+    }
+    for offset in offsets {
+      for y in 0..<12 {
+        for x in 0..<16 {
+          let px = 32 + Int(offset.x) + x
+          let py = 12 + Int(offset.y) + y
+          guard (0..<width).contains(px), (0..<height).contains(py) else { continue }
+          let idx = (py * width + px) * 4
+          let pattern: Int = 37 * x + 83 * y + 13 * x * y
+          let value = UInt8(28 + pattern % 170)
+          data[idx] = value
+          data[idx + 1] = value + 12
+          data[idx + 2] = value + 31
         }
       }
     }

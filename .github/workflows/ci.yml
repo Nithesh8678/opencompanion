@@ -12,7 +12,14 @@ jobs:
       - name: Native tests
         # AppKit suites share one main run loop. Concurrent suites can starve
         # each other past their deadlines on hosted Macs. Keep the deadlines.
-        run: swift test --no-parallel
+        timeout-minutes: 12
+        run: swift test --no-parallel --skip CompanionStoreTests
+      - name: Storage tests
+        # Isolate file bookmarks and SQLite in a fresh process. Run the
+        # complementary filter so new test targets remain covered above.
+        if: success() || failure()
+        timeout-minutes: 8
+        run: swift test --no-parallel --filter CompanionStoreTests
       - name: Build native app
         run: scripts/build-app.sh
   protocols:

@@ -539,7 +539,9 @@ enum ScreenGuidancePolicy {
     }
     guard eventTargetPID == nil || eventTargetPID == 0
       || eventTargetPID == owner.evidence.foregroundPID,
-      timestamp.isFinite, timestamp >= owner.admittedAt,
+      // Legacy display-only up events can lack a timestamp. Paired events
+      // and selected windows already required finite, ordered edges above.
+      timestamp.isNaN || (timestamp.isFinite && timestamp >= owner.admittedAt),
       let point, point.x.isFinite, point.y.isFinite, owner.rect.contains(point)
     else { return }
     consumingClickLease = owner.lease

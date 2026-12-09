@@ -205,12 +205,13 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
     let update = frames.accept(frame)
     guard update != .rejected else { return }
     acceptedFrames &+= 1
-    if entryWatch?.changed(frame) == true {
+    // Whole-scene motion takes priority. A scrolling field also changes
+    // its old interior, but only the motion path can track the translation.
+    let smallEdit = entryWatch?.changed(frame) == true
+    if update == .changed || smallEdit {
       changedFrames &+= 1
-      receive(reason: .typing, scope: owner, timestamp: frame.receivedAt, run: run)
-    } else if update == .changed {
-      changedFrames &+= 1
-      receive(reason: .visualChange, scope: owner, timestamp: frame.receivedAt, run: run)
+      receive(reason: update == .changed ? .visualChange : .typing,
+        scope: owner, timestamp: frame.receivedAt, run: run)
     }
     if owns(owner, run: run) { onFrame(owner, frame) }
   }

@@ -2151,6 +2151,7 @@ struct ResponseInputPlan: Sendable {
       editSource = ScreenEvidenceIdentity(mark.evidence)
     }
     if let change, [.foregroundChanged, .windowChanged, .geometryChanged, .scroll].contains(change) {
+      liveObserver.watchEntry(nil)
       editSource = nil
       editQuietUntil = 0
     }

@@ -326,7 +326,7 @@ enum ManualGuidanceLiveAcceptance {
         mark.viewMounted, !mark.viewHidden, !mark.rootHidden, mark.rootOpacity >= 0.99,
         !mark.outlineHidden, mark.outlineOpacity >= 0.99, mark.outlineStrokeEnd >= 0.99,
         mark.outlineLineWidth > 0, mark.outlineLineWidth <= 6, pathMatches,
-        !mark.outlineDashed, !mark.labelHidden
+        mark.outlineDashed, !mark.labelHidden
       else {
         throw ProviderError.message("The retained native mark was hidden, expired or malformed.")
       }

@@ -20,8 +20,8 @@ struct GuidanceLookahead: Sendable {
   }
 }
 
-/// The dashed, click-through hint has no action label. Only the independently
-/// grounded response can install a solid annotation or speak an instruction.
+/// The dotted, click-through hint has no action label. Only the independently
+/// grounded response can install a coral dashed mark or speak an instruction.
 @MainActor final class GuidanceCheckingPanel {
   private let present: @MainActor (AnnotationPanel) -> Void
   private var panel: AnnotationPanel?
@@ -56,9 +56,13 @@ struct GuidanceLookahead: Sendable {
     let radius = min(12, box.height / 2, box.width / 2)
     ring.path = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
     ring.fillColor = nil
-    ring.strokeColor = NSColor.systemPink.withAlphaComponent(0.76).cgColor
+    ring.strokeColor = NSColor.systemGray.cgColor
+    ring.shadowColor = NSColor.white.cgColor
+    ring.shadowRadius = 1
+    ring.shadowOpacity = 0.85
+    ring.shadowOffset = .zero
     ring.lineWidth = 2
-    ring.lineDashPattern = [4, 5]
+    ring.lineDashPattern = [0.1, 6]
     ring.lineCap = .round
     view.layer?.addSublayer(ring)
     if scope.contains(label) {

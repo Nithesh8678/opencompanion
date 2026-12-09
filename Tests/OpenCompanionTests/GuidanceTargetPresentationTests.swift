@@ -54,6 +54,20 @@ struct GuidanceTargetPresentationTests {
     ] {
       let rect = CGRect(origin: CGPoint(x: -70, y: 22), size: size)
       let trace = GuidanceMarkTrace(target: rect, shape: "ellipse")
+      let dash = trace.dashPattern
+      let repeats = trace.perimeter / (dash[0].doubleValue + dash[1].doubleValue)
+      #expect(abs(repeats - repeats.rounded()) < 0.000_001)
+      let frames = trace.penKeyframes
+      #expect(frames.first?.time == 0 && frames.last?.time == 1)
+      for (start, end) in zip(frames, frames.dropFirst()) {
+        #expect(start.time < end.time)
+        // The native light interpolates straight between frames. It must
+        // follow the rotating cursor tip even halfway through a tight bend.
+        let tip = trace.point(at: (start.time + end.time) / 2)
+        let x = (start.point.x + end.point.x) / 2
+        let y = (start.point.y + end.point.y) / 2
+        #expect(hypot(tip.x - x, tip.y - y) < 0.1)
+      }
       #expect(trace.style == expected)
       #expect(trace.path.boundingBoxOfPath == rect)
       #expect((trace.accentPath != nil) == (expected == .underline || expected == .frame))

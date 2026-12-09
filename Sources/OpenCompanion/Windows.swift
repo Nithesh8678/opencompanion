@@ -193,7 +193,8 @@ struct GuidanceMarkRaster {
     panel.alphaValue = guidanceVisibilitySuspended ? 0 : 1
     presentPanel(panel)
     annotation.animateAppearance(
-      introDelay: introDelay, actionable: target.advanceOn == "click" || target.awaitUser == true)
+      introDelay: max(0, introDelay - (ProcessInfo.processInfo.systemUptime - now)),
+      actionable: target.advanceOn == "click" || target.awaitUser == true)
     marks.append(
       Mark(
         id: UUID(), panel: panel, evidence: identity, ownerGeneration: ownerGeneration,

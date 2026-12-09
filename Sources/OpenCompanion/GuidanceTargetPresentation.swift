@@ -19,12 +19,22 @@ enum GuidanceTargetPresentation {
 struct GuidanceMarkTrace: Sendable {
   enum Style: Sendable { case halo, control, underline, frame }
   static let labelDelay: TimeInterval = 0.08
-  static let samples = 48
+  static let samples = 120
   let style: Style
   let duration: TimeInterval
   private let points: [CGPoint]
   private let lengths: [CGFloat]
   private let accents: [[CGPoint]]
+
+  var perimeter: CGFloat { lengths.last ?? 0 }
+
+  /// Fit whole periods around the closed route so the seam reads like every
+  /// other gap. Leave space for the rounded caps, including the thicker accents.
+  var dashPattern: [NSNumber] {
+    let preferred: CGFloat = style == .halo ? 12 : 15
+    let period = perimeter > 0 ? perimeter / max(1, (perimeter / preferred).rounded()) : preferred
+    return [NSNumber(value: Double(period * 0.53)), NSNumber(value: Double(period * 0.47))]
+  }
 
   init(target rect: CGRect, shape: String?) {
     guard
@@ -125,8 +135,34 @@ struct GuidanceMarkTrace: Sendable {
 
   static func strokeFraction(_ progress: Double) -> Double {
     let t = progress.isFinite ? min(1, max(0, progress)) : 0
-    // Gentle acceleration from the incoming flight, longer slowing at contact.
-    return t * (0.35 + t * (2.3 - 1.65 * t))
+    // Both adjacent flights meet the ink at rest. Match that velocity so
+    // even a long perimeter starts and finishes without a jump.
+    return t * t * (3 - 2 * t)
+  }
+
+  /// Merge the timing samples with every corner vertex. The light can then
+  /// interpolate linearly without cutting across corners on wide controls.
+  var penKeyframes: [(time: Double, point: CGPoint)] {
+    guard perimeter > 0 else { return [(0, .zero), (1, .zero)] }
+    var result: [(time: Double, point: CGPoint)] = [(0, points[0])]
+    var vertex = 1
+    var previousDistance: CGFloat = 0
+    for index in 1...Self.samples {
+      let time = Double(index) / Double(Self.samples)
+      let distance = index == Self.samples ? perimeter : Self.strokeFraction(time) * perimeter
+      while vertex < points.count && lengths[vertex] < distance {
+        let position = (lengths[vertex] - previousDistance) / (distance - previousDistance)
+        let crossing = (Double(index - 1) + position) / Double(Self.samples)
+        if crossing > result[result.count - 1].time && crossing < time {
+          result.append((crossing, points[vertex]))
+        }
+        vertex += 1
+      }
+      if vertex < points.count && lengths[vertex] == distance { vertex += 1 }
+      result.append((time, point(at: time)))
+      previousDistance = distance
+    }
+    return result
   }
 
   private func segment(at progress: Double) -> (CGPoint, CGPoint, CGFloat) {

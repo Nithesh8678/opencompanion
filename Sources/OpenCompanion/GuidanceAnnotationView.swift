@@ -111,8 +111,10 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     let height = min(labelSize.height, safe.height)
     guard width > 0, height > 0 else { return Self(target: clipped, label: .zero) }
     let x = min(max(clipped.minX, safe.minX), safe.maxX - width)
-    let above = clipped.minY - height - 5
-    let below = clipped.maxY + 5
+    // Keep the label border clear of the moving nib and its glow.
+    let gap: CGFloat = 9
+    let above = clipped.minY - height - gap
+    let below = clipped.maxY + gap
     let preferredY = above >= safe.minY ? above : below
     let y = min(max(preferredY, safe.minY), safe.maxY - height)
     let preferred = CGRect(x: x, y: y, width: width, height: height)
@@ -139,12 +141,12 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     for origin in [
       CGPoint(x: clipped.minX, y: above), CGPoint(x: clipped.maxX - width, y: above),
       CGPoint(x: clipped.minX, y: below), CGPoint(x: clipped.maxX - width, y: below),
-      CGPoint(x: clipped.minX - width - 5, y: clipped.minY),
-      CGPoint(x: clipped.maxX + 5, y: clipped.minY),
-      CGPoint(x: clipped.minX - width - 5, y: clipped.midY - height / 2),
-      CGPoint(x: clipped.maxX + 5, y: clipped.midY - height / 2),
-      CGPoint(x: clipped.minX, y: above - height - 5),
-      CGPoint(x: clipped.minX, y: below + height + 5),
+      CGPoint(x: clipped.minX - width - gap, y: clipped.minY),
+      CGPoint(x: clipped.maxX + gap, y: clipped.minY),
+      CGPoint(x: clipped.minX - width - gap, y: clipped.midY - height / 2),
+      CGPoint(x: clipped.maxX + gap, y: clipped.midY - height / 2),
+      CGPoint(x: clipped.minX, y: above - height - gap),
+      CGPoint(x: clipped.minX, y: below + height + gap),
     ] { append(origin) }
     func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
       let intersection = a.intersection(b)
@@ -231,17 +233,19 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     let start = CACurrentMediaTime()
     guard let trace else { return }
     if actionable, let layer {
-      // A real action is usable immediately. Show its complete contour while
-      // the brighter pen follows the cursor. The final stroke covers this line.
+      // A real action is usable immediately. The brighter ink follows the
+      // cursor over a lighter copy of exactly the same dashes.
       let contour = CAShapeLayer()
       contour.name = "guidance.confirmed"
       contour.frame = bounds
       contour.path = trace.path
       contour.fillColor = nil
       contour.strokeColor = outlineLayer.strokeColor
-      contour.lineWidth = min(1.5, outlineLayer.lineWidth)
+      contour.lineWidth = min(1, outlineLayer.lineWidth)
       contour.lineJoin = .round
-      contour.opacity = 0.82
+      contour.lineCap = .round
+      contour.lineDashPattern = outlineLayer.lineDashPattern
+      contour.opacity = 0.55
       layer.insertSublayer(contour, below: glowLayer)
     }
     let draw = CAKeyframeAnimation(keyPath: "strokeEnd")
@@ -256,6 +260,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     for layer in [contrastLayer, glowLayer, outlineLayer] {
       layer.add(draw, forKey: "guidance.draw")
     }
+    animatePenLight(trace, beginTime: draw.beginTime)
     if accentLayer.path != nil {
       let settle = CABasicAnimation(keyPath: "opacity")
       settle.fromValue = 0
@@ -315,6 +320,39 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     textMask.add(reveal, forKey: "guidance.labelReveal")
   }
 
+  /// A small highlight follows the actual nib through the gaps. Only its
+  /// position and opacity animate. The complete dashed ink stays in place.
+  private func animatePenLight(_ trace: GuidanceMarkTrace, beginTime: CFTimeInterval) {
+    guard let layer else { return }
+    let light = CALayer()
+    light.name = "guidance.penLight"
+    light.bounds = CGRect(x: 0, y: 0, width: 5, height: 5)
+    light.cornerRadius = 2.5
+    light.backgroundColor = NSColor.white.cgColor
+    light.borderColor = outlineLayer.strokeColor
+    light.borderWidth = 1
+    light.shadowColor = outlineLayer.strokeColor
+    light.shadowOffset = .zero
+    light.shadowRadius = 4
+    light.shadowOpacity = 1
+    light.opacity = 0
+    layer.insertSublayer(light, below: labelLayer)
+    let frames = trace.penKeyframes
+    let movement = CAKeyframeAnimation(keyPath: "position")
+    movement.values = frames.map { NSValue(point: $0.point) }
+    movement.keyTimes = frames.map { NSNumber(value: $0.time) }
+    movement.calculationMode = .linear
+    movement.duration = trace.duration
+    movement.beginTime = beginTime
+    light.add(movement, forKey: "guidance.nib")
+    let fade = CAKeyframeAnimation(keyPath: "opacity")
+    fade.values = [0, 1, 1, 0]
+    fade.keyTimes = [0, 0.05, 0.92, 1]
+    fade.duration = trace.duration
+    fade.beginTime = beginTime
+    light.add(fade, forKey: "guidance.contact")
+  }
+
   private func configure(target: CGRect, shape: Shape, text: String) {
     wantsLayer = true
     guard let layer else { return }
@@ -358,6 +396,10 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     fillLayer.name = "guidance.fill"
     fillLayer.fillColor = red.withAlphaComponent(0.032).cgColor
     fillLayer.strokeColor = nil
+    let dashes = route.dashPattern
+    for item in [glowLayer, contrastLayer, outlineLayer, accentLayer] {
+      item.lineDashPattern = dashes
+    }
     glowLayer.name = "guidance.glow"
     glowLayer.fillColor = nil
     glowLayer.strokeColor = red.withAlphaComponent(0.18).cgColor
@@ -368,7 +410,8 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     glowLayer.shadowOffset = .zero
     // A hairline dark keyline keeps the coral pen visible on pale and
     // saturated controls. The interior stays transparent enough to read.
-    let width: CGFloat = route.accentPath == nil ? 2.3 : 1.35
+    let accents = route.accentPath
+    let width: CGFloat = accents == nil ? 2.3 : 1.9
     contrastLayer.name = "guidance.contrast"
     contrastLayer.fillColor = nil
     contrastLayer.strokeColor = NSColor.black.withAlphaComponent(0.38).cgColor
@@ -378,7 +421,26 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     outlineLayer.strokeColor = red.cgColor
     outlineLayer.lineWidth = width
     accentLayer.name = "guidance.accent"
-    accentLayer.path = route.accentPath
+    // Mask a wider copy of the same path. Restarting the dash pattern at each
+    // corner or underline would fill gaps and make the resting mark look solid.
+    if let accents {
+      // Keep the compositing surface local to the control, even on a 5K screen.
+      let crop = layout.target.insetBy(dx: -4, dy: -4).integral
+      accentLayer.bounds = crop
+      accentLayer.position = CGPoint(x: crop.midX, y: crop.midY)
+      let mask = CAShapeLayer()
+      mask.bounds = crop
+      mask.position = accentLayer.position
+      mask.path = accents
+      mask.fillColor = nil
+      mask.strokeColor = NSColor.black.cgColor
+      mask.lineWidth = 5
+      mask.lineJoin = .round
+      mask.lineCap = .round
+      accentLayer.mask = mask
+    } else {
+      accentLayer.path = nil
+    }
     accentLayer.fillColor = nil
     accentLayer.strokeColor = red.cgColor
     accentLayer.lineWidth = route.style == .underline ? 3.1 : 3.5

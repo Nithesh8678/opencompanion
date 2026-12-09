@@ -158,7 +158,7 @@ struct GuidanceAnnotationViewTests {
     let top = GuidanceAnnotationLayout.make(
       target: CGRect(x: 12, y: 2, width: 200, height: 30),
       labelSize: CGSize(width: 110, height: 26), canvas: canvas)
-    #expect(top.label.minY == top.target.maxY + 5)
+    #expect(top.label.minY == top.target.maxY + 9)
     #expect(canvas.contains(top.label))
     let right = GuidanceAnnotationLayout.make(
       target: CGRect(x: 790, y: 580, width: 100, height: 100),
@@ -176,7 +176,7 @@ struct GuidanceAnnotationViewTests {
       target: CGRect(x: -850, y: -200, width: 300, height: 30),
       labelSize: CGSize(width: 130, height: 26), canvas: canvas)
     #expect(layout.label.minX == -850)
-    #expect(layout.label.maxY == layout.target.minY - 5)
+    #expect(layout.label.maxY == layout.target.minY - 9)
     #expect(canvas.contains(layout.label))
     let invalid = GuidanceAnnotationLayout.make(
       target: CGRect(x: CGFloat.nan, y: 20, width: 30, height: 30),
@@ -199,9 +199,20 @@ struct GuidanceAnnotationViewTests {
     let base = try #require(layers.first { $0.name == "guidance.confirmed" } as? CAShapeLayer)
     let pen = try #require(layers.first { $0.name == "guidance.outline" } as? CAShapeLayer)
     #expect(base.path?.boundingBoxOfPath == pen.path?.boundingBoxOfPath)
-    #expect(base.strokeEnd == 1 && base.opacity > 0.5 && base.lineDashPattern == nil)
+    #expect(base.strokeEnd == 1 && base.opacity > 0.5)
+    let dashes = try #require(base.lineDashPattern)
+    #expect(dashes.count == 2 && pen.lineDashPattern == dashes)
+    for name in ["guidance.contrast", "guidance.glow", "guidance.accent"] {
+      let ink = try #require(layers.first { $0.name == name } as? CAShapeLayer)
+      #expect(ink.lineDashPattern == dashes)
+    }
     #expect(base.animation(forKey: "guidance.draw") == nil)
-    #expect(pen.animation(forKey: "guidance.draw") != nil)
+    let draw = try #require(pen.animation(forKey: "guidance.draw"))
+    let light = try #require(layers.first { $0.name == "guidance.penLight" })
+    let movement = try #require(light.animation(forKey: "guidance.nib") as? CAKeyframeAnimation)
+    #expect(movement.beginTime == draw.beginTime && movement.duration == draw.duration)
+    #expect(movement.values?.count == movement.keyTimes?.count)
+    #expect(light.opacity == 0 && pen.strokeEnd == 1)
   }
 
   @MainActor @Test func nativeLabelUsesOneBoundedGraphemeMaskAndFinalModelGeometry() throws {
@@ -213,7 +224,7 @@ struct GuidanceAnnotationViewTests {
     view.animateAppearance()
     let layers = try #require(view.layer?.sublayers)
     let outline = try #require(layers.first { $0.name == "guidance.outline" } as? CAShapeLayer)
-    #expect(outline.lineDashPattern == nil)
+    #expect(outline.lineDashPattern?.count == 2)
     #expect(outline.strokeEnd == 1)
     let route = GuidanceMarkTrace(target: view.annotationLayout.target, shape: "roundedRectangle")
     let draw = try #require(outline.animation(forKey: "guidance.draw") as? CAKeyframeAnimation)
@@ -274,7 +285,7 @@ struct GuidanceAnnotationViewTests {
     #expect(GuidanceAnnotationLayout.labelPrefixWidths(text: "👩🏽‍💻e\u{301}").count == 3)
   }
 
-  @MainActor @Test func ellipseHasContinuousOutlineAndReducedMotionHasNoEntranceAnimations() throws
+  @MainActor @Test func reducedMotionKeepsDashedOutlineWithoutEntranceAnimations() throws
   {
     let target = CGRect(x: 100, y: 100, width: 250, height: 70)
     let view = GuidanceAnnotationView(
@@ -284,7 +295,8 @@ struct GuidanceAnnotationViewTests {
     view.animateAppearance()
     let layers = try #require(view.layer?.sublayers)
     let outline = try #require(layers.first { $0.name == "guidance.outline" } as? CAShapeLayer)
-    #expect(outline.lineDashPattern == nil)
+    #expect(outline.lineDashPattern?.count == 2)
+    #expect(!layers.contains { $0.name == "guidance.penLight" })
     #expect(outline.animationKeys() == nil)
     let path = try #require(outline.path)
     #expect(target.insetBy(dx: -1, dy: -1).contains(path.boundingBoxOfPath))

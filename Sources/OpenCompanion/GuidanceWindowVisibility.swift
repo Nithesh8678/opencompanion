@@ -76,8 +76,13 @@ enum GuidanceWindowVisibility {
   @MainActor static func translatedBounds(
     original: ScreenEvidence, display: CGRect
   ) -> CGRect? {
-    guard let id = original.windowID, let top = NSScreen.screens.first?.frame.maxY,
-      let raw = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+    guard let id = original.windowID, id > 0, let top = NSScreen.screens.first?.frame.maxY
+    else { return nil }
+    // The WindowServer expects an array of raw window IDs, not CFNumbers.
+    // Request exactly this window. An ordering-list option can return neighbors.
+    var element = UnsafeRawPointer(bitPattern: UInt(id))
+    guard let ids = CFArrayCreate(nil, &element, 1, nil),
+      let raw = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]],
       raw.count == 1, let item = raw.first,
       unsignedID(item[kCGWindowNumber as String]) == id,
       let owner = positiveInteger(item[kCGWindowOwnerPID as String], maximum: Int32.max),

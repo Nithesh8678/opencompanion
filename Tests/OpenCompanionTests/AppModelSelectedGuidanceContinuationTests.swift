@@ -37,8 +37,12 @@ import Testing
     defer { model.stop() }
     model.configuration.speechEnabled = false
     model.onPrepareScreenGuidance = { _, _ in }
-    model.selectedWindowLocation = { _ in
-      (CGRect(x: -1000, y: -400, width: 1000, height: 800), translated)
+    model.translatedTargetVisible = { _, _ in true }
+    model.selectedWindowLocation = { source in
+      probe.geometrySamples += 1
+      // Simulate WindowServer lagging the first accessibility notification.
+      let rect = probe.geometrySamples <= 2 ? source.screenRect : translated
+      return (CGRect(x: -1000, y: -400, width: 1000, height: 800), rect)
     }
     let initial = try select(original, on: model)
     model.setGuidanceModeArmed(true)
@@ -514,6 +518,7 @@ enum SelectedGuidanceInterruption: Sendable, Equatable { case stop, newTurn, new
   var frames: [OpenCompanion.ScreenEvidence] = []
   var inputs: [ReasoningTurnInput] = []
   var preparations = 0
+  var geometrySamples = 0
   var finishedRefreshes = 0
   var firstAssessment: ProviderGuidanceAssessment.Status = .uncertain
 }

@@ -26,6 +26,7 @@ import QuartzCore
   private var pending: GuidanceObservationFrame?
   private var worker: Task<Void, Never>?
   private var expiry: Task<Void, Never>?
+  private var windowRun: UUID?
   private var panel: AnnotationPanel?
   private var annotation: GuidanceAnnotationView?
   private let presentPanel: @MainActor (AnnotationPanel) -> Void
@@ -192,14 +193,7 @@ import QuartzCore
       GuidanceSelectedWindowCheck.permits(evidence: evidence, targetRect: global)
     else { return }
     stop()
-    let panel = OverlayHost.makePanel(display: display)
-    let bounds = CGRect(origin: .zero, size: display.size)
-    let rect = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
-    panel.contentView = GuidanceAnnotationView(
-      frame: bounds, target: rect.applying(CGAffineTransform(scaleX: display.width, y: display.height)),
-      shape: .init(rawValue: target.shape ?? "") ?? .roundedRectangle,
-      text: GuidanceAnnotationLayout.labelText(target: target, showInstruction: false),
-      reduceMotion: true)
+    let panel = Self.passivePanel(target, display: display)
     self.panel = panel
     presentPanel(panel)
     let delay = max(0, min(6, expires - now()))
@@ -209,7 +203,76 @@ import QuartzCore
     }
   }
 
+  private static func passivePanel(_ target: ProviderTarget, display: CGRect) -> AnnotationPanel {
+    let panel = OverlayHost.makePanel(display: display)
+    let bounds = CGRect(origin: .zero, size: display.size)
+    let rect = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
+    panel.contentView = GuidanceAnnotationView(
+      frame: bounds, target: rect.applying(CGAffineTransform(scaleX: display.width, y: display.height)),
+      shape: .init(rawValue: target.shape ?? "") ?? .roundedRectangle,
+      text: GuidanceAnnotationLayout.labelText(target: target, showInstruction: false),
+      reduceMotion: true)
+    return panel
+  }
+
+  /// A whole-window translation does not move the target in window-local
+  /// coordinates. Follow native bounds directly, including while recapture
+  /// awaits a stable frame. Never manufacture evidence at the new origin.
+  func followWindow(
+    target: ProviderTarget, original: ScreenEvidence, display: CGRect, expires: TimeInterval,
+    location: @escaping @MainActor () -> CGRect?,
+    visible: @escaping @MainActor (GuidanceWindowSource, CGRect) -> Bool
+  ) {
+    stop()
+    guard let window = original.windowID, original.capturedWindowBounds == original.screenRect,
+      display.contains(original.screenRect), expires.isFinite, now() < expires
+    else { return }
+    let run = UUID()
+    windowRun = run
+    expiry = Task { @MainActor [weak self] in
+      var missingSamples = 0
+      while !Task.isCancelled {
+        guard let self, self.windowRun == run else { return }
+        guard self.now() < expires else {
+          self.stop()
+          return
+        }
+        guard let bounds = location(),
+          GuidanceObservationScope.valid(bounds), bounds.size == original.screenRect.size,
+          display.contains(bounds),
+          let rect = ScreenGuidancePolicy.targetRect(target, in: bounds)
+        else {
+          self.panel?.orderOut(nil)
+          missingSamples += 1
+          if missingSamples >= 10 {
+            self.stop()
+            return
+          }
+          do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+          continue
+        }
+        missingSamples = 0
+        let source = GuidanceWindowSource(
+          id: window, ownerPID: original.foregroundPID, capturedBounds: bounds, sourceRect: bounds)
+        if visible(source, rect) {
+          let panel = self.panel ?? Self.passivePanel(target, display: bounds)
+          self.panel = panel
+          // The window manager already interpolates the dragged source. Adding
+          // a second ease here makes the marking trail behind the control.
+          if panel.frame.origin != bounds.origin { panel.setFrameOrigin(bounds.origin) }
+          if !panel.isVisible { self.presentPanel(panel) }
+        } else {
+          // Metadata can race a drag by one frame. Hide until the next exact
+          // hit and visibility check, without ever accepting a click here.
+          self.panel?.orderOut(nil)
+        }
+        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+      }
+    }
+  }
+
   func stop() {
+    windowRun = nil
     source = nil
     worker?.cancel()
     worker = nil

@@ -9,8 +9,8 @@ struct CodexSceneStartModeTests {
     // Every policy now distinguishes the product's native renderer from the
     // current turn's output restrictions. The common capability preface is
     // intentional; route-specific contracts remain independently asserted.
-    // Guidance includes
-    // bounded workflow assessments and visible checkbox hit-area grounding. Notebook
+    // Guidance separates ordered teaching tours from single advancing actions,
+    // checks the original goal and grounds checkbox hit areas. Notebook
     // snapshots intentionally include the richer native geometry vocabulary and
     // spoken label cues, sweep geometry and physical 2D accessibility labels.
     // IllustrationCompilerTests separately covers the production compact format.
@@ -21,7 +21,7 @@ struct CodexSceneStartModeTests {
       ),
       (
         .init(route: .screenGuidance, includesExistingNotebook: false),
-        "58dd9540ec47e2b3d396db37e94f4deabcfe4196a7f92cbe6e9a050f84ca3c3c"
+        "b933de7cb44ad58e833c383b5cd1c32dffbb666ece74633dadc1c5171d4deaca"
       ),
       (
         .init(route: .notebook, includesExistingNotebook: false),

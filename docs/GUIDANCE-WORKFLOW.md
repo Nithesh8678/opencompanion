@@ -2,7 +2,22 @@
 
 This checkpoint follows the user-supplied `MASTER-BUILD-PROMPT.txt` and `WORKFLOW-REPORT.txt`, read on 6 November 2026. They describe an independent reconstruction and separate recovered artifact behavior, vendor claims and proposed acceptance goals. They are not copied into this repository. Existing voice, capture, notebook, history and signing boundaries remain in use.
 
-## Current implementation
+## Moving marks and narrated tours
+
+The model sees a scoped screenshot and available control metadata. The Mac maps the selected control or pixel bounds into screen coordinates. The pointer and the annotation use the same timed path. Small round targets get a halo, buttons get a fitted outline, wide controls get a stronger lower stroke and large regions get corner accents. The pointer settles outside the click area and the caption avoids the mark when space permits. Reduce Motion skips the flight.
+
+A tour can cover up to three visible controls in teaching order. An action request offers one step at a time. A click or Continue triggers a new check of the original goal. If the model offers only prose or intermediate progress when another target is needed, the app can make one fresh attempt. A completion assessment is the model's reading of visible evidence. If the result is ambiguous, expose it and recheck or confirm it yourself.
+
+During active guidance, local image matching can follow a distinctive control through a scroll, window movement or layout change. Moving marks are provisional. The old click or Continue permission ends when its evidence changes. Duplicate, hidden or unverifiable targets can disappear until a fresh check identifies them. A selected whole window can follow a verified translation on its original display. Crops, resizing and display changes may require selecting the source again. Existing time, action and check limits still apply.
+
+### Reproduce the checks
+
+- Set `OPENCOMPANION_NATIVE_MOTION=1` and run `swift test --no-parallel --filter Guidance` for the opt-in window and scrolling checks. The moving fixture renders its own content against a blank background.
+- Add `OPENCOMPANION_MARK_PREVIEW=1` to export the light and dark marking examples to `.build/guidance-mark-preview.png`.
+- On a signed-in Mac, launch the executable with `--owned-browser-guidance-acceptance <fresh-output-directory> scripts/fixtures/GuidancePublicPage.html`. This uses the managed model and a disposable browser form. The model sees only fixture screenshots. The independent DOM check verifies hits and the saved result. Input events are supplied by the harness.
+- Set `OPENCOMPANION_OWNED_TOUR=1` for a separate read-only run that checks three cursor landings and completed captions. Add `OPENCOMPANION_OWNED_SPEECH=1` to exercise audible Mac narration during the tour.
+
+## Earlier workflow implementation
 
 - A versioned semantic workflow keeps the original goal, up to 15 offered actions, observed click/Continue events and bounded screen-check assessments. A click is never stored as proof of success.
 - Up to 46 checks permit initial perception, two additional checks per action context, and final verification. These are authored resource limits, not recovered vendor constants. The native 15-second admission freshness, 45-second mark lifetime and 180-second active-request limit remain independent.

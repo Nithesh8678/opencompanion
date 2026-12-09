@@ -8,7 +8,7 @@ import Testing
 /// The opt-in native check queries only its own disposable window.
 @MainActor struct GuidanceSelectedWindowMotionTests {
   @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_NATIVE_MOTION"] == "1"))
-  func readsTranslatedBoundsOfTheExactFixtureWindow() throws {
+  func readsTranslatedBoundsOfTheExactFixtureWindow() async throws {
     _ = NSApplication.shared
     let screen = try #require(NSScreen.main)
     let start = CGRect(
@@ -17,7 +17,9 @@ import Testing
     let panel = AnnotationPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
     panel.isReleasedWhenClosed = false
+    panel.contentView = NSTextField(labelWithString: "OpenCompanion motion fixture")
     panel.orderFrontRegardless()
+    panel.displayIfNeeded()
     defer { panel.close() }
     let original = ScreenEvidence(
       frameID: UUID(), revision: 1, capturedAt: 10, displayID: 1,
@@ -25,11 +27,52 @@ import Testing
       screenRect: panel.frame, windowID: CGWindowID(panel.windowNumber),
       capturedWindowBounds: panel.frame, image: Data(), semanticText: "")
     let destination = start.offsetBy(dx: 64, dy: 32)
+    func waitFor(_ label: String, _ observation: @MainActor () -> Bool) async throws {
+      let limit = ContinuousClock.now + .seconds(2)
+      while !observation(), ContinuousClock.now < limit {
+        try await Task.sleep(for: .milliseconds(16))
+      }
+      try #require(observation(), "Timed out waiting for \(label). Fixture frame \(panel.frame)")
+    }
+    let location = { @MainActor in
+      GuidanceWindowVisibility.translatedBounds(original: original, display: screen.frame)
+    }
+    // WindowServer publishes the initial frame asynchronously. Wait for
+    // registration before measuring a translation of that exact window.
+    try await waitFor("initial window registration") { location() == start }
     panel.setFrameOrigin(destination.origin)
-    let actual = GuidanceWindowVisibility.translatedBounds(original: original, display: screen.frame)
-    #expect(actual == destination)
+    try await waitFor("first translation") { location() == destination }
+    var marker: AnnotationPanel?
+    final class Visibility { var clear = true }
+    let visibility = Visibility()
+    let preview = GuidanceScrollPreview(presentPanel: {
+      marker = $0
+      $0.orderFrontRegardless()
+    })
+    defer { preview.stop() }
+    let target = ProviderTarget(
+      x: 0.25, y: 0.25, width: 0.2, height: 0.1, instruction: "Fixture")
+    preview.followWindow(
+      target: target, original: original, display: screen.frame,
+      expires: ProcessInfo.processInfo.systemUptime + 10, location: location,
+      visible: { source, rect in
+        visibility.clear && source.id == original.windowID && source.ownerPID == original.foregroundPID
+          && source.capturedBounds == panel.frame
+          && rect == ScreenGuidancePolicy.targetRect(target, in: panel.frame)
+      })
+    try await waitFor("passive overlay") { marker?.isVisible == true && marker?.frame == destination }
+    #expect(marker?.ignoresMouseEvents == true)
+    for step in 1...4 {
+      let moved = destination.offsetBy(dx: CGFloat(step * 10), dy: CGFloat(step * 4))
+      panel.setFrameOrigin(moved.origin)
+      try await waitFor("translation \(step)") { marker?.isVisible == true && marker?.frame == moved }
+    }
+    visibility.clear = false
+    try await waitFor("occlusion hide") { marker?.isVisible == false }
+    visibility.clear = true
+    try await waitFor("uncovered window") { marker?.isVisible == true }
     panel.orderOut(nil)
-    #expect(GuidanceWindowVisibility.translatedBounds(original: original, display: screen.frame) == nil)
+    try await waitFor("window removal") { location() == nil && marker?.isVisible == false }
   }
 }
 

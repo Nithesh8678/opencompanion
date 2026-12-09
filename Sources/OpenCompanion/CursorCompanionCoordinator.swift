@@ -45,7 +45,6 @@ struct CursorCompanionSnapshot: Codable {
     let began: TimeInterval
     let expires: TimeInterval
     let evidence: ScreenEvidenceIdentity
-    let capturedAt: TimeInterval
     let labelFrame: CGRect
     let fullyVisibleLabel: String?
 
@@ -758,6 +757,8 @@ struct CursorCompanionSnapshot: Codable {
     let label = GuidanceAnnotationLayout.labelText(target: target)
     let now = ProcessInfo.processInfo.systemUptime
     let offset = CursorCompanionGlyph.tipOffset.applying(CGAffineTransform(rotationAngle: heading.radians))
+    guard now >= evidence.capturedAt, now - evidence.capturedAt < ScreenGuidancePolicy.admissionEvidenceAge
+    else { return 0 }
     let motion = GuidancePointerMotion(
       display: display, rect: rect, shape: target.shape, label: labelFrame,
       start: CGPoint(x: lastBodyCenter.x + offset.x, y: lastBodyCenter.y - offset.y),
@@ -767,11 +768,11 @@ struct CursorCompanionSnapshot: Codable {
     guidance = Guidance(
       motion: motion, began: now,
       expires: now + (reduceMotion ? 0 : motion.duration) + 0.65,
-      evidence: ScreenEvidenceIdentity(evidence), capturedAt: evidence.capturedAt,
+      evidence: ScreenEvidenceIdentity(evidence),
       labelFrame: labelFrame,
       fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
     // A short attached label is not a substitute for the full screen answer.
-    // Reveal the explanation beside the follower after its pointing animation.
+    // Keep the explanation available while pointing and on return to the mouse.
     if target.advanceOn == "manual",
       target.instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         != target.label?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -946,7 +947,7 @@ struct CursorCompanionSnapshot: Codable {
     guard let guidance else { return }
     guard guidance.evidence.matches(model?.evidence),
       guidanceForegroundPID() == guidance.evidence.foregroundPID,
-      now >= guidance.capturedAt, now - guidance.capturedAt < 15,
+      now >= guidance.began, now - guidance.began < ScreenGuidancePolicy.markedTargetLifetime,
       now < guidance.expires || (guidanceCaptionActive && narration != nil)
     else {
       self.guidance = nil
@@ -985,7 +986,8 @@ struct CursorCompanionSnapshot: Codable {
     }
     // Native ranges follow speech. Silent captions advance the same pointing
     // sequence from the words actually revealed by the local clock.
-    if guidance == nil || reduceMotion || guidance.map({ now >= $0.began + $0.motion.approach.duration }) == true {
+    let approaching = guidance.map { now < $0.began + $0.motion.approach.duration } ?? false
+    if !approaching || reduceMotion {
       if var owned = narration {
         let previous = owned.visibleText
         let advanced = owned.advance(by: min(elapsed, 0.1), reduceMotion: reduceMotion)

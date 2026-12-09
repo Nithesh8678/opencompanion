@@ -24,6 +24,8 @@ Hover over the camera notch for a quick peek; move away to tuck it without losin
 
 Global voice observation needs macOS Input Monitoring or Accessibility access. Voice input also needs Microphone and Speech Recognition permission. Settings reports the installed monitor status and provides repair controls. Ordinary voice conversation does not capture the desktop. Requested screen guidance uses a fresh frame; other selected context follows its explicit scope.
 
+For a walkthrough, turn on **Screen guidance**, hold **Control + Option**, ask for a task or a tour and release. The cursor traces the relevant control and explains it. Try “Walk me through the controls on this page” or “Guide me through creating a table and check that it was saved.” You perform the clicks. Keep the result visible so the guide can check it. [How tracking and completion work](docs/GUIDANCE-WORKFLOW.md).
+
 If the shortcut is unavailable, choose **Set up voice** in the peek, then **Allow global voice shortcut…** in Settings. Enable the installed OpenCompanion in macOS Input Monitoring and quit/reopen it. Allow the first Microphone/Speech prompts, release the keys to interact with the prompt, then start a fresh hold.
 
 Visual lessons start with a diagram or a rotatable 3D model. The assistant can add up to two small canvases for key ideas, equations or worked examples. The cursor points to parts, writes labels and notes progressively, then returns to the illustration. Replay follows the saved teaching order. Reduce Motion shows the text immediately.

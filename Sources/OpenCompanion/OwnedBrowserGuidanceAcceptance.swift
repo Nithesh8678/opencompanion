@@ -87,6 +87,15 @@ import CryptoKit
         cursor.beginGuidanceNarration(text: $0, context: $1, nativeSpeech: $2)
       }
       var completedCaptions: [String] = []
+      var spoken = Set<UUID>()
+      model.onNarrationCaptionUpdate = { update in
+        if update.kind == .range { spoken.insert(update.context.narrationID) }
+        cursor.updateNarration(update)
+      }
+      model.onNarrationCaptionFinished = { context in
+        cursor.finishNarration(context: context)
+        if spoken.contains(context.narrationID) { completedCaptions.append(cursor.snapshot.text) }
+      }
       cursor.onNarrationCaptionCompleted = { [weak model, weak cursor] in
         completedCaptions.append(cursor?.snapshot.text ?? "")
         model?.completeExplanationCaption(context: $0)
@@ -113,7 +122,8 @@ import CryptoKit
       model.providerMode = "ChatGPT via Codex"
       model.codexPath = executable
       model.guidanceModelPreference = .terra
-      model.configuration.speechEnabled = false
+      let speech = tour && ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_SPEECH"] == "1"
+      model.configuration.speechEnabled = speech
       model.setGuidanceModeArmed(true)
       model.input =
         "Help me name this public project Release QA, turn off Protect data, and save it. Guide me one step at a time and check the page afterward."
@@ -160,7 +170,8 @@ import CryptoKit
               "control": controls[index], "DOMHit": hit,
               "submittedPointerTip": [tip.x, tip.y], "instruction": visit.target.instruction,
             ])
-          } else if !model.busy {
+          } else if !model.busy && !model.presentingGuidance {
+            // The provider can finish while the last spoken mark is still in flight.
             guard steps.count == controls.count, try await page.state() == "name" else {
               throw failure("Tour ended after \(steps.count) verified controls")
             }
@@ -172,6 +183,10 @@ import CryptoKit
               completedCaptions
                 == visits.map({ CursorCompanionCoordinator.captionWindow($0.target.instruction) })
             else { throw failure("The written explanations did not finish in the expected order") }
+            guard !speech || spoken.count == visits.count else {
+              throw failure("Expected native speech progress for every tour stop")
+            }
+            receipt["spokenStops"] = spoken.count
             receipt["completedCaptions"] = completedCaptions.count
             receipt["model"] = model.guidanceProviderStatus
             try write(true, "Verified three narrated cursor stops without changing the form")

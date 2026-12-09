@@ -1843,6 +1843,11 @@ struct ResponseInputPlan: Sendable {
     }
   }
 
+  var translatedTargetVisible: @MainActor (GuidanceWindowSource, CGRect) -> Bool = { source, rect in
+    GuidanceWindowVisibility.nativePermits(
+      source: source, targetRect: rect, passiveWindowIDs: GuidanceSelectedWindowCheck.passiveWindowIDs)
+  }
+
   var selectedWindowLocation: @MainActor (ScreenEvidence) -> (display: CGRect, bounds: CGRect)? = {
     frame in
     guard let display = NSScreen.screens.first(where: {
@@ -1858,11 +1863,8 @@ struct ResponseInputPlan: Sendable {
       let scope = guidanceRuntime.selectedScope, let window = scope.windowID,
       ownsSelectedGuidanceScope(scope), let original = evidence,
       guidanceForegroundPID() == scope.foregroundPID,
-      let initial = selectedWindowLocation(original), initial.bounds != original.screenRect,
       original.capturedWindowBounds == original.screenRect
     else { return false }
-    let display = initial.display
-    let moved = initial.bounds
 
     guidanceRefreshTask?.cancel()
     cancelActiveTurn(preservingLiveGuidance: true)
@@ -1876,24 +1878,57 @@ struct ResponseInputPlan: Sendable {
         !Task.isCancelled && self.generation == owner && self.guidanceRuntime.id == session
           && self.guidanceRuntime.selectedScope == scope
       }
-      @MainActor func location() -> CGRect? {
+      @MainActor func failClosed() {
+        guard current() else { return }
+        self.stop()
+        self.invalidatedManualGuidanceScope = true
+        self.notice = "The selected window could not be verified. Choose it again to resume guidance."
+      }
+      @MainActor func readLocation() -> (display: CGRect, bounds: CGRect)? {
         guard current(), self.guidanceModeArmed, self.screenGuidanceEnabled(),
           self.captureGate.permits(token, cancelled: Task.isCancelled),
           self.ownsSelectedGuidanceScope(scope),
           self.guidanceForegroundPID() == scope.foregroundPID,
           self.validateGuidanceRefreshScope?(original) ?? true
         else { return nil }
-        guard let current = self.selectedWindowLocation(original), current.display == display,
-          display.contains(current.bounds), current.bounds.size == original.screenRect.size
+        guard let current = self.selectedWindowLocation(original),
+          current.display.contains(current.bounds), current.bounds.size == original.screenRect.size
         else { return nil }
+        return current
+      }
+      // AX can report movement before WindowServer publishes the new bounds.
+      // Keep the old interaction revoked throughout this short metadata race.
+      var initial = readLocation()
+      for _ in 0..<10 {
+        if let initial, initial.bounds != original.screenRect { break }
+        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+        initial = readLocation()
+      }
+      guard let initial, initial.bounds != original.screenRect else {
+        failClosed()
+        return
+      }
+      let display = initial.display
+      let moved = initial.bounds
+      @MainActor func location() -> CGRect? {
+        guard let current = readLocation(), current.display == display else { return nil }
         return current.bounds
+      }
+      if let source = self.motionSource,
+        ScreenEvidenceIdentity(source.evidence).matches(original)
+      {
+        self.scrollPreview.followWindow(
+          target: source.target, original: original, display: display,
+          expires: min(source.expires, ProcessInfo.processInfo.systemUptime + 12),
+          location: location, visible: self.translatedTargetVisible)
       }
       var previous = moved
       while current(), ContinuousClock.now < deadline {
         do {
           try await Task.sleep(for: .milliseconds(140))
           guard let bounds = location() else { break }
-          if previous != bounds {
+          let dragging = self.observesGuidanceSceneChanges && (NSEvent.pressedMouseButtons & 1) != 0
+          if previous != bounds || dragging {
             previous = bounds
             continue
           }
@@ -1924,10 +1959,7 @@ struct ResponseInputPlan: Sendable {
           return
         } catch { break }
       }
-      guard current() else { return }
-      self.stop()
-      self.invalidatedManualGuidanceScope = true
-      self.notice = "The selected window could not be verified. Choose it again to resume guidance."
+      failClosed()
     }
     return true
   }

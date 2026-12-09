@@ -30,6 +30,11 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
   private var acceptedFrames: UInt64 = 0
   private var changedFrames: UInt64 = 0
   private var frames = GuidanceLatestFrameState()
+  private var entryWatch: GuidanceEntryWatch?
+
+  func watchEntry(_ target: ProviderTarget?) {
+    entryWatch = target.flatMap { GuidanceEntryWatch(target: $0, baseline: frames.latestFrame) }
+  }
   private var stream: SCStream?
   private var output: GuidanceObservationOutput?
   private var streamLifetime: GuidanceObservationStreamLifetime?
@@ -128,6 +133,7 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
     scope = nil
     runID = nil
     focusedBounds = nil
+    entryWatch = nil
     frames.reset()
     streamStarted = false
     output?.invalidate()
@@ -199,7 +205,10 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
     let update = frames.accept(frame)
     guard update != .rejected else { return }
     acceptedFrames &+= 1
-    if update == .changed {
+    if entryWatch?.changed(frame) == true {
+      changedFrames &+= 1
+      receive(reason: .typing, scope: owner, timestamp: frame.receivedAt, run: run)
+    } else if update == .changed {
       changedFrames &+= 1
       receive(reason: .visualChange, scope: owner, timestamp: frame.receivedAt, run: run)
     }

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Public workspace</title>
+  <style>
+    :root { color-scheme: light; font: 17px/1.55 system-ui, sans-serif; color: #162c39; background: #eff3f4; }
+    body { max-width: 860px; margin: 48px auto; padding: 0 30px; }
+    header { font-size: 16px; font-weight: 650; }
+    main { margin-top: 25px; display: grid; grid-template-columns: 175px 1fr; gap: 30px; }
+    nav button { display: block; text-align: left; background: transparent; color: #233d4d; width: 100%; }
+    nav button[aria-current] { background: #d7e7ec; }
+    section { padding: 25px 32px; background: white; border-radius: 18px; min-height: 305px; }
+    h1 { margin: 0 0 16px; letter-spacing: -.03em; }
+    p, small { color: #435e6c; }
+    button { background: #075e60; color: white; border: 0; border-radius: 8px; padding: 12px 19px; font: inherit; font-weight: 600; cursor: pointer; }
+    button:disabled { background: #667580; cursor: default; }
+    label { display: block; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; border: 2px solid #738895; border-radius: 8px; font: inherit; padding: 11px; margin: 8px 0 24px; }
+    output { display: block; margin: 18px 0; font-weight: 650; color: #075e60; }
+    small { display: block; margin-top: 30px; }
+  </style>
+  <header>Northwind / Workspace</header>
+  <main>
+    <nav aria-label="Workspace">
+      <button id="home" aria-current="page">Overview</button>
+      <button id="tables">Tables</button>
+      <button id="reports">Reports</button>
+    </nav>
+    <section id="overview">
+      <h1>Overview</h1>
+      <p>Welcome to your workspace.</p>
+      <p>Recent activity will appear here.</p>
+    </section>
+    <section id="library" hidden>
+      <h1>Tables</h1>
+      <button id="create">New table</button>
+      <output id="saved" role="status"></output>
+      <ul id="rows"><li>Equipment</li><li>Office supplies</li></ul>
+    </section>
+    <section id="editor" hidden>
+      <h1>Create a table</h1>
+      <form id="project" autocomplete="off">
+        <label for="name">Table name</label>
+        <input id="name" required>
+        <button id="save" type="submit" disabled>Save table</button>
+      </form>
+    </section>
+    <section id="summary" hidden><h1>Reports</h1><p>No reports yet.</p></section>
+  </main>
+  <small>Public practice workspace · In memory only · Reload to reset</small>
+  <script>
+    const byID = id => document.getElementById(id);
+    function show(section, current) {
+      document.querySelectorAll('section').forEach(node => { node.hidden = node.id !== section; });
+      document.querySelectorAll('nav button').forEach(node => node.removeAttribute('aria-current'));
+      byID(current).setAttribute('aria-current', 'page');
+    }
+    byID('home').onclick = () => show('overview', 'home');
+    byID('tables').onclick = () => show('library', 'tables');
+    byID('reports').onclick = () => show('summary', 'reports');
+    byID('create').onclick = () => {
+      byID('name').value = '';
+      byID('save').disabled = true;
+      byID('saved').textContent = '';
+      show('editor', 'tables');
+    };
+    byID('name').oninput = () => { byID('save').disabled = !byID('name').value.trim(); };
+    byID('project').onsubmit = event => {
+      event.preventDefault();
+      const value = byID('name').value.trim();
+      if (!value) return;
+      const row = document.createElement('li');
+      row.textContent = value;
+      byID('rows').prepend(row);
+      byID('saved').textContent = 'Table saved';
+      show('library', 'tables');
+    };
+  </script>
+</html>

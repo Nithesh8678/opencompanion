@@ -75,6 +75,8 @@ struct ProviderGuidanceAssessmentTests {
     #expect(guidance.contains("Name the visible proof"))
     #expect(guidance.contains("Never mix a tour and an action"))
     #expect(guidance.contains("Replan from the actual page"))
+    #expect(guidance.contains("Never instruct the user to press a companion Continue button"))
+    #expect(guidance.contains("including intermediate pages"))
     #expect(guidance.contains(#""target":["continue""#))
     #expect(guidance.contains(#""type":"lookahead""#))
     #expect(guidance.contains("emit its target FIRST, before any text or assessment"))

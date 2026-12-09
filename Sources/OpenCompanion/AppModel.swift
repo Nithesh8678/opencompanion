@@ -165,6 +165,10 @@ struct ResponseInputPlan: Sendable {
   private var liveEventSequence: UInt64 = 0
   private var liveRuntimeSerial: UInt64 = 0
   private var liveVisualRechecks = 0
+  // A burst of edits is one request for fresh evidence. Keep its original
+  // scope and conditional plan, never the authority to act on the old mark.
+  private var editSource: ScreenEvidenceIdentity?
+  private var editQuietUntil: TimeInterval = 0
   private var liveVisualProofTask: Task<Void, Never>?
   private var motionSource: (target: ProviderTarget, evidence: ScreenEvidence, expires: TimeInterval)?
   private let scrollPreview: GuidanceScrollPreview
@@ -760,9 +764,12 @@ struct ResponseInputPlan: Sendable {
       }
       guidanceRefreshTask?.cancel()
       guidanceRefreshTask = nil
+      if !automaticSceneRecheck || editSource == nil { liveObserver.watchEntry(nil) }
       guidanceRuntime.check()
       if continuingWorkflow { guidanceSession.pause() }
     }
+    if !automaticSceneRecheck { editSource = nil }
+    editQuietUntil = 0
     refreshHint = nil
     let continuingScroll = automaticSceneRecheck && liveTurn && continuingWorkflow
       && scrollPreview.scope != nil && scrollPreview.scope == liveObservationScope
@@ -1794,6 +1801,8 @@ struct ResponseInputPlan: Sendable {
     let oldID = guidanceRuntime.id ?? (preservingPrewarm ? nil : preparedGuidanceID)
     // Revoke synchronously before any actor/process cleanup can suspend.
     guidanceRuntime.stop()
+    editSource = nil
+    editQuietUntil = 0
     refreshHint = nil
     motionSource = nil
     scrollPreview.stop()
@@ -1878,6 +1887,21 @@ struct ResponseInputPlan: Sendable {
       event.sequence > liveObservationSequence
     else { return }
     liveObservationSequence = event.sequence
+    // Once the old interaction has been revoked, additional edits only
+    // extend the quiet interval. Avoid resetting the cursor for every key.
+    if editSource != nil, guidanceRuntime.hasHardChange, activeGuidanceRequest == nil,
+      !busy, !listening, event.reason == .typing || event.reason == .visualChange
+    {
+      if event.reason == .typing { editQuietUntil = ProcessInfo.processInfo.systemUptime + 0.55 }
+      liveEventSequence &+= 1
+      if let id = guidanceRuntime.id {
+        guidanceRuntime.change(
+          sessionID: id, sequence: liveEventSequence, at: ProcessInfo.processInfo.systemUptime,
+          visualOnly: event.reason == .visualChange)
+        scheduleLiveGuidanceRefresh(sessionID: id)
+      }
+      return
+    }
     // A drag, keyboard scroll or reflow can move the same control without
     // sending a wheel event. The detector already owns the triggering frame.
     if event.reason.tracksMotion, scrollPreview.scope == nil,
@@ -2119,6 +2143,20 @@ struct ResponseInputPlan: Sendable {
   private func receiveLiveGuidanceDirty(reason: String) {
     clearCheckingPreview()
     guard let id = guidanceRuntime.id else { return }
+    let change = GuidanceObservationEvent.Reason(rawValue: reason)
+    let isEdit = change == .typing
+    if let mark = displayedGuidanceMark, mark.target.awaitUser == true,
+      isEdit || change == .focusChanged || change == .layoutChanged || reason == "visualTargetChanged"
+    {
+      editSource = ScreenEvidenceIdentity(mark.evidence)
+    }
+    if let change, [.foregroundChanged, .windowChanged, .geometryChanged, .scroll].contains(change) {
+      editSource = nil
+      editQuietUntil = 0
+    }
+    if isEdit || (editSource != nil && (change == .focusChanged || reason == "visualTargetChanged")) {
+      editQuietUntil = ProcessInfo.processInfo.systemUptime + 0.55
+    }
     let moving = GuidanceObservationEvent.Reason(rawValue: reason)?.tracksMotion == true
       || reason == "visualTargetChanged" || reason == "windowTranslated"
     if !moving { motionSource = nil }
@@ -2149,9 +2187,9 @@ struct ResponseInputPlan: Sendable {
     } else {
       liveVisualRechecks = 0
     }
-    // Typing can invalidate the original mark before Continue is pressed.
-    // Keep only the passive comparison input across this same-session recheck.
-    if reason == GuidanceObservationEvent.Reason.visualChange.rawValue || reason == "visualTargetChanged" {
+    // A field focus often precedes typing. Keep the plan across the entire
+    // edit burst. Its conditions are independently checked on the fresh frame.
+    if editSource != nil || isEdit || change == .visualChange || reason == "visualTargetChanged" {
       refreshHint = nextHint ?? refreshHint
     } else {
       refreshHint = nil
@@ -2172,6 +2210,7 @@ struct ResponseInputPlan: Sendable {
     if hasGuidanceInteractionHandoff?() == true {
       voice.stop()
       turn?.cancel()
+      busy = false
       onGuidanceVisualsRevoked?(generation)
     } else {
       cancelActiveTurn(preservingLiveGuidance: true, preservingScrollPreview: keepScrollPreview)
@@ -2185,8 +2224,10 @@ struct ResponseInputPlan: Sendable {
       guard let self else { return }
       while self.guidanceRuntime.id == sessionID, !Task.isCancelled {
         if self.listening { return }
-        let delay = self.guidanceRuntime.settleDelay(now: ProcessInfo.processInfo.systemUptime)
-        guard let delay else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let settle = self.guidanceRuntime.settleDelay(now: now) else { return }
+        // The ordinary maximum settle interval must never split a long word.
+        let delay = max(settle, self.editQuietUntil - now)
         if delay > 0 {
           do { try await Task.sleep(for: .seconds(delay)) } catch { return }
           continue
@@ -2225,6 +2266,14 @@ struct ResponseInputPlan: Sendable {
           self.notice = "This guide reached its bounded check limit. Start a new guide to continue."
           return
         }
+        let edited = self.editSource
+        if let edited, self.guidanceForegroundPID() != edited.foregroundPID {
+          self.stop()
+          return
+        }
+        let change = edited == nil
+          ? "The active screen changed."
+          : "The highlighted field may have changed. Inspect its current contents. If the requested value is present, mark the next unmet action. If incomplete, guide the remaining edit. Never ask for a separate Continue."
         self.record("guidance.live.freshCheck")
         self.guidanceRefreshTask = nil
         let request = ScreenGuidanceRequest(
@@ -2232,11 +2281,11 @@ struct ResponseInputPlan: Sendable {
           selectedScope: runtime.selectedScope)
         self.send(
           textOverride:
-            "The active screen changed. Verify the actual current state before offering the next step. Do not assume a click, typing, or previous instruction succeeded. Continue this original goal: "
+            change + " Verify the actual current state before offering the next step. Do not assume a click, typing, or previous instruction succeeded. Continue this original goal: "
             + runtime.goal,
           voiceOnly: true, speakAloud: runtime.speakAloud, guidanceRequest: request,
           transcriptText: "Check changed screen", continuingWorkflow: true,
-          automaticSceneRecheck: true, preview: self.refreshHint)
+          automaticSceneRecheck: true, retainedFrameScope: edited, preview: self.refreshHint)
         return
       }
     }
@@ -2288,7 +2337,6 @@ struct ResponseInputPlan: Sendable {
       } catch {
         guard stillOwned(), !Task.isCancelled else { return }
         self.liveVisualProofTask = nil
-        self.displayedGuidanceMark = nil
         self.receiveLiveGuidanceDirty(reason: "visualTargetChanged")
       }
     }
@@ -2609,7 +2657,7 @@ struct ResponseInputPlan: Sendable {
       expectedEvidence.matches(evidence),
       request.selectedScope.map(ownsSelectedGuidanceScope) ?? true
     else { return }
-    if let token = guidanceTurnToken, guidanceSession.owns(token) {
+    if observation != .releaseUnobserved, let token = guidanceTurnToken, guidanceSession.owns(token) {
       do {
         try guidanceSession.observeAction(
           token: token, kind: observation == .click ? .click : .manualContinue)
@@ -2627,17 +2675,25 @@ struct ResponseInputPlan: Sendable {
       textOverride: instruction, voiceOnly: true, speakAloud: request.speakAloud,
       guidanceRequest: next,
       expectedGuidanceForegroundPID: expectedEvidence.foregroundPID,
-      transcriptText: "Continue", continuingWorkflow: true, preview: nextHint)
+      transcriptText: observation == .releaseUnobserved ? "Check changed screen" : "Continue",
+      continuingWorkflow: true, automaticSceneRecheck: observation == .releaseUnobserved,
+      retainedFrameScope: observation == .releaseUnobserved ? expectedEvidence : nil,
+      preview: observation == .releaseUnobserved ? nil : nextHint)
   }
 
   private func guidanceContinuationText(
     request: ScreenGuidanceRequest, next: ScreenGuidanceRequest,
     observation: ScreenGuidanceContinuationObservation
   ) -> String {
-    let observedAction =
-      observation == .click
-      ? "The user clicked the highlighted control. This is not proof that the click succeeded."
-      : "The user requested Continue after a manual step. This requests a fresh check; it is not proof that any typing, dragging or other action happened or succeeded."
+    let observedAction: String
+    switch observation {
+    case .click:
+      observedAction = "The user clicked the highlighted control. This is not proof that the click succeeded."
+    case .explicitContinue:
+      observedAction = "The user requested Continue after a manual step. This requests a fresh check; it is not proof that any typing, dragging or other action happened or succeeded."
+    case .releaseUnobserved:
+      observedAction = "The pointer went down on the highlighted control, but activation is unknown. Check the new page before deciding what remains."
+    }
     return """
       \(observedAction) Inspect the new screen capture to verify what changed. If that revealed a menu or sidebar, guide its next distinct nested control rather than repeating the opener. Continue the original functional goal using actual current app labels, even if the user named the app colloquially. Copy candidate IDs only from this fresh frame. If the task is complete, say so without another target. If progress is unclear, explain the ambiguity rather than invent a control.
       Original task: \(request.prompt)
@@ -3026,6 +3082,12 @@ struct ResponseInputPlan: Sendable {
         ownerGeneration: generation,
         layout: pendingGuidanceLayout)
       displayedGuidanceMark = (pending.target, pending.evidence, generation, pending.request)
+      // A newly admitted mark is progress for visual recovery. A later page
+      // transition gets its own bounded recheck instead of ending the guide.
+      liveVisualRechecks = 0
+      editSource = nil
+      editQuietUntil = 0
+      liveObserver.watchEntry(pending.target.awaitUser == true ? pending.target : nil)
       pendingGuidanceMark = nil
       if let request = pending.request {
         onScreenGuidanceTargetAccepted?(pending.target, pending.evidence, generation, request)

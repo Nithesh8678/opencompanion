@@ -4,19 +4,29 @@ This checkpoint follows the user-supplied `MASTER-BUILD-PROMPT.txt` and `WORKFLO
 
 ## Moving marks and narrated tours
 
-A solid action outline is ready to use while the cursor traces it. A dashed Checking outline is provisional. For supported form edits the Mac can verify a planned next action against a fresh screenshot locally. Otherwise it asks the model to inspect the new frame. See [cursor timing, evidence checks and benchmarks](GUIDANCE-LATENCY.md).
+Coral dashes indicate a confirmed target. The cursor draws the brighter stroke along the same path as its pen light. Muted dots with Checking are provisional. Reduce Motion shows the finished outline immediately. For supported form edits the Mac can verify a planned next action against a fresh screenshot locally. Otherwise it asks the model to inspect the new frame. See [cursor timing, evidence checks and benchmarks](GUIDANCE-LATENCY.md).
 
 When a model check is needed, the model sees a scoped screenshot and available control metadata. The Mac maps the selected control or pixel bounds into screen coordinates. The pointer and the annotation use the same timed path. Small round targets get a halo, buttons get a fitted outline, wide controls get a stronger lower stroke and large regions get corner accents. The pointer settles outside the click area and the caption avoids the mark when space permits. Reduce Motion skips the flight.
 
-A tour can cover up to three visible controls in teaching order. An action request offers one step at a time. A click or Continue triggers a new check of the original goal. If the model offers only prose or intermediate progress when another target is needed, the app can make one fresh attempt. A completion assessment is the model's reading of visible evidence. If the result is ambiguous, expose it and recheck or confirm it yourself.
+A tour can cover up to three visible controls in teaching order. An action request offers one step at a time. With screen guidance armed, navigation and field edits trigger fresh checks of the original goal. If the model offers only prose or intermediate progress when another target is needed, the app can make one fresh attempt. A completion assessment is the model's reading of visible evidence. If the result is ambiguous, expose it and recheck or confirm it yourself.
 
 During active guidance, local image matching can follow a distinctive control through a scroll, window movement or layout change. Moving marks are provisional. The old click or Continue permission ends when its evidence changes. Duplicate, hidden or unverifiable targets can disappear until a fresh check identifies them. A selected whole window can follow a verified translation on its original display. Crops, resizing and display changes may require selecting the source again. Existing time, action and check limits still apply.
+
+### Automatic progression
+
+Arm **Screen guidance** for the session. The user operates the actual app. The companion never clicks, types or saves on the user’s behalf. The separate Continue panel remains available for one-shot manual guidance outside a live session.
+
+- A click can open a new page before mouse-up. Keep the pending interaction through that transition. If the release notification goes missing, wait for the button to be up and inspect the same scope again. Record no successful click from that fallback.
+- While a field is highlighted, observe edit notifications and small changes inside its bounds in the existing local screen stream. The detector compares pixels and ignores narrow caret changes. It records no keystrokes. Wait for 550 ms of quiet after edit signals, including during long typing bursts.
+- Recheck from fresh evidence. Keep a conditional next step only when its required state and destination still match. A disabled button becoming enabled, a different value, or a new page may need another model call. An edit alone never establishes success.
+- Escape or Stop cancels pending checks. Existing scope, freshness and workflow limits apply. If an app hides its changes from both Accessibility and screen capture, use Recheck in the guidance card.
 
 ### Reproduce the checks
 
 - Set `OPENCOMPANION_NATIVE_MOTION=1` and run `swift test --no-parallel --filter Guidance` for the opt-in window and scrolling checks. The moving fixture renders its own content against a blank background.
 - Add `OPENCOMPANION_MARK_PREVIEW=1` to export the light and dark marking examples to `.build/guidance-mark-preview.png`.
 - On a signed-in Mac, launch the executable with `--owned-browser-guidance-acceptance <fresh-output-directory> scripts/fixtures/GuidancePublicPage.html`. This uses the managed model and a disposable browser form. The model sees only fixture screenshots. The independent DOM check verifies hits and the saved result. Input events are supplied by the harness.
+- Set `OPENCOMPANION_OWNED_TABLE=1` for the pinned dashboard. It exercises Tables → New table → name entry → Save table and checks the resulting row. No companion Continue action is injected. Add `OPENCOMPANION_TABLE_PIXELS=1` to omit the first release notification and drive edit detection from real page thumbnails without keyboard or Accessibility events. Both variants use a simulated foreground and injected mouse events.
 - Set `OPENCOMPANION_OWNED_TOUR=1` for a separate read-only run that checks three cursor landings and completed captions. Add `OPENCOMPANION_OWNED_SPEECH=1` to exercise audible Mac narration during the tour.
 
 ## Earlier workflow implementation

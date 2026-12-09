@@ -90,7 +90,7 @@ struct VisibleFormIndex: Sendable {
       let box = field.bounds
       return ProviderTarget(
         x: box.minX, y: box.minY, width: box.width, height: box.height,
-        instruction: "Enter “\(value)” in \(field.label), then choose Done, continue.",
+        instruction: "Enter “\(value)” in \(field.label).",
         label: field.label, shape: "roundedRectangle", advanceOn: "manual", awaitUser: true)
     }
     return matches.count == 1 ? matches.first : nil

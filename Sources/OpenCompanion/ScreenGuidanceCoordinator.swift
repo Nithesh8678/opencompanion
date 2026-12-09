@@ -2,10 +2,12 @@ import AppKit
 import Combine
 import CompanionCore
 
-/// The observation requests fresh perception; neither case proves success.
+/// Every observation requests fresh perception. None proves success.
 enum ScreenGuidanceContinuationObservation: String, Sendable {
   case click
   case explicitContinue
+  /// A menu or navigation may consume the up. Never count this as a click.
+  case releaseUnobserved
 }
 
 /// Emitted only for a real mouse-up inside the currently owned click target.
@@ -196,6 +198,8 @@ enum ScreenGuidancePolicy {
   private var displayDown: DisplayDown?
   private var suppressedUpLease: UUID?
   private var consumingClickLease: UUID?
+  private let authoredReleaseWait: (@MainActor () async throws -> Void)?
+  private var releaseWatch: Task<Void, Never>?
   private var globalMouse: Any?
   private var localMouse: Any?
   private var expiryTask: Task<Void, Never>?
@@ -221,6 +225,7 @@ enum ScreenGuidancePolicy {
       GuidanceSelectedWindowCheck.permits(evidence: evidence, targetRect: rect)
     },
     validationPending: (@MainActor () -> Bool)? = nil,
+    authoredReleaseWait: (@MainActor () async throws -> Void)? = nil,
     onContinue: ContinuationHandler? = nil
   ) {
     self.model = model
@@ -233,6 +238,7 @@ enum ScreenGuidancePolicy {
       validationPending ?? { [weak model] in
         model?.guidanceRuntime.isActive == true && model?.guidanceRuntime.isDirty == true
       }
+    self.authoredReleaseWait = authoredReleaseWait
     self.onContinue = onContinue
     // Isolated acceptance fixtures do not consult saved preferences or observe
     // external application input/lifecycle events.
@@ -372,6 +378,7 @@ enum ScreenGuidancePolicy {
   }
 
   func cancel() {
+    stopReleaseWatch()
     mark = nil
     selectedWindowClick.clear()
     displayDown = nil
@@ -456,9 +463,12 @@ enum ScreenGuidancePolicy {
       cancel()
       return
     }
+    stopReleaseWatch()
+    // A second down invalidates the previous handoff before any new window
+    // visibility check. Never inherit authority from an interrupted pair.
+    selectedWindowClick.clear()
+    displayDown = nil
     if validationPending() {
-      selectedWindowClick.clear()
-      displayDown = nil
       // A later proof cannot retroactively authenticate this physical pair.
       suppressedUpLease = owner.lease
       return
@@ -472,9 +482,8 @@ enum ScreenGuidancePolicy {
       let accepted = selectedWindowClick.receiveDown(
         authority: authority, point: point, timestamp: timestamp,
         eventTargetPID: eventTargetPID, handlingWindowID: handlingWindowID)
-      if accepted { suppressedUpLease = nil }
+      guard accepted else { return }
     } else {
-      displayDown = nil
       let deadline = min(
         owner.request.expires,
         owner.admittedAt + ScreenGuidancePolicy.markedTargetLifetime)
@@ -482,9 +491,10 @@ enum ScreenGuidancePolicy {
         timestamp.isFinite, timestamp >= owner.admittedAt, timestamp < deadline,
         eventTargetPID == owner.evidence.foregroundPID
       else { return }
-      suppressedUpLease = nil
       displayDown = DisplayDown(lease: lease, timestamp: timestamp)
     }
+    suppressedUpLease = nil
+    watchForMissingRelease(owner)
   }
 
   func receiveMouseUp(
@@ -512,6 +522,12 @@ enum ScreenGuidancePolicy {
       cancel()
       return
     }
+    stopReleaseWatch()
+    if selectedWindowClick.hasPendingDown || displayDown != nil {
+      // A rejected up consumes its down. Duplicate callbacks cannot fall back
+      // to the legacy display-only up path and become authenticated later.
+      suppressedUpLease = lease
+    }
     if owner.request.selectedScope?.windowID != nil {
       guard let authority = selectedWindowAuthority(owner),
         selectedWindowClick.receiveUp(
@@ -519,12 +535,13 @@ enum ScreenGuidancePolicy {
       else { return }
     } else if let down = displayDown, down.lease == lease {
       displayDown = nil
-      guard timestamp.isFinite, timestamp >= down.timestamp,
-        eventTargetPID == nil || eventTargetPID == 0
-          || eventTargetPID == owner.evidence.foregroundPID
-      else { return }
+      guard timestamp.isFinite, timestamp >= down.timestamp else { return }
     }
-    guard let point, point.x.isFinite, point.y.isFinite, owner.rect.contains(point) else { return }
+    guard eventTargetPID == nil || eventTargetPID == 0
+      || eventTargetPID == owner.evidence.foregroundPID,
+      timestamp.isFinite, timestamp >= owner.admittedAt,
+      let point, point.x.isFinite, point.y.isFinite, owner.rect.contains(point)
+    else { return }
     consumingClickLease = owner.lease
     defer {
       if consumingClickLease == owner.lease { consumingClickLease = nil }
@@ -552,7 +569,56 @@ enum ScreenGuidancePolicy {
         owner.request.expires, owner.admittedAt + ScreenGuidancePolicy.markedTargetLifetime))
   }
 
-  private func queueContinuation(_ owner: Mark) {
+  private func stopReleaseWatch() {
+    releaseWatch?.cancel()
+    releaseWatch = nil
+  }
+
+  /// Menus sometimes swallow the global up after opening on down. The live
+  /// observer defers recapture during an authenticated pair, so an orphaned
+  /// down would otherwise block guidance until the full mark deadline. Only
+  /// inspect button state during that pair. Never infer a location or a click.
+  private func watchForMissingRelease(_ owner: Mark) {
+    let authored = authoredReleaseWait
+    guard authored != nil || (observesInput && model?.guidanceRuntime.isActive == true)
+    else { return }
+    releaseWatch = Task { @MainActor [weak self] in
+      do {
+        if let authored {
+          try await authored()
+        } else {
+          // Allow queued NSEvent callbacks to win. Two released samples also
+          // avoid treating a held press or menu drag as a completed action.
+          var released = false
+          while true {
+            try await Task.sleep(for: .milliseconds(70))
+            let up = NSEvent.pressedMouseButtons & 1 == 0
+            if up && released { break }
+            released = up
+          }
+        }
+        try Task.checkCancellation()
+      } catch { return }
+      guard let self, self.mark?.lease == owner.lease, self.continuationTask == nil,
+        self.selectedWindowClick.hasPendingDown || self.displayDown?.lease == owner.lease
+      else { return }
+      self.releaseWatch = nil
+      guard self.ownsBase(owner),
+        authored != nil || self.model?.guidanceRuntime.isActive == true
+      else {
+        self.cancel()
+        return
+      }
+      self.model?.record("guidance.release.unobserved")
+      self.queueContinuation(owner, observation: .releaseUnobserved)
+    }
+  }
+
+  private func queueContinuation(
+    _ owner: Mark, observation supplied: ScreenGuidanceContinuationObservation? = nil
+  ) {
+    let observation = supplied ?? owner.observation
+    stopReleaseWatch()
     // Clear presentation and observation before yielding. The retained private
     // lease protects the settle interval against cancellation and replacement.
     manualStep = nil
@@ -577,11 +643,11 @@ enum ScreenGuidancePolicy {
       // AppModel owns fresh capture and postcondition verification. Explicit
       // Continue reports no click, typing, drag, or successful task completion.
       if let onContinue = self.onContinue {
-        onContinue(owner.request, owner.evidence, owner.generation, owner.observation)
+        onContinue(owner.request, owner.evidence, owner.generation, observation)
       } else {
         model.continueScreenGuidance(
           request: owner.request, expectedEvidence: owner.evidence, generation: owner.generation,
-          observation: owner.observation)
+          observation: observation)
       }
     }
   }

@@ -10,6 +10,52 @@ import Testing
 /// callbacks. These tests perform no capture, OS observation, model, microphone,
 /// audio playback, displayed window, or external input.
 @Suite @MainActor struct AppModelActiveGuidanceTests {
+  @Test func fieldEditsSettleOnceAndRecheckTheOriginalGoalWithoutContinue() async throws {
+    let probe = ActiveGuidanceProbe()
+    let entry = ProviderUnit(type: "target", target: ProviderTarget(
+      x: 0.1, y: 0.1, width: 0.4, height: 0.1, instruction: "Enter the album title.",
+      advanceOn: "manual", awaitUser: true))
+    probe.replies = [[entry], [voiceMark("Open the cover picker.")]]
+    let model = try makeFixture(probe).model
+    defer { model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Name the album and choose a cover"
+    model.send()
+    try await until { probe.finishedCalls == 1 && !model.busy }
+    let scope = try #require(model.activeGuidanceObservationScope)
+    let id = try #require(model.guidanceSession.workflow?.id)
+    model.receiveGuidanceObservation(scope: scope, event: event(.focusChanged, sequence: 1))
+    // Type beyond the ordinary 1.2 second maximum scene settle interval.
+    for i in 2...8 {
+      model.receiveGuidanceObservation(scope: scope, event: event(.typing, sequence: UInt64(i)))
+      try await Task.sleep(for: .milliseconds(215))
+    }
+    #expect(probe.inputs.count == 1)
+    model.receiveGuidanceObservation(scope: scope, event: event(.visualChange, sequence: 9))
+    try await until { probe.finishedCalls == 2 && !model.busy }
+    #expect(model.guidanceSession.workflow?.id == id)
+    #expect(model.guidanceSession.workflow?.actions.count == 2)
+    #expect(model.guidanceSession.workflow?.actions.first?.observation == nil)
+    #expect(probe.requests.last?.prompt == "Name the album and choose a cover")
+    #expect(probe.frames.first?.frameID != probe.frames.last?.frameID)
+    #expect(model.error == nil)
+  }
+
+  @Test func stopDuringTypingCancelsThePendingScreenCheck() async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.replies = [[voiceMark("Open a field.")]]
+    let model = try makeFixture(probe).model
+    model.setGuidanceModeArmed(true)
+    model.input = "Help me edit this form"
+    model.send()
+    try await until { probe.finishedCalls == 1 && !model.busy }
+    let scope = try #require(model.activeGuidanceObservationScope)
+    model.receiveGuidanceObservation(scope: scope, event: event(.typing, sequence: 1))
+    model.stop()
+    try await Task.sleep(for: .milliseconds(680))
+    #expect(probe.frames.count == 1 && !model.guidanceRuntime.isActive)
+  }
+
   private let voiceGoal = "How do I change the project settings"
 
   @Test(arguments: [false, true])

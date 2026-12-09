@@ -21,7 +21,7 @@ struct CodexSceneStartModeTests {
       ),
       (
         .init(route: .screenGuidance, includesExistingNotebook: false),
-        "308649ea046a8bc5eeaf191100b32e664c82a9c4f0fa59e069c442c8b206d1f2"
+        "fc3375a667f4539fe6954954a1a901dd1c7e05049d81df6aeb5e94523005562a"
       ),
       (
         .init(route: .notebook, includesExistingNotebook: false),

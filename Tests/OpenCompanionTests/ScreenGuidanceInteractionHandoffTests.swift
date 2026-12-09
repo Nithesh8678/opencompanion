@@ -4,6 +4,78 @@ import Testing
 @testable import OpenCompanion
 
 @Suite @MainActor struct ScreenGuidanceInteractionHandoffTests {
+  @Test(arguments: [false, true])
+  func swallowedReleaseRequestsOneFreshCheckWithoutReportingAClick(_ selected: Bool)
+    async throws
+  {
+    let h = try Harness(selected: selected)
+    let release = HandoffGate()
+    let owner = h.make(releaseWait: { await release.wait() })
+    defer {
+      owner.shutdown()
+      h.model.stop()
+    }
+    var clicks = 0
+    owner.onUserClickObserved = { _ in clicks += 1 }
+    h.accept(owner)
+    let lease = try #require(owner.clickObservationLeaseID)
+    owner.receiveMouseDown(
+      at: h.point, timestamp: 100, eventTargetPID: 424_242,
+      handlingWindowID: 42, lease: lease)
+    await release.untilWaiting()
+    h.pending = true
+    h.windowLive = false
+    owner.validateCurrentMark()
+    #expect(owner.hasInteractionHandoff && h.continuations == 0)
+    await release.release()
+    await drain()
+    await drain()
+    owner.receiveMouseUp(
+      at: h.point, timestamp: 100.2, eventTargetPID: 424_242,
+      handlingWindowID: 99, lease: lease)
+    #expect(h.observations == [.releaseUnobserved] && clicks == 0)
+    #expect(!owner.hasInteractionHandoff && owner.clickObservationLeaseID == nil)
+    #expect(!h.model.diagnosticEvents.contains { $0["event"] == "guidance.userClick.observed" })
+  }
+
+  @Test(arguments: ["click", "foreign", "stop", "replacement", "expiry"])
+  func releaseWatchCannotRaceRealEdgesOrSurviveLostOwnership(_ reason: String) async throws {
+    let h = try Harness(selected: false)
+    let release = HandoffGate()
+    let owner = h.make(releaseWait: { await release.wait() })
+    defer {
+      owner.shutdown()
+      h.model.stop()
+    }
+    h.accept(owner)
+    let lease = try #require(owner.clickObservationLeaseID)
+    owner.receiveMouseDown(
+      at: h.point, timestamp: 100, eventTargetPID: 424_242,
+      handlingWindowID: 42, lease: lease)
+    await release.untilWaiting()
+    switch reason {
+    case "click", "foreign":
+      owner.receiveMouseUp(
+        at: h.point, timestamp: 100.1, eventTargetPID: reason == "click" ? 424_242 : 99,
+        handlingWindowID: 42, lease: lease)
+      owner.receiveMouseUp(
+        at: h.point, timestamp: 100.2, eventTargetPID: 424_242,
+        handlingWindowID: 42, lease: lease)
+    case "stop": h.model.stop()
+    case "replacement": h.accept(owner)
+    case "expiry": h.time = 145
+    default: Issue.record("Unexpected case")
+    }
+    await release.release()
+    await drain()
+    await drain()
+    #expect(h.observations == (reason == "click" ? [.click] : []))
+    #expect(!owner.hasInteractionHandoff)
+    if reason == "replacement" {
+      #expect(owner.clickObservationLeaseID != nil && owner.clickObservationLeaseID != lease)
+    }
+  }
+
   @Test func waitingSelectedMarkRechecksExactWindowVisibility() throws {
     let h = try Harness(selected: true)
     let owner = h.make()
@@ -229,7 +301,8 @@ import Testing
     var visibilityChecks = 0
     var pending = false
     var time = 100.0
-    var continuations = 0
+    var observations: [ScreenGuidanceContinuationObservation] = []
+    var continuations: Int { observations.count }
     var point: CGPoint { .init(x: -480, y: -30) }
 
     init(selected: Bool) throws {
@@ -252,7 +325,10 @@ import Testing
         request = .init(prompt: "Public task", expires: 280)
       }
     }
-    func make(settle: @escaping @MainActor () async throws -> Void = {})
+    func make(
+      settle: @escaping @MainActor () async throws -> Void = {},
+      releaseWait: (@MainActor () async throws -> Void)? = nil
+    )
       -> ScreenGuidanceCoordinator
     {
       .init(
@@ -263,7 +339,8 @@ import Testing
           return self.windowLive
         },
         validationPending: { self.pending },
-        onContinue: { [weak self] _, _, _, _ in self?.continuations += 1 })
+        authoredReleaseWait: releaseWait,
+        onContinue: { [weak self] _, _, _, observation in self?.observations.append(observation) })
     }
     func accept(_ owner: ScreenGuidanceCoordinator, manual: Bool = false) {
       owner.accept(

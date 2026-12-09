@@ -236,3 +236,55 @@ final class GuidanceLatestFrameMailbox: @unchecked Sendable {
     }
   }
 }
+
+/// Small edits often fall below the whole-display motion threshold, especially
+/// in browser canvases without Accessibility focus notifications. This compares
+/// only the interior of the last highlighted field in the existing local stream.
+/// It cannot read a value, authorize a step or declare completion.
+struct GuidanceEntryWatch {
+  private let region: CGRect
+  private var baseline: GuidanceObservationFrame?
+
+  init?(target: ProviderTarget, baseline: GuidanceObservationFrame?) {
+    let rect = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
+    guard target.awaitUser == true, target.advanceOn == "manual",
+      rect.width > 0, rect.height > 0,
+      CGRect(x: 0, y: 0, width: 1, height: 1).contains(rect)
+    else { return nil }
+    region = rect
+    self.baseline = baseline
+  }
+
+  mutating func changed(_ frame: GuidanceObservationFrame) -> Bool {
+    guard let old = baseline, old.width == frame.width, old.height == frame.height else {
+      baseline = frame
+      return false
+    }
+    guard frame.contentTime > old.contentTime else { return false }
+    let w = CGFloat(frame.width), h = CGFloat(frame.height)
+    let left = Int(ceil(region.minX * w)), right = Int(floor(region.maxX * w))
+    let top = Int(ceil(region.minY * h)), bottom = Int(floor(region.maxY * h))
+    guard right - left >= 4, bottom - top >= 2 else { return false }
+    let changed = old.pixels.withUnsafeBytes { a in
+      frame.pixels.withUnsafeBytes { b in
+        let before = a.bindMemory(to: UInt8.self), after = b.bindMemory(to: UInt8.self)
+        var columns = 0
+        for x in left..<right {
+          for y in top..<bottom {
+            let offset = (y * frame.width + x) * 4
+            if (0..<3).contains(where: { abs(Int(before[offset + $0]) - Int(after[offset + $0])) >= 15 }) {
+              columns += 1
+              break
+            }
+          }
+          // Ignore a blinking insertion caret. Accumulate small edits against
+          // the same baseline until there is a wider change.
+          if columns >= 3 { return true }
+        }
+        return false
+      }
+    }
+    if changed { baseline = frame }
+    return changed
+  }
+}

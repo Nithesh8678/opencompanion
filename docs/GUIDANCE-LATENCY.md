@@ -26,7 +26,7 @@ Read `releaseToConfirmedOutline` and `confirmationPath` together. The clock star
 
 ## Confirmed steps on the Mac
 
-A solid outline means the normal interaction is available. The bright cursor trace and spoken explanation can continue while the user acts. A dashed Checking outline is still provisional.
+A coral dashed outline means the normal interaction is available. The bright cursor trace and spoken explanation can continue while the user acts. A dotted Checking outline is still provisional.
 
 For a literal request such as “Point to the Export button”, OpenCompanion can use a unique enabled macOS Accessibility control when the screenshot also contains exactly one matching text label inside it. This path needs no model inference. Indirect or ambiguous questions use the model.
 
@@ -63,9 +63,9 @@ In the previous signed public-form run the model took 5.65, 3.52 and 3.76 second
 
 1. Arming guidance in the Mac UI starts preparing the managed account and model catalog. This step sends no screenshot. The session is bounded and may expire. The selected model stays in use. Guidance chooses the least reasoning effort it advertises among none, minimal and low.
 2. After a click or Continue, allow 90 ms for the interface to update, down from 300 ms. Later scene changes still invalidate stale evidence. A fresh scoped image goes to the model.
-3. The previous answer may suggest one more already visible control. While the next request runs, compare both frames off the main thread. Require matching scope, a change at the preceding control, stable destination pixels, surrounding scene similarity and matching native identity when available. This comparison reuses the current capture. A plausible match gets a dashed **Checking…** outline. It cannot authorize a click, advance the task, speak or claim success.
+3. The previous answer may suggest one more already visible control. While the next request runs, compare both frames off the main thread. Require matching scope, a change at the preceding control, stable destination pixels, surrounding scene similarity and matching native identity when available. This comparison reuses the current capture. A plausible match gets a dotted **Checking…** outline. It cannot authorize a click, advance the task, speak or claim success.
 4. Without a match, the cursor can start approaching when the first complete coordinates or candidate ID arrive in the compact response. Partial text cannot become an instruction. The complete target must still pass the normal ownership, geometry, freshness and visibility checks.
-5. The solid mark and instruction are the cue to act. The cursor carries its current velocity into a corrected flight. Its approach is capped at 340 ms. Tours can hold the last valid pose while waiting for the next explanation. Reduce Motion skips travel.
+5. The coral dashed mark and instruction are the cue to act. The cursor carries its current velocity into a corrected flight. Its approach is capped at 340 ms. Tours can hold the last valid pose while waiting for the next explanation. Reduce Motion skips travel.
 
 A hidden destination, new menu, changed layout, missing prediction or slow model can still take seconds. A hint can be wrong and disappear. Stop cancels outstanding hints. No speculative action is replayed.
 

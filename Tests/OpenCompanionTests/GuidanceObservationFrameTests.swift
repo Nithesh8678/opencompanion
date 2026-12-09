@@ -4,6 +4,45 @@ import Testing
 @testable import OpenCompanion
 
 struct GuidanceObservationFrameTests {
+  @MainActor @Test func smallFieldChangeReachesTheLiveObserverWithoutKeyboardMetadata() async throws {
+    let scope = try GuidanceObservationScope(
+      leaseID: UUID(), generation: 1, foregroundPID: 123456,
+      displayID: 1, sourceRect: CGRect(x: 0, y: 0, width: 100, height: 50), windowID: nil)
+    var reasons: [GuidanceObservationEvent.Reason] = []
+    let observer = ActiveGuidanceScreenObserver(observeSystemEvents: false, now: { 10 }) {
+      _, event in reasons.append(event.reason)
+    }
+    try await observer.start(scope: scope)
+    defer { observer.stop() }
+    observer.watchEntry(ProviderTarget(x: 0.2, y: 0.4, width: 0.5, height: 0.2,
+      instruction: "Enter a title", advanceOn: "manual", awaitUser: true))
+    var pixels = Data(repeating: 0, count: 100 * 50 * 4)
+    for i in 0...1 {
+      if i == 1 { for x in 22...24 { pixels[(25 * 100 + x) * 4] = 80 } }
+      let frame = try #require(GuidanceObservationFrame(width: 100, height: 50,
+        contentTime: 9 + Double(i), receivedAt: 10, pixels: pixels))
+      observer.receiveFrame(frame, scope: scope)
+    }
+    #expect(reasons == [.typing])
+  }
+
+  @Test func fieldWatchAccumulatesSmallEditsAndIgnoresCaretAndUnrelatedPixels() throws {
+    func frame(_ time: Double, columns: [Int]) throws -> GuidanceObservationFrame {
+      var pixels = Data(repeating: 0, count: 100 * 50 * 4)
+      for x in columns { pixels[(25 * 100 + x) * 4] = 150 }
+      return try #require(GuidanceObservationFrame(
+        width: 100, height: 50, contentTime: time, receivedAt: time, pixels: pixels))
+    }
+    let target = ProviderTarget(x: 0.2, y: 0.4, width: 0.5, height: 0.2,
+      instruction: "Enter a title", advanceOn: "manual", awaitUser: true)
+    let first = try frame(1, columns: [])
+    var watch = try #require(GuidanceEntryWatch(target: target, baseline: first))
+    #expect(try !watch.changed(frame(2, columns: [2, 4, 6, 8, 22])))
+    #expect(try !watch.changed(frame(3, columns: [22, 23])))
+    #expect(try watch.changed(frame(4, columns: [22, 23, 24])))
+    #expect(try !watch.changed(frame(5, columns: [22, 23, 24])))
+  }
+
   @Test func selectedCropUsesExactTopLeftLocalScopeWithoutWideningOrUnboundedPixels() throws {
     let window = CGRect(x: -900, y: -300, width: 600, height: 400)
     let crop = CGRect(x: -800, y: -200, width: 240, height: 100)

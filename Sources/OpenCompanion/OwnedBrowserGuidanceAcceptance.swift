@@ -7,6 +7,8 @@ import CryptoKit
 @MainActor enum OwnedBrowserGuidanceAcceptance {
   private static let fixtureDigest =
     "e0e50ddcb3a5fa9a55bc100d3640bab061c6715971d398d0f90923b28ceef965"
+  private static let tableDigest =
+    "61ab848b8d710ae63c1929caaa1d3a551a328455443cd51b1398f00d98b59f69"
   // A virtual foreground lease for the fixture, never passed to AX, CGEvent or ScreenCaptureKit.
   fileprivate static let scopeID = pid_t.max
   private struct Admission {
@@ -133,20 +135,24 @@ import CryptoKit
         .write(to: output.appendingPathComponent("owned-browser-guidance.json"), options: .atomic)
     }
     do {
-      let properties = try fixture.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+      let table = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_TABLE"] == "1"
+      let sourceURL = table
+        ? fixture.deletingLastPathComponent().appendingPathComponent("GuidanceTableDashboard.html")
+        : fixture
+      let properties = try sourceURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
       guard properties.isRegularFile == true, let size = properties.fileSize,
         (1...16_384).contains(size)
       else {
-        throw failure("Expected the repository's GuidancePublicPage.html")
+        throw failure("Expected the pinned public guidance fixture")
       }
-      let handle = try FileHandle(forReadingFrom: fixture)
+      let handle = try FileHandle(forReadingFrom: sourceURL)
       defer { try? handle.close() }
       guard let source = try handle.read(upToCount: 16_385), source.count == size,
-        digest(source) == fixtureDigest, let html = String(data: source, encoding: .utf8)
+        digest(source) == (table ? tableDigest : fixtureDigest), let html = String(data: source, encoding: .utf8)
       else {
         throw failure("The input does not match the pinned public HTML fixture")
       }
-      let page = try PublicPage(output: output)
+      let page = try PublicPage(output: output, table: table)
       defer { page.window.close() }
       try await page.load(html)
       let fixturePID = scopeID
@@ -158,14 +164,31 @@ import CryptoKit
         automaticGuidanceCapture: { _, generation, _, _ in
           try await page.capture(generation: generation)
         })
+      let visualOnly = table && ProcessInfo.processInfo.environment["OPENCOMPANION_TABLE_PIXELS"] == "1"
+      let releaseWait: (@MainActor () async throws -> Void)?
+      if visualOnly {
+        releaseWait = { try await Task.sleep(for: .milliseconds(350)) }
+      } else {
+        releaseWait = nil
+      }
       let coordinator = ScreenGuidanceCoordinator(
-        model: model, observeInput: false, foregroundPID: { fixturePID })
+        model: model, observeInput: false, foregroundPID: { fixturePID },
+        authoredReleaseWait: releaseWait)
+      let changes = TableChanges(visualOnly: visualOnly)
+      if table {
+        model.hasGuidanceInteractionHandoff = { [weak coordinator] in
+          coordinator?.hasInteractionHandoff == true
+        }
+      }
       let cursor = CursorCompanionCoordinator(
         model: model, observePointer: false, preferences: .init(),
         guidanceForegroundPID: { fixturePID })
       cursor.pointerMoved(to: CGPoint(x: page.window.frame.midX, y: page.window.frame.midY))
       model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
-      model.onCursorCancelled = { cursor.cancel(generation: $0) }
+      model.onCursorCancelled = {
+        cursor.cancel(generation: $0)
+        if table { coordinator.cancel() }
+      }
       model.onGuidanceVisualsRevoked = { cursor.cancel(generation: $0) }
       model.onGuidanceVisibilitySuspended = { cursor.setGuidanceVisibilitySuspended($0) }
       // A visible provisional panel alone does not prove that the cursor moved.
@@ -345,6 +368,16 @@ import CryptoKit
           I only want to learn what they mean. Do not ask me to click or type anything.
           """
       }
+      if table {
+        guard !tour, !voiceTest, !wrongValue, !requireLocal else {
+          throw failure("Run dashboard navigation separately from the project form checks")
+        }
+        receipt["input"] = "DOM hit-tested clicks and incremental text input with authored layout, typing and visual signals. No explicit Continue."
+        receipt["scenario"] = "tableDashboard"
+        receipt["timingBasis"] =
+          "Monotonic milliseconds from Send, the injected layout and mouse-up pair, or the final authored edit. Contour timing samples the native presentation tree. Physical input and display scanout are unmeasured."
+        model.input = "Guide me through creating a table named Travel expenses in this workspace. Show one step at a time and check that it was saved."
+      }
       let sentAt: TimeInterval
       if voiceTest {
         receipt["timingBasis"] =
@@ -363,7 +396,7 @@ import CryptoKit
       var triggeredAt = sentAt
       guard let workflowID = model.guidanceSession.workflow?.id, model.guidanceRuntime.isActive
       else { throw failure("Active guidance did not start") }
-      let controls = ["name", "protect", "save"]
+      let controls = table ? ["tables", "create", "name", "save"] : ["name", "protect", "save"]
       var previousGeneration: UInt64?
       var actionIDs = Set<UUID>()
       var capturedFrames = Set<UUID>()
@@ -434,6 +467,12 @@ import CryptoKit
           try await Task.sleep(for: .milliseconds(25))
           continue
         }
+        // Typing revokes the previous generation before the quiet interval
+        // expires. That transient generation is never a completed screen check.
+        if table || wrongValue, model.guidanceRuntime.isDirty {
+          try await Task.sleep(for: .milliseconds(25))
+          continue
+        }
         // Speech can arm the mark after inference completes. Measure the lease
         // in the callback above, then let narration finish before acting.
         if !model.busy, !model.presentingGuidance, previousGeneration != generation {
@@ -492,9 +531,23 @@ import CryptoKit
                 "Expected a final model assessment and saved DOM state, got \(workflow.phase.rawValue) / \(final)"
               )
             }
-            receipt["finalDOM"] = [
-              "projectName": "Release QA", "protected": false, "status": "Saved public project",
-            ]
+            if table {
+              let events = model.diagnosticEvents.compactMap { $0["event"] }
+              guard !events.contains("guidance.manualContinue.requested"),
+                events.filter({ $0 == "guidance.userClick.observed" }).count == (visualOnly ? 2 : 3),
+                events.filter({ $0 == "guidance.release.unobserved" }).count == (visualOnly ? 1 : 0),
+                changes.verifiedAutomaticAdvance
+              else { throw failure("Dashboard navigation did not advance solely from clicks and typing") }
+              receipt["finalDOM"] = ["newRow": "Travel expenses", "status": "Table saved"]
+              receipt["injectedChanges"] = changes.counts
+              receipt["fieldObservation"] = visualOnly ? "Pinned page thumbnails only" : "Authored edit notifications"
+              receipt["firstReleaseOmitted"] = visualOnly
+              receipt["explicitContinues"] = 0
+            } else {
+              receipt["finalDOM"] = [
+                "projectName": "Release QA", "protected": false, "status": "Saved public project",
+              ]
+            }
             let clock = eventClock(model.diagnosticEvents, generation: generation)
             var completion = [
               "actionToCapture": (submitted.began - triggeredAt) * 1_000,
@@ -521,7 +574,7 @@ import CryptoKit
               throw failure("Expected both local action leases and complete visible outlines within 1000 ms")
             }
             try write(
-              true, "Verified three grounded native marks, form effects, and the saved result")
+              true, "Verified \(controls.count) grounded native marks, form effects, and the saved result")
             return
           }
           guard let admitted = pending, admitted.generation == generation,
@@ -531,7 +584,7 @@ import CryptoKit
             let action = workflow.currentAction, actionIDs.insert(action.id).inserted,
             let mark = model.overlay.presentationDiagnostics.first(where: {
               $0.ownerGeneration == generation && $0.frameID == admitted.frame.frameID
-            }), mark.panelVisible, mark.viewMounted, mark.panelIgnoresMouseEvents, !mark.viewHidden,
+            }), mark.outlineDashed, mark.panelVisible, mark.viewMounted, mark.panelIgnoresMouseEvents, !mark.viewHidden,
             let global = ScreenGuidancePolicy.targetRect(
               admitted.target, in: admitted.frame.screenRect)
           else {
@@ -582,7 +635,24 @@ import CryptoKit
               "confirmationPath": path,
               "target": [target.minX, target.minY, target.width, target.height],
             ] as [String: Any]
+          if table {
+            guard (control == "name") == (manual != nil) else {
+              throw failure("Expected click navigation and a text-entry lease for the field")
+            }
+            if control == "save" { try changes.verifyRefresh(model) }
+            if let click {
+              coordinator.receiveMouseDown(
+                at: point, timestamp: ProcessInfo.processInfo.systemUptime,
+                eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
+              guard coordinator.hasInteractionHandoff else {
+                throw failure("The dashboard mouse-down did not own its target")
+              }
+            }
+          }
           let hit = try await page.activate(control: control, target: target, wrongValue: wrongValue)
+          if table, control == "name" {
+            try await changes.typeName(in: page, model: model)
+          }
           let resulting = try await page.state()
           let expected = wrongValue ? "wrong" : (index + 1 == controls.count ? "saved" : controls[index + 1])
           guard resulting == expected else {
@@ -615,7 +685,20 @@ import CryptoKit
             quickLocalSteps += 1
           }
           triggeredAt = ProcessInfo.processInfo.systemUptime
-          if let manual {
+          if table {
+            if let click {
+              try changes.signal(.layoutChanged, model: model)
+              if !visualOnly || index != 0 {
+                coordinator.receiveMouseUp(
+                  at: point, timestamp: ProcessInfo.processInfo.systemUptime,
+                  eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
+              }
+            } else {
+              triggeredAt = changes.lastEdit
+            }
+          } else if wrongValue, manual != nil {
+            try changes.signal(.typing, model: model)
+          } else if let manual {
             coordinator.continueManualStep(id: manual)
           } else if let click {
             coordinator.receiveMouseDown(
@@ -630,7 +713,9 @@ import CryptoKit
             "confirmationPath": path,
             "frameID": admitted.frame.frameID.uuidString, "screenshotSHA256": submitted.digest,
             "target": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
-            "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
+            "freshState": resulting, "dashed": mark.outlineDashed,
+            "continuation": manual == nil ? (visualOnly && index == 0 ? "releaseUnobserved" : "pointer")
+              : (table || wrongValue ? "observedTyping" : "explicitContinue"),
             "trigger": index == 0 ? (voiceTest ? "keyRelease" : "send") : "previousAction", "timingMS": timing,
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
@@ -764,7 +849,10 @@ import CryptoKit
   private(set) var holdCaptures: [Submission] = []
   private(set) var submissions: [UInt64: Submission] = [:]
 
-  init(output: URL) throws {
+  let table: Bool
+
+  init(output: URL, table: Bool) throws {
+    self.table = table
     guard let screen = NSScreen.main,
       let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
     else { throw OwnedBrowserGuidanceAcceptance.failure("An app-owned window requires a display") }
@@ -798,9 +886,37 @@ import CryptoKit
     let deadline = ProcessInfo.processInfo.systemUptime + 12
     repeat {
       try await Task.sleep(for: .milliseconds(80))
-      if !view.isLoading, (try? await state()) == "name" { return }
+      if !view.isLoading, (try? await state()) == (table ? "tables" : "name") { return }
     } while ProcessInfo.processInfo.systemUptime < deadline
     throw OwnedBrowserGuidanceAcceptance.failure("The isolated public form failed to load")
+  }
+
+  // Exercise the production local change detector with real page pixels.
+  // No DOM value or keyboard event reaches the observer in this variant.
+  func thumbnail() async throws -> GuidanceObservationFrame {
+    let config = WKSnapshotConfiguration()
+    config.rect = view.bounds
+    config.afterScreenUpdates = true
+    let snapshot = try await view.takeSnapshot(configuration: config)
+    guard let image = snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil),
+      let plan = GuidanceObservationSamplingPlan(source: view.bounds, containing: view.bounds)
+    else { throw OwnedBrowserGuidanceAcceptance.failure("Missing observation image") }
+    let width = plan.width, height = plan.height
+    var data = Data(count: width * height * 4)
+    try data.withUnsafeMutableBytes { bytes in
+      guard let context = CGContext(
+        data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { throw OwnedBrowserGuidanceAcceptance.failure("Missing observation context") }
+      context.interpolationQuality = .high
+      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    let time = ProcessInfo.processInfo.systemUptime
+    guard let frame = GuidanceObservationFrame(
+      width: width, height: height, contentTime: time, receivedAt: time, pixels: data)
+    else { throw OwnedBrowserGuidanceAcceptance.failure("Invalid observation thumbnail") }
+    return frame
   }
 
   func capture(generation: UInt64? = nil) async throws -> ScreenEvidence {
@@ -851,6 +967,29 @@ import CryptoKit
   // This oracle's answers are never included in any model input. Only the
   // pinned form and its normal event handlers live in this web content world.
   func state() async throws -> String {
+    if table {
+      let result = try await view.callAsyncJavaScript(
+        """
+        const id = key => document.getElementById(key);
+        const visible = [...document.querySelectorAll('section:not([hidden])')];
+        if (document.title !== 'Public workspace' || visible.length !== 1) return 'unexpected';
+        const rows = [...id('rows').children].map(row => row.textContent);
+        const saved = id('saved').textContent;
+        switch (visible[0].id) {
+          case 'overview': return 'tables';
+          case 'library':
+            if (!saved && rows.length === 2) return 'create';
+            if (saved === 'Table saved' && rows.length === 3 && rows[0] === 'Travel expenses')
+              return 'saved';
+            break;
+          case 'editor':
+            if (!id('name').value && id('save').disabled) return 'name';
+            if (id('name').value === 'Travel expenses' && !id('save').disabled) return 'save';
+        }
+        return 'unexpected';
+        """, contentWorld: .page)
+      return result as? String ?? "unavailable"
+    }
     let result = try await view.callAsyncJavaScript(
       """
       const form = document.querySelector('#project');
@@ -868,13 +1007,29 @@ import CryptoKit
     return result as? String ?? "unavailable"
   }
 
+  func appendToFocusedField(_ character: Character) async throws {
+    let result = try await view.callAsyncJavaScript(
+      """
+      const field = document.activeElement;
+      if (field !== document.getElementById('name')) return false;
+      field.value += character;
+      field.dispatchEvent(new InputEvent('input', {
+        bubbles: true, inputType: 'insertText', data: character
+      }));
+      return true;
+      """, arguments: ["character": String(character)], contentWorld: .page)
+    guard result as? Bool == true else {
+      throw OwnedBrowserGuidanceAcceptance.failure("Typing lost the verified table field")
+    }
+  }
+
   func activate(control: String, target: CGRect, inspectOnly: Bool = false, wrongValue: Bool = false) async throws -> [String:
     Any]
   {
     let result = try await view.callAsyncJavaScript(
       """
       const form = document.querySelector('#project');
-      const expected = control === 'save' ? form.querySelector('button[type=submit]') : form.querySelector('#' + control);
+      const expected = table ? document.getElementById(control) : control === 'save' ? form.querySelector('button[type=submit]') : form.querySelector('#' + control);
       const hit = document.elementFromPoint(x, y);
       if (!expected || !hit || (hit !== expected && hit.closest('label')?.control !== expected)) return null;
       const own = expected.getBoundingClientRect();
@@ -892,6 +1047,8 @@ import CryptoKit
       hit.click();
       if (control === 'name') {
         expected.focus();
+        if (table) return { tag: hit.tagName, actualControl: control, hitPoint: [x,y],
+                            nativeCSSBounds: [own.x, own.y, own.width, own.height] };
         expected.value = wrongValue ? 'Release QB' : 'Release QA';
         expected.dispatchEvent(new Event('input', { bubbles: true }));
         expected.dispatchEvent(new Event('change', { bubbles: true }));
@@ -900,7 +1057,7 @@ import CryptoKit
                nativeCSSBounds: [own.x, own.y, own.width, own.height] };
       """,
       arguments: [
-        "wrongValue": wrongValue, "inspectOnly": inspectOnly, "control": control, "x": target.midX, "y": target.midY,
+        "table": table, "wrongValue": wrongValue, "inspectOnly": inspectOnly, "control": control, "x": target.midX, "y": target.midY,
         "w": target.width, "h": target.height,
       ], contentWorld: .page)
     guard let details = result as? [String: Any] else {
@@ -908,5 +1065,61 @@ import CryptoKit
         "The confirmed target missed the \(control) control")
     }
     return details
+  }
+}
+
+/// Only the event metadata is authored. Rechecks must obtain the new pixels
+/// through the scoped capture callback and pass normal target admission.
+@MainActor private final class TableChanges {
+  let visualOnly: Bool
+  init(visualOnly: Bool) { self.visualOnly = visualOnly }
+  private var editGeneration: UInt64?
+  private(set) var counts: [String: Int] = [:]
+  private(set) var lastEdit: TimeInterval = 0
+  private(set) var verifiedAutomaticAdvance = false
+
+  func signal(_ reason: GuidanceObservationEvent.Reason, model: AppModel) throws {
+    guard let scope = model.activeGuidanceObservationScope else {
+      throw OwnedBrowserGuidanceAcceptance.failure("The dashboard lost its live observation scope")
+    }
+    counts[reason.rawValue, default: 0] += 1
+    model.liveObserver.receive(reason: reason, scope: scope, timestamp: ProcessInfo.processInfo.systemUptime)
+  }
+
+  func typeName(in page: PublicPage, model: AppModel) async throws {
+    editGeneration = model.taskGeneration
+    let initialChecks = page.submissions.count
+    guard let scope = model.activeGuidanceObservationScope else {
+      throw OwnedBrowserGuidanceAcceptance.failure("Missing field observation scope")
+    }
+    if visualOnly {
+      model.liveObserver.receiveFrame(try await page.thumbnail(), scope: scope)
+    } else {
+      try signal(.focusChanged, model: model)
+    }
+    for character in "Travel expenses" {
+      try await Task.sleep(for: .milliseconds(65))
+      try await page.appendToFocusedField(character)
+      lastEdit = ProcessInfo.processInfo.systemUptime
+      if visualOnly {
+        model.liveObserver.receiveFrame(try await page.thumbnail(), scope: scope)
+      } else {
+        try signal(.typing, model: model)
+        try signal(.visualChange, model: model)
+      }
+    }
+    guard page.submissions.count == initialChecks else {
+      throw OwnedBrowserGuidanceAcceptance.failure("A fresh check interrupted a continuous edit")
+    }
+  }
+
+  func verifyRefresh(_ model: AppModel) throws {
+    guard let editGeneration, model.taskGeneration != editGeneration,
+      model.diagnosticEvents.contains(where: {
+        $0["event"] == "guidance.live.freshCheck"
+          && ($0["time"].flatMap(Double.init) ?? 0) >= lastEdit
+      })
+    else { throw OwnedBrowserGuidanceAcceptance.failure("Typing did not trigger a fresh screen check") }
+    verifiedAutomaticAdvance = true
   }
 }

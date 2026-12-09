@@ -59,7 +59,7 @@ enum ManualGuidanceControlsLayout {
 
   private func present(_ step: ManualGuidanceStep?) {
     hide()
-    guard let step,
+    guard model?.guidanceRuntime.isActive != true, let step,
       NSWorkspace.shared.frontmostApplication?.processIdentifier == step.evidence.foregroundPID,
       let screen = NSScreen.screens.max(by: {
         $0.frame.intersection(step.evidence.screenRect).area

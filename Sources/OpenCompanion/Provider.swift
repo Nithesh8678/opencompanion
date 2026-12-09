@@ -24,6 +24,7 @@ struct ProviderConfiguration: Codable, Sendable {
   }
 }
 enum ProviderError: LocalizedError {
+  static let invalidLine = "Model output did not match the line protocol. Accepted earlier content was retained."
   case message(String)
   var errorDescription: String? {
     if case .message(let text) = self { return text }
@@ -92,6 +93,7 @@ struct ProviderUnit: Decodable, Sendable {
   var guidance: ProviderGuidanceAssessment? = nil
   var nextSteps: FollowUpQuestions? = nil
   var parts: [IllustrationPart]? = nil
+  var illustrationDecorations: IllustrationDecorations? = nil
 }
 struct ProviderPixelBounds: Decodable, Sendable, Equatable {
   let x: Double

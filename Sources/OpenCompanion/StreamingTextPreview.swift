@@ -111,8 +111,7 @@ struct ProviderTextStreamDecoder: Sendable {
       } else {
         if let onRejectedLine, let diagnosticLine { await onRejectedLine(diagnosticLine) }
         try Task.checkCancellation()
-        throw ProviderError.message(
-          "Model output did not match the line protocol. Accepted earlier content was retained.")
+        throw ProviderError.message(ProviderError.invalidLine)
       }
     }
     if unit.type == "text" {

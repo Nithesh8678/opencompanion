@@ -1,5 +1,6 @@
 import CompanionCore
 import Foundation
+import simd
 
 /// Model-authored coordinates only. Expand compact drawing instructions into ordinary
 /// retained nodes before validation so edits, replay, projection and export all agree.
@@ -17,6 +18,7 @@ struct IllustrationPart: Decodable, Sendable {
 }
 
 enum IllustrationCompiler {
+  fileprivate static let facing = Transform3D(rotationDegrees: Vector3D(x: -14.73, y: 28.81, z: 0))
   private static let root = "illustration-plane"
   private static let invalid = ProviderError.message("Invalid illustration geometry.")
   private typealias V = Vector3D
@@ -36,9 +38,9 @@ enum IllustrationCompiler {
       SceneNode(
         id: root, kind: .group,
         spatial3D: .init(
-          transform:
-            .init(rotationDegrees: V(x: -14.73, y: 28.81, z: 0))))
+          transform: facing))
     ]
+    var decorations = IllustrationDecorations()
     var named: [String] = []
     var animations = unit.animations ?? []
     for part in parts {
@@ -73,6 +75,8 @@ enum IllustrationCompiler {
         let position = placement.position
         for mirrored in (part.mirrorX == nil ? [false] : [false, true]) {
           let id = part.id + (index == 0 ? "" : "-copy\(index)") + (mirrored ? "-mirror" : "")
+          if part.shape == "dot" || part.shape == "arrow" { decorations.nonSupports.insert(id) }
+          if part.shape == "dot", mirrored || index > 0 { decorations.duplicates.insert(id) }
           let sign = mirrored ? -1.0 : 1.0
           let x = mirrored ? 2 * (part.mirrorX ?? 0) - position.x : position.x
           let transform = Transform3D(
@@ -126,6 +130,7 @@ enum IllustrationCompiler {
     guard Set(nodes.map(\.id)).count == nodes.count else { throw invalid }
     var result = unit
     result.parts = nil
+    if !decorations.duplicates.isEmpty { result.illustrationDecorations = decorations }
     if !animations.isEmpty { result.animations = animations }
     result.nodes = nodes
     if result.focusID == nil && named.count == 1 { result.focusID = named.first }
@@ -240,12 +245,12 @@ extension IllustrationCompiler {
     {"type":"scene","title":"Short title","parts":[{"id":"rim","shape":"ring","size":[0.7,0.08],"turn":[90,0,0],"color":"#F8B755","label":"Rim"}],"focusID":"rim","narration":"The rim supports the outer edge."}
     Each part needs id, shape, color (#RRGGBB). Optional at:[x,y,z] center, turn:[x,y,z] degrees around local axes, scale:[sx,sy,sz] positive factors, opacity:0.1–1. Default origin, zero rotation, unit scale. Facing viewer, X right, Y up, Z toward viewer. Plan the whole picture in roughly x=-3..3 y=-2..2. Keep a coherent scale. Allow depth and a slight tilt for solids. Keep joins connected. Use small positive Z separation for inlaid details. No base, frame, title text or background.
     Shapes with size arrays:
-    sphere [radius] (use scale for ellipsoids), box [width,height,depth,optional bevel], cylinder [radius,height], cone [topRadius,bottomRadius,height], capsule [radius,totalHeight>=diameter], ring [majorRadius,wireRadius], tube [innerRadius,outerRadius,height,optional startDegrees,sweepDegrees]. Axes are +Y. A ring faces the viewer with turn [90,0,0].
+    sphere [radius] (use scale for ellipsoids), box [width,height,depth,optional bevel no larger than half the smallest dimension], cylinder [radius,height], cone [topRadius,bottomRadius,height], capsule [radius,totalHeight>=diameter], ring [majorRadius,wireRadius strictly smaller than majorRadius], tube [innerRadius,outerRadius,height,optional startDegrees,sweepDegrees]. Axes are +Y. A ring faces the viewer with turn [90,0,0].
     Rich shapes use local points arrays, then at/turn/scale apply:
     outline size [depth,rounding from 0 to 0.25] points [[x,y],...] simple polygon of 3–24 vertices around a distinctive silhouette. Closes automatically. No crossings or repeated first point. Use border:"#352B45" or another contrasting hex color for a raised perimeter. Layer smaller inset outlines, veins and markings to show surface detail. Use 8–16 contour points for organic forms.
     lathe points [[radius,y],...] turned contour around Y, ordered bottom to top, no size.
     sweep points [[x,y,z,radius],...] smooth tapered strand along 2–12 distinct knots, positive radii, no size. Use for branching, flexible or bent parts.
-    dot size [radius] thin XY disc for small surface spots, highlights, studs or markings. Put just in front of the surface and repeat with copies.
+    dot size [radius] thin XY disc only for surface details. Place each spot just above a supporting solid in the same or an earlier step. Check every absolute copy and its reflection against the surface. Detached duplicates may be omitted. Use sphere or outline for independent objects.
     arrow size [shaftHalfWidth] points [[startX,startY],[endX,endY]] draws a directional solid arrow.
     To repeat an identical feature cheaply add copies:[[x,y,z],...] for additional absolute centres. Each copy is centred at the given coordinates even if the original profile was drawn away from zero. For clarity centre local points near zero and use at for placement. For symmetric detail mirrorX:number duplicates across that vertical plane including the outline and tilt. For circular repetition use radial:[centerX,centerY,count] instead of copies. This rotates at and turn around Z for an evenly spaced full circle including the original. Use for spokes, teeth, petals or divisions. Align mating parts and phase offsets. Use repetitions for detail. Keep under 80 meshes including copies, under 30 spheres, and under 12 labels.
     When continuous rotation explains a real relationship, add spin:[pivotX,pivotY,signedDegreesPerSecond] to EACH moving part. It rotates that part and all copies together around Z. Use the same pivot and speed for all parts rigidly attached together. Positive is counterclockwise, negative clockwise. Use gentle rates of 10–30, respect ratios, keep fixed supports still and label a central visible part. Otherwise omit spin.
@@ -254,4 +259,103 @@ extension IllustrationCompiler {
     Teach like a person pointing. On each line set focusID to a visible physical part id, and give that part a short unique label using its label field. Optional offset:[dx,dy] places the label in screen points, Y down. Use the exact label naturally near the start and spend a full clause explaining its form and role before naming another part. Speak conversationally, with normal articles and capitalization. Name other visible labels in sequence to move the pointer. No references to unseen parts or cursor mechanics.
     Design for recognition even with labels hidden. For organic forms use contoured silhouettes, segmentation, characteristic appendages and patterned markings. For mechanisms preserve joints, proportions and clearances, expose hidden parts and illustrate motion direction. For cycles or processes arrange distinct detailed stages in a balanced loop or grid, connect with arrows including the return for a cycle. Show every stage, with real differences in shape. Use a harmonious palette, strong contrast against charcoal, highlights and darker inset detail. Avoid generic blobs, disconnected primitives and large empty spaces. State important simplifications naturally.
     """
+}
+
+/// Only the host knows which IDs came from repeating a surface decoration.
+/// Never infer this from an ID suffix or accept it from provider JSON.
+struct IllustrationDecorations: Decodable, Sendable {
+  fileprivate var duplicates = Set<String>()
+  fileprivate var nonSupports = Set<String>()
+
+  fileprivate init() {}
+  init(from decoder: any Decoder) throws {
+    throw ProviderError.message("Illustration decoration metadata is host-owned.")
+  }
+
+  /// Called only after the entire proposed transaction passed native admission.
+  /// Bound work by the scene limits. Retain ambiguous cases, including isolated
+  /// dot-only scenes. Never drop an original, a reference, or an existing edit.
+  func detached(in scene: SceneDocument, focus: String?, limits: SceneLimits) throws -> Set<String>
+  {
+    var protected = Set(scene.nodes.compactMap { $0.spatial3D?.labelAnchor?.targetID })
+    protected.formUnion(scene.animations.map(\.targetID))
+    if let focus { protected.insert(focus) }
+    let candidates = duplicates.subtracting(protected)
+    guard !candidates.isEmpty else { return [] }
+    var supports: [Bounds] = []
+    var dots: [String: Bounds] = [:]
+    for pose in try scene.spatialWorldPoses(at: 0, limits: limits) {
+      guard pose.effectiveOpacity > 0, let geometry = pose.node.spatial3D?.geometry else {
+        continue
+      }
+      if candidates.contains(pose.node.id) {
+        dots[pose.node.id] = Bounds(geometry, pose.transform)
+      } else if !nonSupports.contains(pose.node.id), pose.node.fill.lowercased() != "transparent" {
+        supports.append(Bounds(geometry, pose.transform))
+      }
+    }
+    guard !supports.isEmpty else { return [] }
+    return Set(
+      dots.compactMap { id, dot in
+        supports.contains(where: { dot.isNear($0) }) ? nil : id
+      })
+  }
+
+  /// Conservative 3D intervals in the illustration's initial camera basis.
+  /// Projection overlap alone can retain a spot several units in front of a
+  /// surface. Off-origin contours must keep their actual coordinates.
+  private struct Bounds {
+    typealias P = SIMD3<Double>
+    var low = P(repeating: .infinity)
+    var high = P(repeating: -.infinity)
+
+    init(_ geometry: Geometry3D, _ transform: Matrix4x4D) {
+      let basis = IllustrationCompiler.facing.matrix.elements
+      func projected(_ x: Double, _ y: Double, _ z: Double) -> P {
+        let p = transform.applying(to: .init(x: x, y: y, z: z))
+        func axis(_ i: Int) -> Double {
+          p.x * basis[i] + p.y * basis[i + 1] + p.z * basis[i + 2]
+        }
+        return P(axis(0), axis(4), axis(8))
+      }
+      func include(_ p: P) {
+        low = simd_min(low, p)
+        high = simd_max(high, p)
+      }
+      func box(_ center: P, _ radius: P) {
+        for x in [center.x - radius.x, center.x + radius.x] {
+          for y in [center.y - radius.y, center.y + radius.y] {
+            for z in [center.z - radius.z, center.z + radius.z] { include(projected(x, y, z)) }
+          }
+        }
+      }
+      switch geometry {
+      case .box(let w, let h, let d, _): box(.zero, P(w, h, d) / 2)
+      case .sphere(let r, _): box(.zero, P(repeating: r))
+      case .capsule(let r, let h, _), .cylinder(let r, let h, _), .tube(_, let r, let h, _, _, _):
+        box(.zero, P(r, h / 2, r))
+      case .cone(let a, let b, let h, _): box(.zero, P(max(a, b), h / 2, max(a, b)))
+      case .torus(let r, let p, _, _): box(.zero, P(r + p, p, r + p))
+      case .lathe(let profile, _):
+        for p in profile { box(P(0, p.y, 0), P(p.radius, 0, p.radius)) }
+      case .extrusion(let profile, let depth, _):
+        for p in profile {
+          include(projected(p.x, p.y, -depth / 2))
+          include(projected(p.x, p.y, depth / 2))
+        }
+      case .sweep(let path, _):
+        for ring in SweepRing.samples(path) { box(ring.center, P(repeating: ring.radius)) }
+      }
+    }
+
+    func isNear(_ support: Self) -> Bool {
+      let size = high - low
+      let radius = max(size.x, size.y) / 2
+      // Allow a small raised relief and imprecise edge placement in the
+      // standard six-unit illustration. Never snap marks to guessed surfaces.
+      let padding = P(max(0.02, radius / 2), max(0.02, radius / 2), max(0.12, 2 * radius))
+      let gap = simd_max(low - support.high, support.low - high)
+      return gap.x <= padding.x && gap.y <= padding.y && gap.z <= padding.z
+    }
+  }
 }

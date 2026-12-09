@@ -123,9 +123,20 @@ enum ProviderSceneBoundary {
     }
     var candidate = document
     if let title = unit.title { candidate.title = String(title.prefix(200)) }
-    let transaction = SceneTransaction(
+    var transaction = SceneTransaction(
       baseDocumentRevision: baseRevision, operations: operations, surfaceID: document.id)
-    let accepted = try candidate.applying(transaction, limits: limits)
+    var accepted = try candidate.applying(transaction, limits: limits)
+    if let decorations = unit.illustrationDecorations {
+      let detached = try decorations.detached(in: accepted, focus: unit.focusID, limits: limits)
+      if !detached.isEmpty {
+        transaction.operations.removeAll { operation in
+          if case .create(let node) = operation { return detached.contains(node.id) }
+          return false
+        }
+        // Replay must reproduce exactly the scene admitted for presentation.
+        accepted = try candidate.applying(transaction, limits: limits)
+      }
+    }
     _ = try SceneFocus.validate(unit.focusID, in: accepted, limits: limits)
     return (accepted, transaction)
   }

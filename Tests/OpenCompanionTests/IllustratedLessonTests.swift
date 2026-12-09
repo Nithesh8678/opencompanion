@@ -141,3 +141,66 @@ enum TeachingFixture {
       narration: "Look at this newly added part of the arrangement.", focusID: id)
   }
 }
+
+@MainActor
+struct IllustrationRepairTests {
+  @Test func rejectsBadGeometryThenContinuesWithoutReplayingTheFirstStep() async throws {
+    var attempts = 0
+    let model = AppModel(
+      acceptanceMode: true,
+      responseStream: { input, emit, _ in
+        attempts += 1
+        if attempts == 1 {
+          try await emit(TeachingFixture.step(0))
+          let bad = SceneNode(
+            id: "bad", kind: .mesh, spatial3D: .init(geometry: .sphere(radius: -1)))
+          try await emit(ProviderUnit(type: "scene", nodes: [bad]))
+        } else {
+          #expect(input.messages.last?.text.contains("part0") == true)
+          try await emit(TeachingFixture.step(1))
+        }
+      })
+    defer { model.stop() }
+    model.configuration.speechEnabled = false
+    model.onExplanationPresentationChanged = { [weak model] in
+      model?.acknowledgeExplanationRenderSubmitted($0)
+    }
+    model.input = "Show me a rotating assembly in 3D"
+    model.send()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while model.busy && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(attempts == 2)
+    #expect(model.error == nil)
+    #expect(model.scene?.revision == 2)
+    #expect(model.scene?.nodes.map(\.id) == ["part0", "part1"])
+    #expect(model.messages.filter { $0.role == "user" }.count == 1)
+  }
+
+  @Test func retriesOnceAndNeverRetriesCancellationOrStaleRevisions() async throws {
+    var attempts = 0
+    let model = AppModel(
+      acceptanceMode: true,
+      responseStream: { _, _, _ in
+        attempts += 1
+        throw ProviderError.message(ProviderError.invalidLine)
+      })
+    defer { model.stop() }
+    model.input = "Draw a 2D diagram of a pulley"
+    model.send()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while model.busy && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(attempts == 2)
+    #expect(model.error != nil)
+    let input = ReasoningTurnInput(
+      messages: [], context: "", image: nil, scene: nil,
+      responsePolicy: .init(route: .notebook, includesExistingNotebook: false))
+    #expect(input.repairing(CancellationError(), admitted: nil) == nil)
+    #expect(
+      input.repairing(CoreError.revisionConflict(expected: 2, received: 1), admitted: nil) == nil)
+    #expect(input.repairing(ProviderError.message("Offline"), admitted: nil) == nil)
+  }
+}

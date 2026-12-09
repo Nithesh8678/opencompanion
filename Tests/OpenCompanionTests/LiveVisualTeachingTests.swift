@@ -4,7 +4,7 @@ import Testing
 
 @testable import OpenCompanion
 
-/// Explicitly opt in on a logged-in Mac. Each case spends one managed Codex turn.
+/// Explicitly opt in on a logged-in Mac. Each case uses a managed Codex turn and may request one correction.
 /// Uses fixed prompts and app-owned views. OPENCOMPANION_LIVE_SPEECH=1 also plays native speech.
 /// No desktop capture, personal conversation history, microphone or global input.
 @MainActor
@@ -66,10 +66,14 @@ struct LiveVisualTeachingTests {
         throw ProviderError.message("Screen access is forbidden in this test.")
       },
       responseStream: { request, unit, preview in
-        guard request.messages.count == 1, request.messages.first?.text == example.prompt,
+        guard (1...2).contains(request.messages.count),
+          request.messages.first?.text == example.prompt,
+          request.messages.count == 1
+            || request.messages.last?.text.hasPrefix("Finish the original visual request.") == true,
           request.context.isEmpty, request.image == nil, request.scene == nil,
           request.responsePolicy.requiredVisual == example.format
         else { throw ProviderError.message("Expected only the public visual prompt.") }
+        report.attempts += 1
         try await CodexProvider().stream(
           executable: executable, model: "", messages: request.messages,
           context: "", image: nil, scene: nil,
@@ -247,6 +251,7 @@ struct LiveVisualTeachingTests {
     var firstTraySeconds: Double?
     var nodeCount = 0
     var speechRanges = 0
+    var attempts = 0
     var labels: [String] = []
     var narration: [String] = []
     var requested: [String] = []

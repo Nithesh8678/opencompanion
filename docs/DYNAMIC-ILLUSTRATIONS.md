@@ -6,7 +6,9 @@ Hold Control + Option, ask for a visual explanation, then release. Ask for a 2D 
 
 A fresh request goes to the selected provider with the conversation and permitted context. There is no subject lookup or bundled butterfly illustration. The model chooses the composition, parts, relationships, labels, narration and focus of each step. Repeating a prompt can produce different artwork. An explicit raster image request still uses the separate picture route.
 
-The production Codex and compatible chat transports share the same drawing instructions. Each complete line can add a narrated revision while generation continues. The app compiles compact descriptions into editable native geometry. It can reflect a contour, arrange copies around a pivot, sweep a tapered curve through space, add a raised border and animate attached parts together. A copied curve uses its actual centre, including its local offset. Invalid profiles and oversized assemblies remain subject to native limits. The app never executes model-generated rendering code.
+The production Codex and compatible chat transports share the same drawing instructions. Each complete line can add a narrated revision while generation continues. The app compiles compact descriptions into editable native geometry. It can reflect a contour, arrange copies around a pivot, sweep a tapered curve through space, add a raised border and animate attached parts together. A copied curve uses its actual centre, including its local offset. Invalid profiles and oversized assemblies remain subject to native limits. The app never executes model-generated rendering code. It checks repeated decorative dots against nearby solids before saving the drawing.
+
+A repeat gear test exposed invalid model dimensions after two accepted steps. A fresh ChatGPT lesson without a screenshot can now make one additional request to correct malformed drawing output. It supplies a bounded summary of this turn’s accepted parts. The same generation, validation and replay rules apply. A second failure surfaces an error. Retained edits, screen guidance, network failures and API-key providers do not trigger this retry.
 
 For flat drawings, the provider supplies absolute canvas vertices. The app recognises a repeated bounding origin on fresh untransformed paths. This avoids translating the same points twice. Existing document edits retain their local coordinate conventions.
 
@@ -31,7 +33,7 @@ Every revision had at least one observed pointer tip within three logical points
 
 ## Reproduce
 
-Run from the repository on a logged-in Mac with the Codex CLI. This opt-in test sends four fixed public prompts and uses subscription capacity. It mounts only OpenCompanion views, with desktop capture and microphone input disabled. Omit OPENCOMPANION_LIVE_SPEECH for silent captions. Set OPENCOMPANION_VISUAL_CASE to butterfly, gear, water or eclipse for one case.
+Run from the repository on a logged-in Mac with the Codex CLI. This opt-in test sends four fixed public prompts, allows one correction per prompt and uses subscription capacity. It mounts only OpenCompanion views, with desktop capture and microphone input disabled. Omit OPENCOMPANION_LIVE_SPEECH for silent captions. Set OPENCOMPANION_VISUAL_CASE to butterfly, gear, water or eclipse for one case.
 
 ```sh
 OPENCOMPANION_LIVE_VISUAL_TEST=1 OPENCOMPANION_LIVE_SPEECH=1 \

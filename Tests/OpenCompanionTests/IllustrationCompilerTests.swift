@@ -98,6 +98,62 @@ struct IllustrationCompilerTests {
     #expect(abs(center.z - 0.04) < 0.0001)
   }
 
+  @Test func detachedDecorationCopiesRespectEarlierSurfacesAndReplayExactly() throws {
+    let panels = try compile(
+      """
+      {"id":"panel","shape":"outline","size":[0.1],"points":[[1,0],[2,0],[2,1],[1,1]],
+       "at":[-2,0,0],"turn":[0,0,90],"mirrorX":-2,"color":"#358DCB"}
+      """)
+    let base = try ProviderSceneBoundary.applying(panels, to: SceneDocument(), baseRevision: 0)
+    let marks = try compile(
+      """
+      {"id":"rivet","shape":"dot","size":[0.04],"at":[-2.5,1.5,0.1],"mirrorX":-2,
+       "copies":[[-2.7,1.3,0.1],[2.5,1.3,0.1],[-2.7,1.3,4]],"color":"#EEEEFF"}
+      """)
+    let result = try ProviderSceneBoundary.admit(marks, to: base, baseRevision: base.revision)
+    let ids = result.document.nodes.map(\.id).filter { $0.hasPrefix("rivet") }
+    #expect(ids == ["rivet", "rivet-mirror", "rivet-copy1", "rivet-copy1-mirror"])
+    #expect(try base.applying(result.transaction) == result.document)
+  }
+
+  @Test func standaloneOriginalsFocusedAndAnchoredCopiesRemainAddressable() throws {
+    var unit = try compile(
+      """
+      {"id":"back","shape":"box","size":[1,1,0.2],"color":"#448855"},
+      {"id":"pin","shape":"dot","size":[0.03],"at":[2,2,0],"label":"Pin",
+       "copies":[[3,2,0],[4,2,0],[5,2,0],[0,0,0.15]],"color":"#FAFAFA"}
+      """)
+    unit.focusID = "pin-copy1"
+    unit.nodes?.append(
+      SceneNode(
+        id: "annotation", kind: .text, width: 150, height: 30, text: "Other pin",
+        spatial3D: .init(labelAnchor: .init(targetID: "pin-copy2"))))
+    let scene = try ProviderSceneBoundary.applying(unit, to: SceneDocument(), baseRevision: 0)
+    let ids = scene.nodes.map(\.id).filter { $0.hasPrefix("pin") }
+    #expect(ids == ["pin", "pin-copy1", "pin-copy2", "pin-copy4"])
+    let isolated = try compile(
+      ##"{"id":"pair","shape":"dot","size":[0.05],"at":[1,0,0],"mirrorX":0,"color":"#EEEEFF"}"##
+    )
+    let pair = try ProviderSceneBoundary.applying(isolated, to: SceneDocument(), baseRevision: 0)
+    #expect(pair.nodes.contains { $0.id == "pair-mirror" })
+  }
+
+  @Test func decorationFilteringCannotBypassNativeBudgetsOrBeRequestedByWire() throws {
+    let unit = try compile(
+      """
+      {"id":"back","shape":"sphere","size":[0.5],"color":"#448855"},
+      {"id":"pin","shape":"dot","size":[0.03],"at":[0,0,0.5],
+       "copies":[[5,2,0]],"color":"#FAFAFA"}
+      """)
+    var limits = SceneLimits()
+    limits.maximumSpatialNodes = 3
+    #expect(throws: CoreError.self) {
+      try ProviderSceneBoundary.applying(unit, to: SceneDocument(), baseRevision: 0, limits: limits)
+    }
+    let spoof = Data(#"{"type":"scene","illustrationDecorations":{"duplicates":["part"]}}"#.utf8)
+    #expect(throws: (any Error).self) { try JSONDecoder().decode(ProviderUnit.self, from: spoof) }
+  }
+
   @Test func invalidOrUnboundedRecipesCannotEnterTheDocument() {
     for payload in [
       ##"{"id":"x","shape":"arrow","color":"#123456","points":[[0,0],[0,0]],"size":[1]}"##,

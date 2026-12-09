@@ -881,35 +881,52 @@ struct ResponseInputPlan: Sendable {
         }
         self.setGuidanceStage(.provider, generation: current)
         let providerHistory = history.map { ChatLine(id: $0.id, role: $0.role, text: $0.text) }
-        let reasoningInput = ReasoningTurnInput(
+        var reasoningInput = ReasoningTurnInput(
           messages: providerHistory, context: turnContext, image: turnImage, scene: activeScene,
           responsePolicy: turnPolicy)
-        if let responseStream = self.responseStream {
-          try await responseStream(reasoningInput, handler, preview)
-        } else if turnProviderMode == "ChatGPT via Codex" {
-          let adapter = liveTurn ? self.warmGuidanceProvider : CodexProvider()
-          self.codex = adapter
-          if liveTurn { await self.guidanceWarmTask?.value }
-          try Task.checkCancellation()
-          try await adapter.stream(
-            executable: turnCodexPath, model: turnCodexModel, messages: reasoningInput.messages,
-            context: reasoningInput.context,
-            image: reasoningInput.image, scene: reasoningInput.scene, guidanceModel: guidanceModel,
-            onRouting: { [weak self] selection in
-              await self?.acceptModelRouting(selection, generation: current, policy: policy)
-            },
-            onTiming: { [weak self] event in
-              await self?.acceptGuidanceTiming(event, generation: current)
-            }, onUnit: handler, onText: preview,
-            responsePolicy: reasoningInput.responsePolicy,
-            guidanceSessionID: liveTurn ? self.guidanceRuntime.id : nil)
-        } else {
-          try await self.provider.stream(
-            configuration: config, key: key, messages: reasoningInput.messages,
-            context: reasoningInput.context,
-            image: reasoningInput.image,
-            scene: reasoningInput.scene, onUnit: handler, onText: preview,
-            responsePolicy: reasoningInput.responsePolicy)
+        var attemptedRepair = false
+        while true {
+          do {
+            if let responseStream = self.responseStream {
+              try await responseStream(reasoningInput, handler, preview)
+            } else if turnProviderMode == "ChatGPT via Codex" {
+              let adapter = liveTurn ? self.warmGuidanceProvider : CodexProvider()
+              self.codex = adapter
+              if liveTurn { await self.guidanceWarmTask?.value }
+              try Task.checkCancellation()
+              try await adapter.stream(
+                executable: turnCodexPath, model: turnCodexModel, messages: reasoningInput.messages,
+                context: reasoningInput.context,
+                image: reasoningInput.image, scene: reasoningInput.scene, guidanceModel: guidanceModel,
+                onRouting: { [weak self] selection in
+                  await self?.acceptModelRouting(selection, generation: current, policy: policy)
+                },
+                onTiming: { [weak self] event in
+                  await self?.acceptGuidanceTiming(event, generation: current)
+                }, onUnit: handler, onText: preview,
+                responsePolicy: reasoningInput.responsePolicy,
+                guidanceSessionID: liveTurn ? self.guidanceRuntime.id : nil)
+            } else {
+              try await self.provider.stream(
+                configuration: config, key: key, messages: reasoningInput.messages,
+                context: reasoningInput.context,
+                image: reasoningInput.image,
+                scene: reasoningInput.scene, onUnit: handler, onText: preview,
+                responsePolicy: reasoningInput.responsePolicy)
+            }
+            break
+          } catch {
+            try Task.checkCancellation()
+            guard !attemptedRepair, current == self.generation,
+              turnProviderMode == "ChatGPT via Codex" || self.responseStream != nil,
+              self.explanationPlaybackEnabled, self.scene == self.explanationCanonicalTip,
+              let continuation = reasoningInput.repairing(error,
+                admitted: self.committedSceneForTurn ? self.scene : nil)
+            else { throw error }
+            attemptedRepair = true
+            reasoningInput = continuation
+            self.record("explanation.repair")
+          }
         }
         guard current == self.generation else { return }
         self.record("generation.completed")

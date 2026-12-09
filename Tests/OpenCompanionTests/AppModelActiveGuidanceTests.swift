@@ -10,6 +10,31 @@ import Testing
 /// callbacks. These tests perform no capture, OS observation, model, microphone,
 /// audio playback, displayed window, or external input.
 @Suite @MainActor struct AppModelActiveGuidanceTests {
+  @Test func streamedGeometryCannotArmAnActionAndStopRevokesIt() async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.blockedCalls = [0]
+    probe.geometry = ProviderTarget(
+      x: 0.2, y: 0.3, width: 0.1, height: 0.1, instruction: "Never narrate this",
+      shape: "ellipse", advanceOn: "manual")
+    let model = try makeFixture(probe).model
+    defer { model.stop(); probe.releaseAll() }
+    var shown: [CGRect?] = []
+    model.onGuidancePreview = { _, rect in shown.append(rect) }
+    model.setGuidanceModeArmed(true)
+    model.input = "Guide me through this page"
+    model.send()
+    try await until { shown.count == 1 }
+    #expect(shown[0] != nil)
+    #expect(model.guidanceSession.workflow?.actions.isEmpty == true)
+    #expect(model.messages.allSatisfy { !$0.text.contains("Never narrate") })
+    #expect(probe.nativeSpeechCalls == 0)
+    model.stop()
+    #expect(shown.count == 2 && shown[1] == nil)
+    probe.releaseAll()
+    try await until { probe.finishedCalls == 1 }
+    #expect(shown.count == 2)
+  }
+
   @Test(arguments: [false, true])
   func armingRoutesAnOrdinaryQuestionWithFreshEvidenceAndRuntimeOwnership(
     _ authoredPTT: Bool
@@ -480,7 +505,8 @@ import Testing
     let voice = VoiceService(nativeSpeak: { _ in probe.nativeSpeechCalls += 1 }, nativeStop: {})
     let model = AppModel(
       acceptanceMode: true, voice: voice, observeGuidanceSceneChanges: false,
-      guidanceForegroundPID: { probe.foregroundPID }, screenGuidanceEnabled: { true },
+      guidanceForegroundPID: { probe.foregroundPID }, presentGuidancePanel: { _ in },
+      screenGuidanceEnabled: { true },
       automaticGuidanceCapture: { request, _, _, _ in
         let frameID = UUID()
         let candidate = ScreenGroundingCandidate(
@@ -498,11 +524,14 @@ import Testing
         probe.frames.append(frame)
         return frame
       },
-      responseStream: { input, onUnit, _ in
+      responseStream: { input, onUnit, onText in
         let index = probe.inputs.count
         probe.inputs.append(input)
         probe.handlers.append(onUnit)
         defer { probe.finishedCalls += 1 }
+        if let geometry = probe.geometry {
+          try await onText(.init(unitID: 0, text: "", isComplete: false, guidanceGeometry: geometry))
+        }
         if probe.blockedCalls.contains(index) {
           let gate = ActiveGuidanceGate()
           probe.gates[index] = gate
@@ -610,6 +639,7 @@ import Testing
   var requests: [ScreenGuidanceRequest] = []
   var inputs: [ReasoningTurnInput] = []
   var handlers: [@Sendable (ProviderUnit) async throws -> Void] = []
+  var geometry: ProviderTarget?
   var blockedCalls: Set<Int> = []
   var gates: [Int: ActiveGuidanceGate] = [:]
   var finishedCalls = 0

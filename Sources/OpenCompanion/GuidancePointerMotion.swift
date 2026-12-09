@@ -29,7 +29,8 @@ struct GuidancePointerMotion {
     func global(_ p: CGPoint) -> CGPoint {
       CGPoint(x: display.minX + p.x, y: display.maxY - p.y)
     }
-    approach = CursorFlight(start: start, end: global(path.point(at: 0)), initialVelocity: velocity)
+    approach = CursorFlight(
+      start: start, end: global(path.point(at: 0)), initialVelocity: velocity, guidance: true)
     let end = global(path.point(at: 1))
     // Point inward from a free edge. Keep the user's click area and label clear.
     let box = target
@@ -46,7 +47,7 @@ struct GuidancePointerMotion {
         + (!label.isEmpty && label.intersects(margin) ? 10000 : 0)
     }
     let best = candidates.min { cost($0.0) < cost($1.0) } ?? candidates[0]
-    landing = CursorFlight(start: end, end: best.0)
+    landing = CursorFlight(start: end, end: best.0, guidance: true)
     angle = best.1
   }
 
@@ -81,9 +82,33 @@ struct GuidancePointerMotion {
 
   func velocity(elapsed: TimeInterval) -> CGPoint {
     guard elapsed >= 0, elapsed < duration else { return .zero }
+    if elapsed < approach.duration { return approach.velocity(at: elapsed / approach.duration) }
+    let landingAge = elapsed - approach.duration - trace.duration
+    if landingAge >= 0 { return landing.velocity(at: landingAge / landing.duration) }
     let dt = 1.0 / 240
     let a = pose(elapsed: elapsed, reduced: false).tip
     let b = pose(elapsed: elapsed + dt, reduced: false).tip
     return CGPoint(x: (b.x - a.x) / dt, y: (b.y - a.y) / dt)
+  }
+}
+
+/// A possible next step gets a quiet, upright cursor beside the control.
+/// This path owns no contact ring, annotation, caption or input event.
+struct GuidancePreviewMotion {
+  let target: CGRect
+  let flight: CursorFlight
+
+  init?(target: CGRect, display: CGRect, start: CGPoint, velocity: CGPoint?) {
+    guard !target.isEmpty, display.contains(target) else { return nil }
+    let margin = display.insetBy(dx: 18, dy: 18)
+    let candidates = [
+      CGPoint(x: target.maxX + 26, y: target.midY),
+      CGPoint(x: target.minX - 26, y: target.midY),
+      CGPoint(x: target.midX, y: target.minY - 26),
+      CGPoint(x: target.midX, y: target.maxY + 26),
+    ]
+    guard let end = candidates.first(where: { margin.contains($0) }) else { return nil }
+    self.target = target
+    flight = CursorFlight(start: start, end: end, initialVelocity: velocity, guidance: true)
   }
 }

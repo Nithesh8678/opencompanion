@@ -47,7 +47,14 @@ struct CursorCompanionSnapshot: Codable {
     let evidence: ScreenEvidenceIdentity
     let labelFrame: CGRect
     let fullyVisibleLabel: String?
+    let explanatory: Bool
+  }
 
+  private struct Preview {
+    let motion: GuidancePreviewMotion
+    let evidence: ScreenEvidenceIdentity
+    let began: TimeInterval
+    let expires: TimeInterval
   }
 
   private let panel: CursorCompanionPanel
@@ -92,6 +99,7 @@ struct CursorCompanionSnapshot: Codable {
   var onNarrationCaptionCompleted: ((VoiceNarrationContext) -> Void)?
   private var highestAcceptedPreviewID: Int?
   private var guidance: Guidance?
+  private var preview: Preview?
   private var sceneVisit: SceneCursorVisit?
   var lessonBoardFrames: () -> [CGRect] = { [] }
 
@@ -234,6 +242,9 @@ struct CursorCompanionSnapshot: Codable {
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.isReleasedWhenClosed = false
     panel.contentView = view
+    model.onGuidancePreview = { [weak self] generation, bounds in
+      self?.previewGuidance(generation: generation, bounds: bounds)
+    }
     model.objectWillChange.sink { [weak self] in
       MainActor.assumeIsolated { self?.scheduleModelUpdate() }
     }.store(in: &subscriptions)
@@ -267,6 +278,7 @@ struct CursorCompanionSnapshot: Codable {
           self.endSceneNodeVisit(reason: .displayChanged)
           if self.guidanceExplanationEvidence != nil { self.clearGuidanceExplanation() }
           self.guidance = nil
+          self.preview = nil
           self.lastPlacement = nil
           self.initialized = false
           self.pointerMoved(to: self.observesPointer ? NSEvent.mouseLocation : self.pointer)
@@ -322,7 +334,7 @@ struct CursorCompanionSnapshot: Codable {
       generation: generation, phase: phase.rawValue, text: visibleText,
       frame: panel.frame, bodyCenter: lastBodyCenter, visible: mounted,
       ignoresMouseEvents: panel.ignoresMouseEvents, canBecomeKey: panel.canBecomeKey,
-      following: guidance == nil && sceneVisit == nil && pen == nil,
+      following: guidance == nil && preview == nil && sceneVisit == nil && pen == nil,
       displayLinkRunning: link != nil || fixtureClock != nil,
       callbacks: intervals.count,
       p95CallbackIntervalMS: sorted.isEmpty
@@ -731,6 +743,49 @@ struct CursorCompanionSnapshot: Codable {
     onSceneNodeVisitEnded?(authority, reason)
   }
 
+  private func previewGuidance(generation: UInt64, bounds: CGRect?) {
+    guard generation == self.generation else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard let bounds, isGuidance, stage == .response, guidance == nil, narration == nil,
+      preferences.enabled, !suspended, model?.busy == true, model?.taskGeneration == generation,
+      let evidence = model?.evidence, evidence.foregroundPID == guidanceForegroundPID(),
+      now >= evidence.capturedAt, now - evidence.capturedAt < ScreenGuidancePolicy.admissionEvidenceAge,
+      let motion = GuidancePreviewMotion(
+        target: bounds, display: evidence.screenRect, start: lastBodyCenter,
+        velocity: reduceMotion || lastBodyVelocity == .zero ? nil : lastBodyVelocity)
+    else {
+      guard preview != nil else { return }
+      // The painted glyph is already neutral. If a confirmed mark follows
+      // in this callback, start there without submitting a clamped mouse pose.
+      releasePreview()
+      wake()
+      return
+    }
+    let identity = ScreenEvidenceIdentity(evidence)
+    if preview?.motion.target == bounds, preview?.evidence == identity { return }
+    preview = Preview(
+      motion: motion, evidence: identity, began: now,
+      expires: evidence.capturedAt + ScreenGuidancePolicy.admissionEvidenceAge)
+    renderNow()
+    wake()
+  }
+
+  private func releasePreview() {
+    preview = nil
+    resumeFollower(fromGuidance: true)
+  }
+
+  private func validatePreview(at now: TimeInterval) {
+    guard let preview else { return }
+    guard now < preview.expires, generation == model?.taskGeneration, model?.busy == true,
+      preview.evidence.matches(model?.evidence),
+      guidanceForegroundPID() == preview.evidence.foregroundPID
+    else {
+      releasePreview()
+      return
+    }
+  }
+
   /// Called only after OverlayHost accepted the target against the selected
   /// evidence. Guidance has a separate lifetime from pointer-following.
   @discardableResult func guide(
@@ -741,9 +796,13 @@ struct CursorCompanionSnapshot: Codable {
       evidence.screenRect.width > 0, evidence.screenRect.height > 0,
       target.instruction.utf8.count <= 32_000
     else { return 0 }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now >= evidence.capturedAt,
+      now - evidence.capturedAt < ScreenGuidancePolicy.admissionEvidenceAge
+    else { return 0 }
     pen = nil
     endSceneNodeVisit(reason: .screenGuidanceStarted)
-    if let previous = guidanceExplanationEvidence, previous != ScreenEvidenceIdentity(evidence) {
+    if guidanceExplanationEvidence != nil {
       clearGuidanceExplanation()
     }
     let display = evidence.screenRect
@@ -755,14 +814,17 @@ struct CursorCompanionSnapshot: Codable {
         GuidanceAnnotationLayout.globalLabelFrame($0, display: display)
       } ?? GuidanceAnnotationLayout.labelFrame(target: target, display: display)
     let label = GuidanceAnnotationLayout.labelText(target: target)
-    let now = ProcessInfo.processInfo.systemUptime
-    let offset = CursorCompanionGlyph.tipOffset.applying(CGAffineTransform(rotationAngle: heading.radians))
-    guard now >= evidence.capturedAt, now - evidence.capturedAt < ScreenGuidancePolicy.admissionEvidenceAge
-    else { return 0 }
+    let offset = CursorCompanionGlyph.tipOffset.applying(
+      CGAffineTransform(rotationAngle: heading.radians))
+    // The next path animates the nib. Convert painted body velocity to nib
+    // velocity once, including rotation during a mid-flight correction.
+    let angular = heading.sceneCenterVelocity
+    let velocity = CGPoint(x: lastBodyVelocity.x - angular.x, y: lastBodyVelocity.y - angular.y)
+    preview = nil
     let motion = GuidancePointerMotion(
       display: display, rect: rect, shape: target.shape, label: labelFrame,
       start: CGPoint(x: lastBodyCenter.x + offset.x, y: lastBodyCenter.y - offset.y),
-      velocity: reduceMotion || lastBodyVelocity == .zero ? nil : lastBodyVelocity)
+      velocity: reduceMotion || velocity == .zero ? nil : velocity)
     let labelFits = !labelFrame.isEmpty
       && GuidanceAnnotationLayout.labelSize(text: label).width <= labelFrame.width
     guidance = Guidance(
@@ -770,7 +832,8 @@ struct CursorCompanionSnapshot: Codable {
       expires: now + (reduceMotion ? 0 : motion.duration) + 0.65,
       evidence: ScreenEvidenceIdentity(evidence),
       labelFrame: labelFrame,
-      fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+      fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+      explanatory: target.advanceOn == "manual" && target.awaitUser != true)
     // A short attached label is not a substitute for the full screen answer.
     // Keep the explanation available while pointing and on return to the mouse.
     if target.advanceOn == "manual",
@@ -896,8 +959,9 @@ struct CursorCompanionSnapshot: Codable {
     resumeAfterBeat = 0
     handoff = nil
     abandonNarration()
-    if guidance != nil {
-      resumeFollower()
+    if guidance != nil || preview != nil {
+      preview = nil
+      resumeFollower(fromGuidance: true)
     }
     generation = nil
     stage = nil
@@ -945,13 +1009,16 @@ struct CursorCompanionSnapshot: Codable {
 
   private func validateGuidanceFlight(at now: TimeInterval) {
     guard let guidance else { return }
-    guard guidance.evidence.matches(model?.evidence),
+    guard generation == model?.taskGeneration, guidance.evidence.matches(model?.evidence),
       guidanceForegroundPID() == guidance.evidence.foregroundPID,
       now >= guidance.began, now - guidance.began < ScreenGuidancePolicy.markedTargetLifetime,
+      // The provider queue may already hold the next tour stop when this
+      // caption finishes. Keep pointing until it arrives or the turn ends.
       now < guidance.expires || (guidanceCaptionActive && narration != nil)
+        || (guidance.explanatory && model?.busy == true)
     else {
       self.guidance = nil
-      resumeFollower()
+      resumeFollower(fromGuidance: true)
       model?.record("cursor.guidance.invalidated")
       return
     }
@@ -969,7 +1036,7 @@ struct CursorCompanionSnapshot: Codable {
     validateGuidanceExplanation()
     validateGuidanceFlight(at: now)
     validateSceneNodeVisit()
-    if guidance == nil && sceneVisit == nil && !holdingBetweenSteps
+    if guidance == nil && preview == nil && sceneVisit == nil && !holdingBetweenSteps
       && (reduceMotion || now >= resumeAfterBeat)
     {
       resumeAfterBeat = 0
@@ -982,6 +1049,10 @@ struct CursorCompanionSnapshot: Codable {
         y.target = target.y
         x.advance(by: min(elapsed, 0.1))
         y.advance(by: min(elapsed, 0.1))
+        if x.frequency != 38, x.isSettled, y.isSettled {
+          x = NotchSpring(target.x, frequency: 38)
+          y = NotchSpring(target.y, frequency: 38)
+        }
       }
     }
     // Native ranges follow speech. Silent captions advance the same pointing
@@ -1011,7 +1082,7 @@ struct CursorCompanionSnapshot: Codable {
     finishIfReady()
     renderNow(headingElapsed: min(elapsed, 0.1))
     completeLocalNarrationAfterSubmission(at: ProcessInfo.processInfo.systemUptime)
-    if pen == nil && guidance == nil && sceneVisit == nil
+    if pen == nil && guidance == nil && preview == nil && sceneVisit == nil
       && (holdingBetweenSteps || (x.isSettled && y.isSettled))
       && heading.isSettled
       && !(narration?.hasRevealableText ?? reveal.hasRevealableText)
@@ -1043,7 +1114,8 @@ struct CursorCompanionSnapshot: Codable {
     let now = ProcessInfo.processInfo.systemUptime
     // The clock sleeps while the notch conceals the pointer. Recheck a former
     // flight before the first visible layer submission on the way back out.
-    if !mounted { validateGuidanceFlight(at: now) }
+    if !mounted || headingElapsed == 0 { validateGuidanceFlight(at: now) }
+    validatePreview(at: now)
     var center = CGPoint(x: x.value, y: y.value)
     var rotation: CGFloat = 0
     var emphasis: SceneCursorVisit.Emphasis?
@@ -1054,6 +1126,11 @@ struct CursorCompanionSnapshot: Codable {
       center = pose.point
       emphasis = visit.emphasis(at: now, reduceMotion: reduceMotion)
       rotation = emphasis?.tilt ?? atan2(-pose.tangent.y, pose.tangent.x)
+    }
+    if let preview {
+      let flight = preview.motion.flight
+      center = reduceMotion ? flight.end : flight.point(at: (now - preview.began) / flight.duration)
+      text = ""
     }
     let pointing = guidance.map { $0.motion.pose(elapsed: now - $0.began, reduced: reduceMotion) }
     if let pointing {
@@ -1127,7 +1204,7 @@ struct CursorCompanionSnapshot: Codable {
       anchor: center, bubbleSize: view.measure(text: visibleText, maxWidth: 300),
       display: display, visible: visibleFrame, previous: lastPlacement,
       sceneTarget: sceneVisit?.target, sceneBounds: sceneBounds)
-    if sceneVisit != nil || pen != nil || guidance != nil {
+    if sceneVisit != nil || pen != nil || guidance != nil || preview != nil {
       placement = SceneCursorVisit.anchoring(placement, bodyCenter: center)
     }
     if let guidance, !visibleText.isEmpty {
@@ -1159,8 +1236,8 @@ struct CursorCompanionSnapshot: Codable {
       x: placement.frame.minX + placement.bodyPoint.x,
       y: placement.frame.maxY - placement.bodyPoint.y)
     lastBodyVelocity = motionVelocity(at: now)
-    if lastBodyCenter.x != center.x { lastBodyVelocity.x = 0 }
-    if lastBodyCenter.y != center.y { lastBodyVelocity.y = 0 }
+    if abs(lastBodyCenter.x - center.x) > 0.001 { lastBodyVelocity.x = 0 }
+    if abs(lastBodyCenter.y - center.y) > 0.001 { lastBodyVelocity.y = 0 }
     hasRenderedBody = true
     panel.alphaValue = guidanceVisibilitySuspended && isGuidance ? 0 : 1
     if fixtureDisplay != nil {
@@ -1184,7 +1261,7 @@ struct CursorCompanionSnapshot: Codable {
     else {
       if guidance != nil {
         guidance = nil
-        resumeFollower()
+        resumeFollower(fromGuidance: true)
       }
       clearGuidanceExplanation()
       model?.record("cursor.guidance.explanationInvalidated")
@@ -1215,8 +1292,14 @@ struct CursorCompanionSnapshot: Codable {
       let angular = heading.sceneCenterVelocity
       return CGPoint(x: pose.velocity.x + angular.x, y: pose.velocity.y + angular.y)
     }
+    if let preview {
+      let flight = preview.motion.flight
+      return flight.velocity(at: (now - preview.began) / flight.duration)
+    }
     guard let guidance else { return CGPoint(x: x.velocity, y: y.velocity) }
-    return guidance.motion.velocity(elapsed: now - guidance.began)
+    let tip = guidance.motion.velocity(elapsed: now - guidance.began)
+    let angular = heading.sceneCenterVelocity
+    return CGPoint(x: tip.x + angular.x, y: tip.y + angular.y)
   }
 
   static func captionWindow(_ text: String) -> String {
@@ -1287,20 +1370,28 @@ struct CursorCompanionSnapshot: Codable {
     link = nil
   }
 
-  private func resumeFollower() {
+  private func resumeFollower(fromGuidance: Bool = false) {
     resumeAfterBeat = 0
     // A visible return starts at the submitted glyph. After an exclusion,
     // resume at the real mouse without repainting the former screen target.
     let target = followTarget
     let origin = mounted && !reduceMotion ? lastBodyCenter : target
-    x = NotchSpring(origin.x, frequency: 38)
-    y = NotchSpring(origin.y, frequency: 38)
+    // Revoke the previous target immediately. Carry just the painted body
+    // into a softer return, interruptible by fresh evidence on the next tick.
+    let carry = fromGuidance && mounted && !reduceMotion
+    let distance = hypot(target.x - origin.x, target.y - origin.y)
+    let frequency = carry ? max(14, 38 - distance / 16) : 38
+    let velocity = carry ? lastBodyVelocity : .zero
+    let scale = min(1, 1200 / max(1, hypot(velocity.x, velocity.y)))
+    x = NotchSpring(origin.x, frequency: frequency, velocity: velocity.x * scale)
+    y = NotchSpring(origin.y, frequency: frequency, velocity: velocity.y * scale)
     x.target = target.x
     y.target = target.y
     initialized = true
   }
 
   private func hidePanel() {
+    preview = nil
     pen = nil
     handoff = nil
     resumeAfterBeat = 0

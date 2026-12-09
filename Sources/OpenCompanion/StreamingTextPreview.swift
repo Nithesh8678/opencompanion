@@ -6,6 +6,7 @@ struct ProviderTextPreview: Sendable, Equatable {
   let unitID: Int
   let text: String
   let isComplete: Bool
+  var guidanceGeometry: ProviderTarget? = nil
 }
 
 /// Shared NDJSON framing for both provider transports. Only the final unfinished
@@ -19,6 +20,7 @@ struct ProviderTextStreamDecoder: Sendable {
   private var line: [UInt8] = []
   private var prefix = TextJSONPrefix()
   private var lastPreviewBytes = 0
+  private var mayPreviewFirstGeometry = true
   private var wireClock = ProviderLineWireClock()
   private(set) var acceptedUnits = 0
   /// Successfully normalized scene lines, not proof of later native admission.
@@ -56,6 +58,12 @@ struct ProviderTextStreamDecoder: Sendable {
         if let observedAt { wireClock.appendByte(observedAt: observedAt) }
         prefix.append(byte)
       }
+    }
+    if mayPreviewFirstGeometry, let onText, let geometry = GuidanceGeometryPrefix.read(line) {
+      try Task.checkCancellation()
+      mayPreviewFirstGeometry = false
+      try await onText(.init(unitID: 0, text: "", isComplete: false, guidanceGeometry: geometry))
+      try Task.checkCancellation()
     }
     if let text = prefix.preview, prefix.textBytes > lastPreviewBytes, let onText {
       try Task.checkCancellation()
@@ -98,11 +106,27 @@ struct ProviderTextStreamDecoder: Sendable {
     prefix = TextJSONPrefix()
     lastPreviewBytes = 0
     guard !value.isEmpty else { return nil }
+    mayPreviewFirstGeometry = false
     let unit: ProviderUnit
     do {
-      unit = try IllustrationCompiler.expand(JSONDecoder().decode(ProviderUnit.self, from: Data(value.utf8)))
+      let decoded = try JSONDecoder().decode(ProviderUnit.self, from: Data(value.utf8))
+      if decoded.type == "lookahead" {
+        // This optional hint is neither a current action nor an assessment.
+        // Drop malformed/passive hints and strip all unrelated payload fields.
+        guard let hint = decoded.target,
+          hint.advanceOn == "click" || (hint.advanceOn == "manual" && hint.awaitUser == true)
+        else { return nil }
+        return ProviderUnit(type: "lookahead", target: hint)
+      }
+      unit = try IllustrationCompiler.expand(decoded)
     } catch {
       try Task.checkCancellation()
+      // A bad target on a well-framed optional preview must not undo an
+      // already admitted step. Broken JSON and invalid primary units still fail.
+      struct Header: Decodable { let type: String }
+      if (try? JSONDecoder().decode(Header.self, from: Data(value.utf8)))?.type == "lookahead" {
+        return nil
+      }
       if allowSceneBraceRecovery,
         let recovered = try SceneJSONBraceRecovery.recover(Data(value.utf8))
       {
@@ -137,9 +161,81 @@ struct ProviderTextStreamDecoder: Sendable {
     }
     try Task.checkCancellation()
     try await onUnit(unit)
-    // Suggestions decorate a completed answer. A suggestions-only stream
-    // cannot satisfy either provider's accepted-content completion check.
-    if unit.type != "nextSteps" { acceptedUnits += 1 }
+    // Suggestions and previews decorate an answer. Neither on its own
+    // can satisfy either provider's accepted-content completion check.
+    if unit.type != "nextSteps", unit.type != "lookahead" { acceptedUnits += 1 }
+  }
+}
+
+/// Only recognize the ordered compact target prefix. Never repair partial
+/// JSON into an actionable unit. The original bytes continue to the ordinary
+/// line decoder, which alone owns admission and malformed-line rejection.
+private struct GuidanceGeometryPrefix {
+  private var bytes: ArraySlice<UInt8>
+
+  static func read(_ line: [UInt8]) -> ProviderTarget? {
+    // Bound work even for a long unrelated scene streamed one byte at a time.
+    guard (30...512).contains(line.count) else { return nil }
+    var input = Self(bytes: line[...])
+    return input.read()
+  }
+
+  private mutating func read() -> ProviderTarget? {
+    guard take("{"), take("\"type\""), take(":"), take("\"target\""), take(","),
+      take("\"target\""), take(":"), take("[")
+    else { return nil }
+    let click = take("\"click\"")
+    guard click || take("\"continue\"") || take("\"explain\""), take(",") else { return nil }
+    var id: String?
+    var bounds: ProviderPixelBounds?
+    if take("[") {
+      guard let x = number(), take(","), let y = number(), take(","),
+        let w = number(), take(","), let h = number(), take("]"),
+        x >= 0, y >= 0, w > 0, h > 0, (x + w).isFinite, (y + h).isFinite
+      else { return nil }
+      bounds = .init(x: x, y: y, width: w, height: h)
+    } else {
+      guard take("\""), let end = bytes.firstIndex(of: 34) else { return nil }
+      let token = bytes[..<end]
+      guard (1...100).contains(token.count), token.allSatisfy({
+        (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+          || $0 == 45 || $0 == 58 || $0 == 95
+      }) else { return nil }
+      id = String(decoding: token, as: UTF8.self)
+      bytes = bytes[(end + 1)...]
+    }
+    skipSpace()
+    if !bytes.isEmpty {
+      guard take(",") else { return nil }
+      skipSpace()
+      guard bytes.isEmpty || bytes.first == 34 else { return nil }
+    }
+    // The host must still resolve the geometry on its exact current frame.
+    // Expose no words, click condition, Continue permission or completion.
+    return ProviderTarget(
+      x: 0, y: 0, width: 0, height: 0, instruction: "",
+      shape: click ? "ellipse" : "roundedRectangle", advanceOn: "manual",
+      candidateID: id, pixelBounds: bounds)
+  }
+
+  private mutating func skipSpace() {
+    bytes = bytes.drop(while: { $0 == 32 || $0 == 9 || $0 == 13 })
+  }
+
+  private mutating func take(_ token: String) -> Bool {
+    skipSpace()
+    guard bytes.starts(with: token.utf8) else { return false }
+    bytes = bytes.dropFirst(token.utf8.count)
+    return true
+  }
+
+  private mutating func number() -> Double? {
+    skipSpace()
+    let token = bytes.prefix { (48...57).contains($0) || [43, 45, 46, 69, 101].contains($0) }
+    guard !token.isEmpty, let value = try? JSONDecoder().decode(Double.self, from: Data(token))
+    else { return nil }
+    bytes = bytes.dropFirst(token.count)
+    return value
   }
 }
 

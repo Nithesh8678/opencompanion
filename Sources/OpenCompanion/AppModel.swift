@@ -248,6 +248,13 @@ struct ResponseInputPlan: Sendable {
   /// Only a successfully recognized held utterance transfers compact HUD ownership.
   var onVoiceResponseSubmitted: ((UInt64, UInt64) -> Void)?
   var onCursorInputStarted: ((UInt64) -> Void)?
+  var onGuidancePreview: ((UInt64, CGRect?) -> Void)?
+  private let checkingPanel: GuidanceCheckingPanel
+  private var checkingTask: Task<Void, Never>?
+  private var previewOwner: UUID?
+  private var previewRect: CGRect?
+  private var nextHint: GuidanceLookahead?
+  private var hintSource: ProviderTarget?
   var onCursorResponseStarted: ((UInt64, Bool) -> Void)?
   var onCursorTextPreview: ((UInt64, ProviderTextPreview) -> Bool)?
   var onCursorTargetAccepted: ((UInt64, ProviderTarget, ScreenEvidence) -> TimeInterval)?
@@ -353,6 +360,7 @@ struct ResponseInputPlan: Sendable {
     }
   ) {
     nextStepDefaults = acceptanceMode ? nil : .standard
+    checkingPanel = GuidanceCheckingPanel(present: presentGuidancePanel)
     overlay = OverlayHost(foregroundPID: guidanceForegroundPID, presentPanel: presentGuidancePanel)
     self.guidanceObservationClock = guidanceObservationClock
     scrollPreview = GuidanceScrollPreview(now: guidanceObservationClock, presentPanel: presentGuidancePanel)
@@ -631,7 +639,7 @@ struct ResponseInputPlan: Sendable {
     expectedGuidanceForegroundPID: pid_t? = nil,
     transcriptText: String? = nil, continuingWorkflow: Bool = false,
     automaticSceneRecheck: Bool = false, recoveringMissingTarget: Bool = false,
-    retainedFrameScope: ScreenEvidenceIdentity? = nil
+    retainedFrameScope: ScreenEvidenceIdentity? = nil, preview: GuidanceLookahead? = nil
   ) {
     let text = (textOverride ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
@@ -890,6 +898,11 @@ struct ResponseInputPlan: Sendable {
             displayID: frame.displayID)
           try await self.awaitLiveGuidanceObservation(generation: current)
           if automaticSceneRecheck { self.bridgeGuidanceMotion(with: frame) }
+          if let preview {
+            self.checkPossibleDestination(frame: frame, generation: current) {
+              await preview.destination(in: frame)
+            }
+          }
         }
         let guidanceBinding: ScreenGuidanceTurnBinding?
         if policy.route == .screenGuidance, let frame = self.evidence,
@@ -907,6 +920,11 @@ struct ResponseInputPlan: Sendable {
         }
         let preview: @Sendable (ProviderTextPreview) async throws -> Void = { [weak self] value in
           try Task.checkCancellation()
+          if let geometry = value.guidanceGeometry {
+            await self?.previewStreamedGeometry(
+              geometry, generation: current, expected: turnEvidence)
+            return
+          }
           try await self?.acceptTextPreview(value, generation: current)
         }
         self.setGuidanceStage(.provider, generation: current)
@@ -959,6 +977,7 @@ struct ResponseInputPlan: Sendable {
           }
         }
         guard current == self.generation else { return }
+        self.clearCheckingPreview()
         self.record("generation.completed")
         if liveTurn, self.guidanceRuntime.isDirty, !self.acceptedGuidanceTarget {
           self.busy = false
@@ -1242,6 +1261,7 @@ struct ResponseInputPlan: Sendable {
   /// speech, notebook content, or a retry. Stale work cannot alter a newer turn.
   func finishTurnFailure(error: Error, generation: UInt64, policy: ResponsePolicy) {
     guard generation == self.generation else { return }
+    clearCheckingPreview()
     clearFollowUps()
     if error is CancellationError, guidanceRuntime.isActive, guidanceRuntime.isDirty {
       busy = false
@@ -1627,6 +1647,10 @@ struct ResponseInputPlan: Sendable {
   func setGuidanceModeArmed(_ armed: Bool) {
     guidanceModeArmed = armed
     if !armed { stop() }
+    else if observesGuidanceSceneChanges && screenGuidanceEnabled() {
+      // Prepare the account and model catalog only. No capture or inference.
+      prepareLiveGuidanceProvider()
+    }
     notice =
       armed
       ? "Screen guidance armed. Hold Control + Option to start; Escape stops the active guide."
@@ -1652,7 +1676,7 @@ struct ResponseInputPlan: Sendable {
     record("guidance.live.suspended")
   }
 
-  private func prepareLiveGuidanceProvider() {
+  func prepareLiveGuidanceProvider() {
     guard providerMode == "ChatGPT via Codex", responseStream == nil, guidanceWarmTask == nil
     else { return }
     let id = guidanceRuntime.id ?? preparedGuidanceID ?? UUID()
@@ -2000,6 +2024,7 @@ struct ResponseInputPlan: Sendable {
   }
 
   private func receiveLiveGuidanceDirty(reason: String) {
+    clearCheckingPreview()
     guard let id = guidanceRuntime.id else { return }
     let moving = GuidanceObservationEvent.Reason(rawValue: reason)?.tracksMotion == true
       || reason == "visualTargetChanged" || reason == "windowTranslated"
@@ -2390,6 +2415,76 @@ struct ResponseInputPlan: Sendable {
     return false
   }
 
+  private func previewStreamedGeometry(
+    _ geometry: ProviderTarget, generation: UInt64, expected: ScreenEvidenceIdentity?
+  ) {
+    // Validate candidate eligibility for a planned click. Only the rectangle
+    // leaves this function, so this cannot arm the click observer.
+    var lookup = geometry
+    if lookup.shape == "ellipse" { lookup.advanceOn = "click" }
+    guard generation == self.generation, responsePolicy.route == .screenGuidance,
+      guidanceRuntime.isActive, !guidanceRuntime.isDirty, !acceptedGuidanceTarget,
+      let frame = evidence, expected?.matches(frame) == true,
+      let resolved = try? frame.resolvingTarget(lookup),
+      let rect = ScreenGuidancePolicy.targetRect(resolved, in: frame.screenRect)
+    else { return }
+    // Tiny differences between predictions and the new model box should
+    // not restart the flight. The final mark always uses the exact new box.
+    if let shown = previewRect, shown.insetBy(dx: -4, dy: -4).contains(CGPoint(x: rect.midX, y: rect.midY)),
+      rect.insetBy(dx: -4, dy: -4).contains(CGPoint(x: shown.midX, y: shown.midY)) { return }
+    record("guidance.preview.streamedGeometry")
+    checkPossibleDestination(frame: frame, generation: generation) { rect }
+  }
+
+  private func clearCheckingPreview() {
+    guard previewOwner != nil else { return }
+    previewOwner = nil
+    previewRect = nil
+    checkingTask?.cancel()
+    checkingTask = nil
+    checkingPanel.hide()
+    onGuidancePreview?(generation, nil)
+  }
+
+  /// Run local verification alongside inference. No extra screenshot or model
+  /// request. A late match must never draw over a confirmed mark or a new turn.
+  private func checkPossibleDestination(
+    frame: ScreenEvidence, generation: UInt64,
+    destination: @escaping @Sendable () async -> CGRect?
+  ) {
+    clearCheckingPreview()
+    let owner = UUID()
+    previewOwner = owner
+    checkingTask = Task { @MainActor [weak self] in
+      defer { if self?.previewOwner == owner { self?.clearCheckingPreview() } }
+      guard let rect = await destination() else { return }
+      let identity = ScreenEvidenceIdentity(frame)
+      let deadline = min(frame.capturedAt + ScreenGuidancePolicy.admissionEvidenceAge,
+        ProcessInfo.processInfo.systemUptime + 5)
+      var showing = false
+      while !Task.isCancelled, let self, self.previewOwner == owner,
+        self.generation == generation, self.busy, !self.acceptedGuidanceTarget,
+        self.guidanceRuntime.isActive, !self.guidanceRuntime.isDirty,
+        self.screenGuidanceEnabled(), identity.matches(self.evidence),
+        self.guidanceForegroundPID() == frame.foregroundPID,
+        ProcessInfo.processInfo.systemUptime < deadline,
+        let request = self.activeGuidanceRequest,
+        ProcessInfo.processInfo.systemUptime < request.expires,
+        request.selectedScope.map(self.ownsSelectedGuidanceScope) ?? true,
+        frame.windowID == nil || self.selectedWindowVisibility(frame, rect)
+      {
+        if !showing {
+          self.previewRect = rect
+          self.checkingPanel.show(rect, within: frame.screenRect)
+          self.onGuidancePreview?(generation, rect)
+          self.record("guidance.preview.visible")
+          showing = true
+        }
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      }
+    }
+  }
+
   /// An observed user click requests fresh perception, never an automatic click
   /// or an assumption that the previous instruction succeeded.
   func beginScreenGuidance(_ prompt: String, speakAloud: Bool = true) {
@@ -2428,7 +2523,7 @@ struct ResponseInputPlan: Sendable {
       textOverride: instruction, voiceOnly: true, speakAloud: request.speakAloud,
       guidanceRequest: next,
       expectedGuidanceForegroundPID: expectedEvidence.foregroundPID,
-      transcriptText: "Continue", continuingWorkflow: true)
+      transcriptText: "Continue", continuingWorkflow: true, preview: nextHint)
   }
 
   private func guidanceContinuationText(
@@ -2477,7 +2572,18 @@ struct ResponseInputPlan: Sendable {
     if let scope = activeGuidanceRequest?.selectedScope, !ownsSelectedGuidanceScope(scope) {
       throw CancellationError()
     }
+    if unit.type == "text" || unit.type == "guidanceStatus" { clearCheckingPreview() }
     switch unit.type {
+    case "lookahead":
+      // Never route speculative output through the normal target/action path.
+      guard responsePolicy.route == .screenGuidance, guidanceRuntime.isActive,
+        nextHint == nil, let previous = hintSource, let payload = unit.target,
+        let evidence, expectedEvidence?.matches(evidence) == true,
+        let proposed = try? evidence.resolvingTarget(payload),
+        ScreenGuidancePolicy.targetRect(proposed, in: evidence.screenRect) != nil
+      else { return }
+      nextHint = GuidanceLookahead(source: evidence, previous: previous, proposed: proposed)
+      record("guidance.preview.prepared")
     case "nextSteps":
       guard responsePolicy.route == .conversation, responsePolicy.requestsNextSteps, busy,
         nextStepPreferences.allows(at: Date()), followUpRow == nil,
@@ -2680,6 +2786,8 @@ struct ResponseInputPlan: Sendable {
         record("guidance.window.admission.accepted")
       }
       try overlay.validate(target: target, evidence: evidence)
+      clearCheckingPreview()
+      hintSource = primaryAction ? target : nil
       motionSource = nil
       scrollPreview.stop()
       let layout = overlay.makeLayout(target: target, evidence: evidence, showInstruction: true)
@@ -3172,6 +3280,9 @@ struct ResponseInputPlan: Sendable {
   private func cancelActiveTurn(
     preservingLiveGuidance: Bool = false, preservingScrollPreview: Bool = false
   ) {
+    clearCheckingPreview()
+    nextHint = nil
+    hintSource = nil
     onDismissGeneratedImage?()
     clearFollowUps(countUntapped: true)
     if !preservingScrollPreview { scrollPreview.stop() }
@@ -3257,7 +3368,10 @@ struct ResponseInputPlan: Sendable {
     let manualStep = mode == .pushToTalk ? onManualGuidanceVoiceStart?() : nil
     let manualWorkflowToken = manualStep == nil ? nil : guidanceTurnToken
     if manualStep != nil {
+      let pendingHint = nextHint
       cancelActiveTurn()
+      // A spoken Continue may use the same inert hint after a fresh comparison.
+      nextHint = pendingHint
       // Only semantic progress is retained. The existing voice handoff still
       // validates the exact original frame, generation, foreground and lease.
       guidanceTurnToken = manualWorkflowToken
@@ -3265,6 +3379,8 @@ struct ResponseInputPlan: Sendable {
       cancelActiveTurn(preservingLiveGuidance: true)
       guidanceSession.pause()
       guidanceRuntime.listen()
+    } else if mode == .pushToTalk, guidanceModeArmed, preparedGuidanceID != nil {
+      cancelActiveTurn(preservingLiveGuidance: true)
     } else {
       stop()
     }
@@ -3414,7 +3530,7 @@ struct ResponseInputPlan: Sendable {
         request: continuation.step.request, next: next, observation: .explicitContinue),
       voiceOnly: true, speakAloud: next.speakAloud, guidanceRequest: next,
       expectedGuidanceForegroundPID: continuation.step.evidence.foregroundPID,
-      transcriptText: transcript, continuingWorkflow: true)
+      transcriptText: transcript, continuingWorkflow: true, preview: nextHint)
     return true
   }
   private func invalidateCapture() {

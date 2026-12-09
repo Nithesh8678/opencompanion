@@ -157,6 +157,34 @@ struct ScreenTargetFreshnessTests {
     }
   }
 
+  @Test func previewNeedsLocalChangeAndAStableDistinctDestination() async throws {
+    let original = evidence(image: try authoredImage(), age: 1)
+    // A small edit to the previous control leaves the proposed destination intact.
+    var next = target()
+    next.candidateID = nil
+    next.x = 0.05
+    next.y = 0.1
+    next.width = 0.85
+    next.height = 0.07
+    let hint = GuidanceLookahead(source: original, previous: target(), proposed: next)
+    let edited = evidence(image: try authoredImage(localChange: true))
+    let destination = await hint.destination(in: edited)
+    #expect(destination == ScreenGuidancePolicy.targetRect(next, in: edited.screenRect))
+    let unchanged = await hint.destination(in: evidence(image: original.image))
+    #expect(unchanged == nil)
+    var other = edited
+    other.foregroundPID += 1
+    let foreign = await hint.destination(in: other)
+    #expect(foreign == nil)
+    let same = GuidanceLookahead(source: original, previous: target(), proposed: target())
+    let overlap = await same.destination(in: edited)
+    #expect(overlap == nil)
+    next.y = 0.8
+    let empty = GuidanceLookahead(source: original, previous: target(), proposed: next)
+    let blank = await empty.destination(in: edited)
+    #expect(blank == nil)
+  }
+
   private func evidence(image: Data, age: Double = 0.1) -> ScreenEvidence {
     ScreenEvidence(
       frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime - age,

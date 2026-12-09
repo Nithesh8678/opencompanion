@@ -479,10 +479,11 @@ struct CursorFlight: Sendable {
   let duration: Double
   private let control: CGPoint
   private let initialVelocity: CGPoint?
+  private let carryDecay: CGFloat
 
   init(
     start: CGPoint, end: CGPoint, initialVelocity: CGPoint? = nil,
-    trackingProjection: Bool = false
+    trackingProjection: Bool = false, guidance: Bool = false
   ) {
     let start = Self.safe(start, fallback: .zero)
     let end = Self.safe(end, fallback: start)
@@ -495,11 +496,24 @@ struct CursorFlight: Sendable {
     let dx = end.x - start.x
     let dy = end.y - start.y
     let distance = hypot(dx, dy)
-    // A moving projected part can update every frame. Repeatedly starting a
-    // full teaching flight for a two-point change leaves the pointer behind.
-    duration = trackingProjection
-      ? min(0.48, max(0.055, Double(distance) / 1_800))
-      : min(0.65, max(0.18, Double(distance) / 1_400))
+    if guidance {
+      // A short local correction should take only a handful of display frames.
+      // Longer hops still get a visible arc before the label is drawn.
+      duration = min(0.34, 0.085 + sqrt(Double(distance)) * 0.008)
+    } else {
+      // A moving projected part can update every frame. Repeatedly starting a
+      // full teaching flight for a two-point change leaves the pointer behind.
+      duration = trackingProjection
+        ? min(0.48, max(0.055, Double(distance) / 1_800))
+        : min(0.65, max(0.18, Double(distance) / 1_400))
+    }
+    // Preserve instantaneous velocity when a provisional destination changes.
+    // Limit the excursion from stale momentum to 24 points, even on a reversal.
+    if guidance, let velocity = self.initialVelocity {
+      carryDecay = hypot(velocity.x, velocity.y) * duration / 24
+    } else {
+      carryDecay = 0
+    }
     var normal = distance > 0 ? CGPoint(x: -dy / distance, y: dx / distance) : .zero
     if normal.y < 0 { normal = CGPoint(x: -normal.x, y: -normal.y) }
     let bow = min(60, distance * 0.12)
@@ -514,7 +528,7 @@ struct CursorFlight: Sendable {
     if let initialVelocity {
       let t = bounded(progress)
       let blend = t * t * (3 - 2 * t)
-      let carry = t * (1 - t) * (1 - t) * CGFloat(duration)
+      let carry = t * (1 - t) * (1 - t) * CGFloat(duration) / (1 + carryDecay * t)
       return CGPoint(
         x: start.x + blend * (end.x - start.x) + carry * initialVelocity.x,
         y: start.y + blend * (end.y - start.y) + carry * initialVelocity.y)
@@ -551,7 +565,9 @@ struct CursorFlight: Sendable {
     let t = bounded(progress)
     if let initialVelocity {
       let blend = 6 * t * (1 - t) / CGFloat(duration)
-      let carry = 3 * t * t - 4 * t + 1
+      let denominator = 1 + carryDecay * t
+      let carry = (3 * t * t - 4 * t + 1) / denominator
+        - carryDecay * t * (1 - t) * (1 - t) / (denominator * denominator)
       return CGPoint(
         x: blend * (end.x - start.x) + carry * initialVelocity.x,
         y: blend * (end.y - start.y) + carry * initialVelocity.y)

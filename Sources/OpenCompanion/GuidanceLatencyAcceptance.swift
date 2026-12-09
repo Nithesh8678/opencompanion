@@ -537,6 +537,9 @@ enum GuidanceLatencyEnvelope {
         && unit.parameters == nil && unit.connectors == nil && unit.narration == nil
         && unit.focusID == nil
       switch unit.type {
+      case "lookahead":
+        // A provisional destination never counts as an admitted mark.
+        continue
       case "guidanceStatus":
         guard !hasStatus else { throw Failure.duplicateStatus }
         guard noScene, unit.text == nil, unit.target == nil, let status = unit.guidance,

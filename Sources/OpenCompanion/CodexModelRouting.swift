@@ -50,7 +50,7 @@ enum CodexModelRouting {
       }
       if let latest {
         return .init(
-          model: latest.0.model, effort: preferredEffort(latest.0.supportedEfforts),
+          model: latest.0.model, effort: preferredEffort(latest.0.supportedEfforts, guidance: isGuidance),
           reason: isGuidance ? .terraGuidance : .terraVisual)
       }
     }
@@ -71,7 +71,7 @@ enum CodexModelRouting {
     }
     let effort =
       (isGuidance || isVisual) && matches.count == 1
-      ? matches.first.flatMap { preferredEffort($0.supportedEfforts) } : nil
+      ? matches.first.flatMap { preferredEffort($0.supportedEfforts, guidance: isGuidance) } : nil
     return .init(
       model: selected, effort: effort,
       reason: !isGuidance
@@ -79,8 +79,9 @@ enum CodexModelRouting {
         : (preference == .terra ? .terraUnavailableFallback : .configuredGuidance))
   }
 
-  private static func preferredEffort(_ supported: Set<String>) -> String? {
-    ["low", "minimal", "none"].first(where: supported.contains)
+  private static func preferredEffort(_ supported: Set<String>, guidance: Bool) -> String? {
+    let order = guidance ? ["none", "minimal", "low"] : ["low", "minimal", "none"]
+    return order.first(where: supported.contains)
   }
 
   private static func terraVersion(_ model: String) -> [Int]? {

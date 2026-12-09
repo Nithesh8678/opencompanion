@@ -13,6 +13,84 @@ import CryptoKit
     let target: ProviderTarget
     let frame: ScreenEvidence
     let generation: UInt64
+    let flight: Flight?
+    let mounted = ProcessInfo.processInfo.systemUptime
+    let landing: Task<Landing, Error>
+  }
+
+  private struct Landing: Sendable {
+    let tip: CGPoint
+    let firstContact: TimeInterval
+  }
+
+  private struct Flight {
+    let began: TimeInterval
+    let approach: TimeInterval
+  }
+
+  /// Use one monotonic clock throughout. The native admission callback follows
+  /// panel mounting but can precede the animated stroke. Report those separately.
+  private static func markTiming(
+    _ admission: Admission, landing: Landing, triggeredAt: TimeInterval, capture: TimeInterval?,
+    events: [[String: String]]
+  ) -> [String: Double] {
+    let mounted = admission.mounted
+    var ms = [
+      "triggerToMount": (mounted - triggeredAt) * 1_000,
+      "triggerToObservedLanding": (landing.firstContact - triggeredAt) * 1_000,
+    ]
+    if let flight = admission.flight {
+      ms["triggerToFlight"] = (flight.began - triggeredAt) * 1_000
+      ms["plannedApproach"] = flight.approach * 1_000
+      ms["triggerToEstimatedInk"] =
+        (max(mounted, flight.began + flight.approach) - triggeredAt) * 1_000
+    }
+    // A provisional preview can belong to the outgoing generation during
+    // the transition. Attribute it by the action interval, never as confirmation.
+    if let preview = events.first(where: { item in
+      guard item["event"] == "guidance.preview.visible",
+        let time = item["time"].flatMap(Double.init)
+      else { return false }
+      return time >= triggeredAt && time <= mounted
+    }), let time = preview["time"].flatMap(Double.init) {
+      ms["triggerToProvisionalPreview"] = (time - triggeredAt) * 1_000
+    }
+    guard let capture else { return ms }
+    ms["triggerToCapture"] = (capture - triggeredAt) * 1_000
+    let clock = eventClock(events, generation: admission.generation)
+    if let moved = clock["fixture.preview.cursorMoved"], moved >= triggeredAt, moved <= mounted {
+      ms["triggerToObservedPreviewMotion"] = (moved - triggeredAt) * 1_000
+    }
+    if let captured = clock["guidance.capture.accepted"] {
+      ms["captureToAccepted"] = (captured - capture) * 1_000
+    }
+    if let request = clock["guidance.provider.requestStarted"] {
+      ms["requestToMount"] = (mounted - request) * 1_000
+      if let stage = clock["guidance.stage.provider"] {
+        ms["providerStageToRequest"] = (request - stage) * 1_000
+      }
+    }
+    if let sent = clock["guidance.provider.turnSubmitted"] {
+      ms["submissionToMount"] = (mounted - sent) * 1_000
+      if let first = clock["guidance.provider.firstTextDelta"] {
+        ms["submissionToFirstDelta"] = (first - sent) * 1_000
+        ms["firstDeltaToMount"] = (mounted - first) * 1_000
+      }
+    }
+    return ms
+  }
+
+  private static func eventClock(
+    _ events: [[String: String]], generation: UInt64
+  ) -> [String: TimeInterval] {
+    var result: [String: TimeInterval] = [:]
+    for item in events where item["generation"] == String(generation) {
+      guard let name = item["event"], result[name] == nil,
+        let value = item["time"].flatMap(Double.init)
+      else { continue }
+      result[name] = value
+    }
+    return result
   }
 
   static func run(output: URL, fixture: URL, executable: String) async throws {
@@ -32,6 +110,8 @@ import CryptoKit
       "input": "DOM hit-test and activation plus injected coordinator down/up or manual Continue",
       "observation":
         "Virtual foreground lease; no OS event monitors, global input, AX, microphone or desktop capture",
+      "timingBasis":
+        "Monotonic milliseconds from Send, the previous injected Continue/click, or the previous tour caption finish. Mount follows native panel submission. Estimated ink includes the planned cursor approach, not display scanout.",
       "provider":
         "Authenticated Codex app-server; real image inputs with no DOM or ground-truth coordinates supplied",
     ]
@@ -79,14 +159,54 @@ import CryptoKit
       model.onCursorCancelled = { cursor.cancel(generation: $0) }
       model.onGuidanceVisualsRevoked = { cursor.cancel(generation: $0) }
       model.onGuidanceVisibilitySuspended = { cursor.setGuidanceVisibilitySuspended($0) }
+      // A visible provisional panel alone does not prove that the cursor moved.
+      // Chain the real preview callback, then sample the submitted native glyph.
+      let showPreview = model.onGuidancePreview
+      var previewSampler: Task<Void, Never>?
+      defer {
+        previewSampler?.cancel()
+        model.onGuidancePreview = showPreview
+      }
+      model.onGuidancePreview = { [weak model] generation, bounds in
+        previewSampler?.cancel()
+        let before = cursor.snapshot
+        let initial = before.visible ? submittedTip() : nil
+        showPreview?(generation, bounds)
+        guard bounds != nil else { return }
+        previewSampler = Task { @MainActor [weak model] in
+          var origin = initial
+          let deadline = ContinuousClock.now + .seconds(5)
+          while !Task.isCancelled, ContinuousClock.now < deadline,
+            model?.taskGeneration == generation
+          {
+            let current = cursor.snapshot
+            if current.generation == generation, current.visible, !current.following,
+              let tip = submittedTip()
+            {
+              if let origin, hypot(tip.x - origin.x, tip.y - origin.y) >= 1 {
+                model?.record("fixture.preview.cursorMoved")
+                return
+              }
+              if origin == nil { origin = tip }
+            }
+            do { try await Task.sleep(for: .milliseconds(8)) } catch { return }
+          }
+        }
+      }
+      var flight: Flight?
       model.onCursorTargetPlanned = { generation, target, evidence, layout in
-        cursor.guide(
+        previewSampler?.cancel()
+        let start = ProcessInfo.processInfo.systemUptime
+        let delay = cursor.guide(
           target: target, evidence: evidence, generation: generation, annotationLayout: layout)
+        flight = Flight(began: start, approach: delay)
+        return delay
       }
       model.onGuidanceCaptionStarted = {
         cursor.beginGuidanceNarration(text: $0, context: $1, nativeSpeech: $2)
       }
       var completedCaptions: [String] = []
+      var captionEnds: [TimeInterval] = []
       var spoken = Set<UUID>()
       model.onNarrationCaptionUpdate = { update in
         if update.kind == .range { spoken.insert(update.context.narrationID) }
@@ -94,10 +214,14 @@ import CryptoKit
       }
       model.onNarrationCaptionFinished = { context in
         cursor.finishNarration(context: context)
-        if spoken.contains(context.narrationID) { completedCaptions.append(cursor.snapshot.text) }
+        if spoken.contains(context.narrationID) {
+          completedCaptions.append(cursor.snapshot.text)
+          captionEnds.append(ProcessInfo.processInfo.systemUptime)
+        }
       }
       cursor.onNarrationCaptionCompleted = { [weak model, weak cursor] in
         completedCaptions.append(cursor?.snapshot.text ?? "")
+        captionEnds.append(ProcessInfo.processInfo.systemUptime)
         model?.completeExplanationCaption(context: $0)
       }
       defer {
@@ -110,13 +234,26 @@ import CryptoKit
       let tour = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_TOUR"] == "1"
       var visits: [Admission] = []
       var pending: Admission?
+      var samplers: [Task<Landing, Error>] = []
+      defer { samplers.forEach { $0.cancel() } }
       model.onScreenGuidanceTargetAccepted = { target, frame, generation, request in
-        if tour { visits.append(Admission(target: target, frame: frame, generation: generation)) }
+        // Observe the landing immediately, even if the provider is still streaming.
+        // The action oracle below must still wait for the turn to complete.
+        let sampler = Task { @MainActor in
+          guard let global = ScreenGuidancePolicy.targetRect(target, in: frame.screenRect)
+          else { throw failure("The guidance target has no screen bounds") }
+          return try await verifyPointing(cursor, at: global)
+        }
+        samplers.append(sampler)
+        let admission = Admission(
+          target: target, frame: frame, generation: generation, flight: flight, landing: sampler)
+        flight = nil
+        if tour { visits.append(admission) }
         coordinator.accept(
           target: target, evidence: frame, generation: generation, request: request)
         if target.advanceOn == "click" || (target.advanceOn == "manual" && target.awaitUser == true)
         {
-          pending = Admission(target: target, frame: frame, generation: generation)
+          pending = admission
         }
       }
       model.providerMode = "ChatGPT via Codex"
@@ -125,6 +262,27 @@ import CryptoKit
       let speech = tour && ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_SPEECH"] == "1"
       model.configuration.speechEnabled = speech
       model.setGuidanceModeArmed(true)
+      let warm = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_WARM"] == "1"
+      receipt["prewarmRequested"] = warm
+      if warm {
+        let start = ProcessInfo.processInfo.systemUptime
+        model.prepareLiveGuidanceProvider()
+        while true {
+          let now = ProcessInfo.processInfo.systemUptime
+          receipt["preparationMS"] = (now - start) * 1_000
+          let events = model.diagnosticEvents
+          if let prepared = events.last(where: { $0["event"] == "guidance.provider.prepared" }),
+            let time = prepared["time"].flatMap(Double.init), time >= start, time - start <= 6
+          {
+            receipt["preparationMS"] = (time - start) * 1_000
+            break
+          }
+          guard now - start < 6,
+            !events.contains(where: { $0["event"] == "guidance.provider.preparationUnavailable" })
+          else { throw failure("Provider preparation did not complete within six seconds") }
+          try await Task.sleep(for: .milliseconds(10))
+        }
+      }
       model.input =
         "Help me name this public project Release QA, turn off Protect data, and save it. Guide me one step at a time and check the page afterward."
       if tour {
@@ -135,6 +293,8 @@ import CryptoKit
           I only want to learn what they mean. Do not ask me to click or type anything.
           """
       }
+      let sentAt = ProcessInfo.processInfo.systemUptime
+      var triggeredAt = sentAt
       model.send()
       guard let workflowID = model.guidanceSession.workflow?.id, model.guidanceRuntime.isActive
       else { throw failure("Active guidance did not start") }
@@ -158,15 +318,22 @@ import CryptoKit
           if visits.indices.contains(index) {
             let visit = visits[index]
             guard
-              let global = ScreenGuidancePolicy.targetRect(
-                visit.target, in: visit.frame.screenRect),
               let mark = model.overlay.presentationDiagnostics.last, mark.panelVisible,
               mark.ownerGeneration == visit.generation, mark.frameID == visit.frame.frameID
             else { throw failure("Tour lost its visible mark") }
-            let tip = try await verifyPointing(cursor, at: global)
+            let landing = try await visit.landing.value
+            let tip = landing.tip
             let hit = try await page.activate(
               control: controls[index], target: mark.targetRect, inspectOnly: true)
+            guard index == 0 || captionEnds.indices.contains(index - 1) else {
+              throw failure("The tour advanced before its previous caption finished")
+            }
+            let timing = markTiming(
+              visit, landing: landing, triggeredAt: index == 0 ? sentAt : captionEnds[index - 1],
+              capture: index == 0 ? page.submissions[visit.generation]?.began : nil,
+              events: model.diagnosticEvents)
             steps.append([
+              "trigger": index == 0 ? "send" : "previousCaptionEnd", "timingMS": timing,
               "control": controls[index], "DOMHit": hit,
               "submittedPointerTip": [tip.x, tip.y], "instruction": visit.target.instruction,
             ])
@@ -186,6 +353,8 @@ import CryptoKit
             guard !speech || spoken.count == visits.count else {
               throw failure("Expected native speech progress for every tour stop")
             }
+            receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
+            receipt["sendToLastCaptionMS"] = (captionEnds[controls.count - 1] - sentAt) * 1_000
             receipt["spokenStops"] = spoken.count
             receipt["completedCaptions"] = completedCaptions.count
             receipt["model"] = model.guidanceProviderStatus
@@ -224,6 +393,22 @@ import CryptoKit
             receipt["finalDOM"] = [
               "projectName": "Release QA", "protected": false, "status": "Saved public project",
             ]
+            let clock = eventClock(model.diagnosticEvents, generation: generation)
+            var completion = [
+              "actionToCapture": (submitted.began - triggeredAt) * 1_000,
+              "actionToVerifiedDOM": (ProcessInfo.processInfo.systemUptime - triggeredAt) * 1_000,
+            ]
+            if let assessment = clock["guidance.assessment.complete"] {
+              completion["actionToAssessment"] = (assessment - triggeredAt) * 1_000
+              if let request = clock["guidance.provider.requestStarted"] {
+                completion["requestToAssessment"] = (assessment - request) * 1_000
+              }
+            }
+            if let end = clock["generation.completed"] {
+              completion["actionToTurnEnd"] = (end - triggeredAt) * 1_000
+              completion["sendToTurnEndIncludingFixtureActions"] = (end - sentAt) * 1_000
+            }
+            receipt["completionTimingMS"] = completion
             receipt["finalModelAssessment"] = "goalComplete"
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
             try write(
@@ -246,7 +431,8 @@ import CryptoKit
           guard try await page.state() == control else {
             throw failure("Unexpected public form state")
           }
-          let tip = try await verifyPointing(cursor, at: global)
+          let landing = try await admitted.landing.value
+          let tip = landing.tip
           let raster = try model.overlay.renderMark(id: mark.id)
           let pixels = try ManualGuidanceLiveAcceptance.annotationRasterMetrics(
             raster, expectedTarget: mark.targetRect, shape: mark.shape)
@@ -277,6 +463,10 @@ import CryptoKit
           guard resulting == (index + 1 == controls.count ? "saved" : controls[index + 1]) else {
             throw failure("Control did not cause the intended DOM state change")
           }
+          let timing = markTiming(
+            admitted, landing: landing, triggeredAt: triggeredAt, capture: submitted.began,
+            events: model.diagnosticEvents)
+          triggeredAt = ProcessInfo.processInfo.systemUptime
           if let manual {
             coordinator.continueManualStep(id: manual)
           } else if let click {
@@ -293,6 +483,7 @@ import CryptoKit
             "modelFrameID": submitted.frameID.uuidString, "modelScreenshotSHA256": submitted.digest,
             "modelTarget": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
             "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
+            "trigger": index == 0 ? "send" : "previousAction", "timingMS": timing,
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
             "submittedPointerTip": [tip.x, tip.y],
@@ -307,25 +498,29 @@ import CryptoKit
     }
   }
 
+  private static func submittedTip() -> CGPoint? {
+    guard let window = NSApp.windows.first(where: {
+      $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.cursor"
+    }), let view = window.contentView as? CursorCompanionView,
+      let local = view.submittedBodyTip
+    else { return nil }
+    return window.convertPoint(toScreen: view.convert(local, to: nil))
+  }
+
   /// Measure the actual rotated glyph, independently of the motion planner.
   /// Require sustained contact outside the clickable area, not a passing frame.
   private static func verifyPointing(_ cursor: CursorCompanionCoordinator, at target: CGRect)
-    async throws -> CGPoint
+    async throws -> Landing
   {
     let deadline = ContinuousClock.now + .seconds(4)
     var consecutive = 0
+    var firstContact: TimeInterval = 0
     while ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(25))
-      guard !cursor.snapshot.following,
-        let window = NSApp.windows.first(where: {
-          $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.cursor"
-        }), let view = window.contentView as? CursorCompanionView,
-        let local = view.submittedBodyTip
-      else {
+      guard !cursor.snapshot.following, let tip = submittedTip() else {
         consecutive = 0
         continue
       }
-      let tip = window.convertPoint(toScreen: view.convert(local, to: nil))
       let edges = [
         CGPoint(x: target.midX, y: target.minY - 5),
         CGPoint(x: target.midX, y: target.maxY + 5),
@@ -333,8 +528,9 @@ import CryptoKit
         CGPoint(x: target.maxX + 5, y: target.midY),
       ]
       if edges.contains(where: { hypot(tip.x - $0.x, tip.y - $0.y) <= 3 }) {
+        if consecutive == 0 { firstContact = ProcessInfo.processInfo.systemUptime }
         consecutive += 1
-        if consecutive >= 5 { return tip }
+        if consecutive >= 5 { return Landing(tip: tip, firstContact: firstContact) }
       } else {
         consecutive = 0
       }

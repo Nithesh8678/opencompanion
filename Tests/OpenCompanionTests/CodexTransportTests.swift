@@ -227,8 +227,9 @@ import UniformTypeIdentifiers
   }
 
   @Test(arguments: [
-    EffortFixture(supported: ["medium", "none", "minimal", "low"], expected: "low"),
-    EffortFixture(supported: ["medium", "minimal", "none"], expected: "minimal"),
+    EffortFixture(supported: ["medium", "none", "minimal", "low"], expected: "none"),
+    EffortFixture(supported: ["minimal", "low"], expected: "minimal"),
+    EffortFixture(supported: ["medium", "minimal", "none"], expected: "none"),
     EffortFixture(supported: ["none", "medium"], expected: "none"),
     EffortFixture(supported: ["medium", "high"], expected: nil),
     EffortFixture(supported: nil, expected: nil),

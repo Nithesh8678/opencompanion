@@ -148,8 +148,8 @@ guard. The authored-image checks had not exercised that real path.
 
 Guidance now uses a concise target-only protocol, the current goal and preceding
 step rather than unrelated chat history, and a supported per-turn lower effort
-advertised by the selected Codex model. The adapter prefers low, then minimal,
-then none only when advertised; otherwise it omits the override. It preserves
+advertised by the selected Codex model. The adapter prefers none, then minimal,
+then low when advertised. Otherwise it omits the override. It preserves
 the selected model, account and global configuration. The protocol is documented
 in the official [Codex app-server reference](https://learn.chatgpt.com/docs/app-server).
 

@@ -214,7 +214,8 @@ enum ScreenGuidancePolicy {
       NSWorkspace.shared.frontmostApplication?.processIdentifier
     },
     settle: @escaping @MainActor () async throws -> Void = {
-      try await Task.sleep(for: .milliseconds(300))
+      // Allow several compositor frames. The live observer rechecks later changes.
+      try await Task.sleep(for: .milliseconds(90))
     },
     windowVisibility: @escaping @MainActor (ScreenEvidence, CGRect) -> Bool = { evidence, rect in
       GuidanceSelectedWindowCheck.permits(evidence: evidence, targetRect: rect)

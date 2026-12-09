@@ -8,7 +8,8 @@ struct NotchSpring: Sendable {
   var target: Double
   let frequency: Double
 
-  init(_ value: Double, frequency: Double = 24) {
+  init(_ value: Double, frequency: Double = 24, velocity: Double = 0) {
+    self.velocity = velocity
     self.value = value
     target = value
     self.frequency = frequency

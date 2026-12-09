@@ -167,6 +167,40 @@ enum ScreenTargetFreshness {
     return next
   }
 
+  /// A hint needs visible change at the last step, a stable surrounding scene
+  /// and an unchanged destination. Return geometry only, never a reusable ID.
+  static func previewDestination(
+    previous: ProviderTarget, proposed: ProviderTarget,
+    original: ScreenEvidence, refreshed: ScreenEvidence
+  ) throws -> CGRect? {
+    guard refreshed.capturedAt > original.capturedAt,
+      refreshed.capturedWindowBounds == original.capturedWindowBounds,
+      let prior = ScreenGuidancePolicy.targetRect(previous, in: original.screenRect),
+      let next = ScreenGuidancePolicy.targetRect(proposed, in: original.screenRect),
+      !prior.intersects(next)
+    else { return nil }
+    if proposed.candidateID != nil {
+      _ = try stableAccessibilityTarget(target: proposed, original: original, refreshed: refreshed)
+    }
+    _ = try check(target: proposed, original: original, refreshed: refreshed)
+    let before = try decode(original)
+    let after = try decode(refreshed)
+    func crop(_ target: ProviderTarget, _ image: CGImage) throws -> CGImage {
+      let box = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
+        .applying(CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height)))
+      guard let region = image.cropping(to: box.integral) else { throw failure() }
+      return region
+    }
+    guard try !similarImages(crop(previous, before), crop(previous, after),
+      width: 96, height: 96, maximumChangedFraction: 0.003)
+    else { return nil }
+    // Avoid pointing into an unchanged patch of empty background.
+    let samples = try grayscale(crop(proposed, after), width: 64, height: 64)
+    guard let lo = samples.min(), let hi = samples.max(), Int(hi) - Int(lo) >= 24
+    else { return nil }
+    return next
+  }
+
   private static func check(
     target: ProviderTarget, original: ScreenEvidence, refreshed: ScreenEvidence,
     requiresFullScene: Bool = true

@@ -224,7 +224,7 @@ struct ProviderInstructionSelectionTests {
     let examples = try prompt.split(separator: "\n").filter { $0.hasPrefix("{") }.map {
       try JSONDecoder().decode(ProviderUnit.self, from: Data($0.utf8))
     }
-    #expect(examples.map(\.type) == ["target", "target", "guidanceStatus", "text"])
+    #expect(examples.map(\.type) == ["target", "target", "lookahead", "guidanceStatus", "text"])
     let click = try #require(examples.first?.target)
     let manual = try #require(examples.dropFirst().first?.target)
     #expect(click.candidateID != nil && click.advanceOn == "click")

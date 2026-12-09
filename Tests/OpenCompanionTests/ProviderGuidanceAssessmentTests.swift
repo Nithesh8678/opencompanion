@@ -75,7 +75,8 @@ struct ProviderGuidanceAssessmentTests {
     #expect(guidance.contains("Name the visible proof"))
     #expect(guidance.contains("Never mix a tour and an action"))
     #expect(guidance.contains("Replan from the actual page"))
-    #expect(guidance.contains(#""awaitUser":true"#))
+    #expect(guidance.contains(#""target":["continue""#))
+    #expect(guidance.contains(#""type":"lookahead""#))
     #expect(guidance.contains("emit its target FIRST, before any text or assessment"))
     let conversation = ReasoningProvider.baseInstructions(
       for: .resolve(

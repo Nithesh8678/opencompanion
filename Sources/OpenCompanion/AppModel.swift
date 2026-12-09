@@ -777,6 +777,9 @@ struct ResponseInputPlan: Sendable {
     let turnProviderMode = providerMode
     let turnCodexPath = codexPath
     let turnCodexModel = codexModel
+    // Voice can prepare on key-down. A typed guide can overlap the same
+    // account/catalog handshake with capture, before any image is submitted.
+    if liveTurn { prepareLiveGuidanceProvider() }
     turn = Task { [weak self] in
       guard let self else { return }
       do {
@@ -1554,9 +1557,10 @@ struct ResponseInputPlan: Sendable {
   }
 
   private func prepareLiveGuidanceProvider() {
-    guard providerMode == "ChatGPT via Codex", guidanceWarmTask == nil else { return }
+    guard providerMode == "ChatGPT via Codex", responseStream == nil, guidanceWarmTask == nil
+    else { return }
     let id = guidanceRuntime.id ?? preparedGuidanceID ?? UUID()
-    preparedGuidanceID = id
+    if guidanceRuntime.id == nil { preparedGuidanceID = id }
     let executable = codexPath
     let model = codexModel
     let preference = guidanceModelPreference
@@ -1565,8 +1569,12 @@ struct ResponseInputPlan: Sendable {
       do {
         try await self.warmGuidanceProvider.prepareGuidanceSession(
           executable: executable, model: model, guidanceModel: preference, sessionID: id)
+        guard !Task.isCancelled else { return }
         self.record("guidance.provider.prepared")
-      } catch { self.record("guidance.provider.preparationUnavailable") }
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.record("guidance.provider.preparationUnavailable")
+      }
     }
   }
 

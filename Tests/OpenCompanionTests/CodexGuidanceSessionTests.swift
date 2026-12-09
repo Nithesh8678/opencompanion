@@ -7,6 +7,37 @@ import Testing
 /// Real local subprocesses, authored protocol only. No managed account, model,
 /// capture, application activation, or external input is used by these tests.
 @Suite(.serialized) struct CodexGuidanceSessionTests {
+  @MainActor @Test func typedGuidePreparesDuringCaptureAndStopWithholdsTheTurn() async throws {
+    let fixture = try GuidanceProcessFixture(mode: "normal")
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    var capturing = false
+    let model = AppModel(
+      acceptanceMode: true, observeGuidanceSceneChanges: false,
+      guidanceForegroundPID: { 73 }, screenGuidanceEnabled: { true },
+      automaticGuidanceCapture: { _, _, _, _ in
+        capturing = true
+        try await Task.sleep(for: .seconds(30))
+        throw CancellationError()
+      })
+    defer { model.stop() }
+    model.providerMode = "ChatGPT via Codex"
+    model.codexPath = fixture.executable.path
+    model.codexModel = "fixture-default"
+    model.setGuidanceModeArmed(true)
+    model.input = "Guide me through this public form"
+    model.send()
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !capturing || !model.diagnosticEvents.contains(where: { $0["event"] == "guidance.provider.prepared" }) {
+      try #require(ContinuousClock.now < deadline)
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    model.stop()
+    let requests = try fixture.requests()
+    #expect(fixture.count("model/list", in: requests) == 1)
+    #expect(fixture.count("thread/start", in: requests) == 0)
+    #expect(fixture.count("turn/start", in: requests) == 0)
+  }
+
   @Test func sequentialGuidanceReusesConnectionButNeverThreadOrTurnState() async throws {
     try await withFixture { fixture, provider in
       let id = UUID()

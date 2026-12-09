@@ -244,8 +244,9 @@ actor CodexProvider {
       let developerInstructions: String
       switch outputMode {
       case .ndjson:
-        instructions = ReasoningProvider.baseInstructions(
-          for: requestPolicy, sceneStart: sceneStart)
+        instructions = sceneStart == .introductionFirst
+          ? ReasoningProvider.productionInstructions(for: requestPolicy)
+          : ReasoningProvider.baseInstructions(for: requestPolicy, sceneStart: sceneStart)
         developerInstructions =
           "Emit only the permitted NDJSON assistant units for the current response policy. No tools are authorized for this thread."
       case .structuredScene, .structuredUnifiedScene:

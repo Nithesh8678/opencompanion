@@ -91,6 +91,7 @@ struct ProviderUnit: Decodable, Sendable {
   var focusID: String? = nil
   var guidance: ProviderGuidanceAssessment? = nil
   var nextSteps: FollowUpQuestions? = nil
+  var parts: [IllustrationPart]? = nil
 }
 struct ProviderPixelBounds: Decodable, Sendable, Equatable {
   let x: Double
@@ -205,7 +206,7 @@ actor ReasoningProvider {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     var history: [[String: Any]] = [
       [
-        "role": "system", "content": Self.baseInstructions(for: requestPolicy),
+        "role": "system", "content": Self.productionInstructions(for: requestPolicy),
       ]
     ]
     if requestPolicy.includesExistingNotebook, let scene,
@@ -309,6 +310,17 @@ actor ReasoningProvider {
     }
     return "Live request succeeded for \(configuration.model): \(text.prefix(100))"
   }
+  static func productionInstructions(for policy: ResponsePolicy) -> String {
+    guard policy.route == .notebook, !policy.includesExistingNotebook,
+      policy.requiredVisual != .diagram2D else { return baseInstructions(for: policy) }
+    let choice = policy.requiredVisual == .spatial3D
+      ? "Use the 3D parts format below for this requested model."
+      : "For physical or spatial explanations prefer the 3D parts format. For a flat diagram use the separate nodes format below. Choose one format for the whole lesson. If the user explicitly asks for a visual, draw it. For a simple verbal answer without a visual use only text units."
+    let flat = policy.requiredVisual == nil ? "\nAlternative flat format only. " + diagramInstructions : ""
+    return [notebookIdentity, policy.instructions, choice, teachingSequence,
+      IllustrationCompiler.instructions + flat].joined(separator: "\n")
+  }
+
   static func baseInstructions(
     for policy: ResponsePolicy, sceneStart: CodexSceneStartMode = .introductionFirst
   ) -> String {
@@ -369,7 +381,7 @@ actor ReasoningProvider {
     """
 
   private static let diagramComposition = """
-    Compose the final 2D layout before emitting the first mark. Reserve a 36-point margin on the 900 by 560 canvas. Give the main subject most of the space. Use a clear reading direction, consistent scale and generous gaps for arrows. For physical subjects draw characteristic silhouettes with filled paths and contrasting internal details. Reserve generic boxes for abstract steps. Use short high-contrast labels around 26–32 points, sized to fit, clear of outlines and connectors. Keep positions stable as the diagram grows.
+    Compose the final 2D layout before emitting the first mark. Reserve a 36-point margin on the 900 by 560 canvas. Give the main subject most of the space. Use a clear reading direction, consistent scale and generous gaps for arrows. For physical subjects draw characteristic silhouettes with filled paths and contrasting internal details. Reserve generic boxes for abstract steps. Put the exact spoken label in accessibilityLabel on the corresponding physical shape so the pointer can track it. Use short high-contrast labels around 26–32 points, sized to fit, clear of outlines and connectors. Keep positions stable as the diagram grows.
     """
 
   private static let pointingDirections = """
@@ -452,6 +464,7 @@ actor ReasoningProvider {
 
   private static let spatialInstructions =
     spatialVisualQualityGuidelines + "\n" + """
+      Curved or tapered rods can use geometry {"type":"sweep","path":[{"x":0,"y":0,"z":0,"radius":0.1},{"x":1,"y":1,"z":0,"radius":0.04}],"segments":12} with 2–16 distinct successive knots and positive radii.
       For requested 3D explanations, use typed spatial3D nodes, not a flat diagram pretending to be 3D. The host renders native geometry over the desktop; it owns the camera, projection, materials, reveal and cancellation. Do not draw an enclosing card, page, title bar, border or background rectangle. Ordinary 2D diagrams still use the canvas protocol above. Start with one brief text unit, then immediately emit a small first scene unit containing an assembly group and ONE physical part (at most two meshes). Do not put the finished object or all parts in that first unit. Add one coherent feature per subsequent scene unit, with up to eight related NEW physical meshes when repeated anatomy needs them, concise narration in each scene's narration field and short anchored labels. A multipart lesson must grow across at least three scene units. Avoid delaying the first useful geometry for a large plan or JSON object. Keep every referenced parent/label target in the same or an earlier scene unit. A unit must remain a valid standalone transaction. For a new scene response with no supplied document, omit baseDocumentRevision on progressive units; the host owns revision increments. For an existing document edit, use its supplied current revision and advance once per scene unit. Use stable IDs for all later edits. Keep one stable overall lesson title unless the user requests a rename; omit unchanged optional title fields, or use null when a structured schema requires the field. Never retitle the lesson for each part. Never output renderer code, textures, URLs or screenshot coordinates for 3D parts.
       \(spatialCoordinates)
       For typed 3D nodes include id,kind,spatial3D plus the needed text/material/label properties. Omit unused 2D canvas coordinates. Omit only a whole optional identity vector or transform, never individual components.

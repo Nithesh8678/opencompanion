@@ -876,12 +876,7 @@ struct ResponseInputPlan: Sendable {
         let reasoningInput = ReasoningTurnInput(
           messages: providerHistory, context: turnContext, image: turnImage, scene: activeScene,
           responsePolicy: turnPolicy)
-        if let lesson = IllustratedLesson.match(
-          history: providerHistory, policy: turnPolicy, context: turnContext, hasImage: turnImage != nil)
-        {
-          self.record("explanation.localIllustration")
-          try await lesson.stream(handler)
-        } else if let responseStream = self.responseStream {
+        if let responseStream = self.responseStream {
           try await responseStream(reasoningInput, handler, preview)
         } else if turnProviderMode == "ChatGPT via Codex" {
           let adapter = liveTurn ? self.warmGuidanceProvider : CodexProvider()

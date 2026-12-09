@@ -153,7 +153,12 @@ import Testing
 
   @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_MOUNTED_LESSON"] == "1"))
   func everyIllustratedStageProjectsOntoItsOwnVisibleMesh() async throws {
-    let stages = try MonarchLesson.stages()
+    var document = SceneDocument()
+    let stages = try (0..<4).map { index in
+      let step = TeachingFixture.step(index)
+      document = try ProviderSceneBoundary.applying(step, to: document, baseRevision: document.revision)
+      return (document: document, focusID: try #require(step.focusID))
+    }
     let first = try #require(stages.first)
     let fixture = try Mounted(first.document)
     defer { fixture.close() }

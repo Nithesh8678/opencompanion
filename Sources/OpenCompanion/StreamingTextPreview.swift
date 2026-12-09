@@ -100,7 +100,7 @@ struct ProviderTextStreamDecoder: Sendable {
     guard !value.isEmpty else { return nil }
     let unit: ProviderUnit
     do {
-      unit = try JSONDecoder().decode(ProviderUnit.self, from: Data(value.utf8))
+      unit = try IllustrationCompiler.expand(JSONDecoder().decode(ProviderUnit.self, from: Data(value.utf8)))
     } catch {
       try Task.checkCancellation()
       if allowSceneBraceRecovery,

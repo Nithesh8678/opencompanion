@@ -6,29 +6,12 @@ import Testing
 @testable import OpenCompanion
 
 @Suite struct IllustratedLessonTests {
-  private func lesson(_ text: String, after previous: String? = nil, context: String = "")
-    -> IllustratedLesson?
-  {
-    let policy = ResponsePolicy.resolve(
-      text: text, screenGuidanceEnabled: true, hasPreviousTopic: previous != nil)
-    let history = [previous, text].compactMap { $0 }.map { ChatLine(role: "user", text: $0) }
-    return IllustratedLesson.match(
-      history: history, policy: policy, context: context, hasImage: false)
-  }
-
-  @Test func usesTheIllustrationOnlyForACompatibleOverview() {
-    #expect(lesson("Generate a butterfly lifecycle") == .monarch)
-    #expect(lesson("Explain the life cycle of a butterfly") == .monarch)
-    #expect(lesson("Show me the lifecycle of a butterfly visually in 3D") == .monarch)
-    #expect(lesson("Now in three D please", after: "Explain the butterfly life cycle") == .monarch)
-    #expect(lesson("Now in three D please", after: "Explain a water wheel") == nil)
-    #expect(lesson("Create a 2D diagram of the butterfly lifecycle") == nil)
-    #expect(lesson("Generate an image of the butterfly life cycle") == nil)
-    #expect(lesson("Generate a butterfly lifecycle in Spanish") == nil)
-    #expect(lesson("Generate a butterfly lifecycle", context: "Use these notes") == nil)
-    #expect(lesson("Show the butterfly lifecycle, text only") == nil)
-    #expect(lesson("Show the swallowtail butterfly lifecycle in 3D") == nil)
-    #expect(lesson("How do I create a butterfly lifecycle in this app?") == nil)
+  // A deliberately unrelated provider payload proves the prompt cannot select local artwork.
+  @MainActor private static let stream: ReasoningTurnStream = { input, emit, _ in
+    #expect(input.messages.last?.text.lowercased().contains("butterfly") == true)
+    for index in 0..<4 {
+      try await emit(TeachingFixture.step(index))
+    }
   }
 
   /// A real app-owned tray and the production caption clock. No screen capture,
@@ -41,7 +24,7 @@ import Testing
     let screen = try #require(NSScreen.main)
     let model = AppModel(
       acceptanceMode: true, guidanceForegroundPID: { 42 },
-      responseStream: { _, _, _ in Issue.record("Unexpected model request") })
+      responseStream: Self.stream)
     model.configuration.speechEnabled = false
     let overlay = ExplanationOverlay(model: model, observeOrbitInput: false) { model.stop() }
     let cursor = CursorCompanionCoordinator(
@@ -95,13 +78,13 @@ import Testing
     }
     #expect(model.error == nil && !model.busy && !model.presentingExplanation)
     #expect(
-      visited == ["monarch-egg", "monarch-larva", "monarch-pupa", "monarch-adult", "monarch-egg"])
+      visited == ["part0", "part1", "part2", "part3"])
   }
 
   @MainActor @Test func actualTurnTeachesFourStagesInOrderAndSavesReplay() async throws {
     let model = AppModel(
       acceptanceMode: true, screenGuidanceEnabled: { true },
-      responseStream: { _, _, _ in Issue.record("A standard illustration should work offline") })
+      responseStream: Self.stream)
     defer { model.stop() }
     model.configuration.speechEnabled = false
     model.setGuidanceModeArmed(true)
@@ -110,7 +93,7 @@ import Testing
     var visits: [String] = []
     let start = ContinuousClock.now
     model.onExplanationPresentationChanged = { [weak model] frame in
-      if frames.isEmpty { print("First local scene admitted after \(start.duration(to: .now))") }
+      if frames.isEmpty { print("First fixture scene admitted after \(start.duration(to: .now))") }
       frames.append(frame)
       model?.acknowledgeExplanationRenderSubmitted(frame)
     }
@@ -140,5 +123,21 @@ import Testing
     #expect(Set(frames.compactMap(\.focusID)).count == 4)
     #expect(!model.presentingExplanation)
     #expect(model.scene == frames.last?.document)
+  }
+}
+
+enum TeachingFixture {
+  static func step(_ index: Int) -> ProviderUnit {
+    let id = "part" + String(index)
+    let x = Double(index % 2) * 2 - 1
+    let y = 1 - Double(index / 2) * 2
+    let node = SceneNode(
+      id: id, kind: .mesh, fill: "#5AC1D6",
+      spatial3D: .init(
+        transform: .init(position: .init(x: x, y: y, z: 0)),
+        geometry: .sphere(radius: 0.42)))
+    return ProviderUnit(
+      type: "scene", title: "Provider test", nodes: [node],
+      narration: "Look at this newly added part of the arrangement.", focusID: id)
   }
 }

@@ -95,6 +95,7 @@ private final class ResidentCompanionPanel: NSPanel {
   private let presentation = ShellPresentation()
   private let panel: ResidentCompanionPanel
   private let motion = ShellFrameMotion()
+  private var wasCompactIsland = false
   private let nextStepPanel = NotchFollowUpPanel()
   private var activity = NotchActivityState()
   private var surfaceHost: ShellSurfaceHost?
@@ -802,8 +803,11 @@ private final class ResidentCompanionPanel: NSPanel {
       attached: presentation.hasCutout)
     surfaceHost?.updateActivity(
       phase: surface == .activity ? activity.phase : .idle, level: model.microphoneLevel)
+    let compactIsland = presentation.hasCutout && surface.isCompact
+    let animateIsland = wasCompactIsland && compactIsland
+    wasCompactIsland = compactIsland
     if animate {
-      motion.move(panel, to: frame) { [weak self] in
+      motion.move(panel, to: frame, compactIsland: animateIsland) { [weak self] in
         guard let self, self.presentation.paintingClosingPage else { return }
         self.presentation.paintingClosingPage = false
         self.surfaceHost?.finishClosingPage()
@@ -997,7 +1001,14 @@ private final class ResidentCompanionPanel: NSPanel {
       retargetsWhileMoving: retargets)
   }
 
-  func move(_ window: NSWindow, to frame: CGRect, onArrival: @escaping () -> Void) {
+  private var compactIsland = false
+
+  func move(
+    _ window: NSWindow, to frame: CGRect, compactIsland: Bool, onArrival: @escaping () -> Void
+  ) {
+    // An interrupted dashboard fold keeps its original curve until its
+    // vertical movement has finished. Never bounce across the screen edge.
+    self.compactIsland = compactIsland && (link == nil || (height.isSettled && y.isSettled))
     if link != nil { retargets += 1 }
     if self.window !== window || link == nil {
       let current = window.frame
@@ -1032,9 +1043,9 @@ private final class ResidentCompanionPanel: NSPanel {
     let delta = max(0, now - lastTick)
     if intervals.count < 2_400 { intervals.append(delta) }
     lastTick = now
-    x.advance(by: delta)
+    x.advance(by: delta, compactIsland: compactIsland)
     y.advance(by: delta)
-    width.advance(by: delta)
+    width.advance(by: delta, compactIsland: compactIsland)
     height.advance(by: delta)
     let settled = x.isSettled && y.isSettled && width.isSettled && height.isSettled
     window.setFrame(

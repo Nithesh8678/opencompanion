@@ -1,7 +1,5 @@
 import CoreGraphics
 import Foundation
-import ImageIO
-import Vision
 
 /// A local first step for explicit text entry. The caller must still check
 /// ownership and screen freshness on release. Never type or submit anything.
@@ -14,57 +12,26 @@ struct VisibleFormIndex: Sendable {
   let fields: [Field]
 
   static func build(_ frame: ScreenEvidence) async -> Self {
-    guard !Task.isCancelled else { return Self(fields: []) }
-    let work = Task.detached(priority: .userInitiated) { scan(frame) }
-    return await withTaskCancellationHandler {
-      let result = await work.value
-      return Task.isCancelled ? Self(fields: []) : result
-    } onCancel: {
-      work.cancel()
-    }
-  }
-
-  private static func scan(_ frame: ScreenEvidence) -> Self {
-    let empty = Self(fields: [])
-    guard !Task.isCancelled,
-      let size = try? ScreenImageGeometry.trustedEncodedPixelSize(frame.image),
-      size.width == CGFloat(frame.imageWidth), size.height == CGFloat(frame.imageHeight),
-      max(size.width, size.height) <= 4096,
-      let source = CGImageSourceCreateWithData(frame.image as CFData, nil),
-      let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-      let pixels = FieldPixels(image)
-    else { return empty }
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = false
-    request.minimumTextHeight = 0.009
-    do { try VNImageRequestHandler(cgImage: image).perform([request]) }
-    catch { return empty }
-    guard let lines = request.results, lines.count <= 256 else { return empty }
+    guard !Task.isCancelled, let index = await GuidanceNavigationVerifier.index(frame),
+      let image = GuidanceNavigationVerifier.image(frame), let pixels = FieldPixels(image)
+    else { return Self(fields: []) }
+    let size = CGSize(width: frame.imageWidth, height: frame.imageHeight)
+    let lines = index.lines
     var seen = Set<String>()
     var repeated = Set<String>()
     var fields: [Field] = []
     for line in lines {
-      guard !Task.isCancelled else { return empty }
-      guard let match = line.topCandidates(1).first else { continue }
-      let label = match.string.trimmingCharacters(in: CharacterSet(charactersIn: " :*"))
+      guard !Task.isCancelled else { return Self(fields: []) }
+      let label = line.text.trimmingCharacters(in: CharacterSet(charactersIn: " :*"))
       let key = label.lowercased()
       if !seen.insert(key).inserted { repeated.insert(key) }
-      guard match.confidence >= 0.85, (2...48).contains(label.count),
+      guard line.confident, (2...48).contains(label.count),
         key.range(of: #"^[a-z][a-z0-9 ]+$"#, options: .regularExpression) != nil
       else { continue }
-      let box = line.boundingBox
-      let heading = CGRect(
-        x: box.minX * size.width, y: (1 - box.maxY) * size.height,
-        width: box.width * size.width, height: box.height * size.height)
-      guard let field = pixels.blankField(below: heading) else { continue }
+      guard let field = pixels.blankField(below: line.box),
+        !lines.contains(where: { $0.box.intersects(field) }) else { continue }
       let normalized = field.applying(
         CGAffineTransform(scaleX: 1 / size.width, y: 1 / size.height))
-      // Reject even low-confidence text or a faint placeholder in the box.
-      let visionBox = CGRect(
-        x: normalized.minX, y: 1 - normalized.maxY, width: normalized.width,
-        height: normalized.height)
-      guard !lines.contains(where: { $0.boundingBox.intersects(visionBox) }) else { continue }
       fields.append(Field(label: label, bounds: normalized))
     }
     return Self(fields: fields.filter { !repeated.contains($0.label.lowercased()) })

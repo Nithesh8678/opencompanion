@@ -246,7 +246,6 @@ struct ResponseInputPlan: Sendable {
   private var earlyAttempts = 0
   private var activeEarly: EarlyVoiceGuidance?
   private var indexTask: Task<Void, Never>?
-  private var heldTextTask: Task<Void, Never>?
   private var heldText: GuidanceNavigationText?
   private var heldIndex: (ScreenEvidence, VisibleFormIndex)?
   private var voiceMode: VoiceInputMode?
@@ -4502,8 +4501,6 @@ extension AppModel {
     indexTask?.cancel()
     indexTask = nil
     heldIndex = nil
-    heldTextTask?.cancel()
-    heldTextTask = nil
     heldText = nil
     earlyFrame?.cancel()
     earlyFrame = nil
@@ -4558,17 +4555,16 @@ extension AppModel {
       earlyFrame = snapshot
       // This private text index carries no action permission. Reuse it only
       // for byte-identical fresh pixels, with fresh native control metadata.
-      heldTextTask = Task { [weak self] in
+      indexTask = Task { [weak self] in
         guard let frame = try? await snapshot.value, !Task.isCancelled,
           let text = await GuidanceNavigationVerifier.read(
             frame.image, width: frame.imageWidth, height: frame.imageHeight),
           !Task.isCancelled, self?.voiceSessionID == id else { return }
         self?.heldText = text
         self?.record("guidance.hold.textReady")
-      }
-      indexTask = Task { [weak self] in
-        guard let frame = try? await snapshot.value, !Task.isCancelled else { return }
-        let index = await VisibleFormIndex.build(frame)
+        var indexed = frame
+        indexed.navigationText = text
+        let index = await VisibleFormIndex.build(indexed)
         guard !Task.isCancelled, self?.voiceSessionID == id else { return }
         self?.heldIndex = (frame, index)
         self?.record("guidance.index.ready")

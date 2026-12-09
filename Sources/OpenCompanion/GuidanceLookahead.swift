@@ -5,6 +5,7 @@ struct GuidanceLookahead: Sendable {
   let source: ScreenEvidence
   let previous: ProviderTarget
   let proposed: ProviderTarget
+  var plan: GuidanceLocalPlan? = nil
 
   func destination(in frame: ScreenEvidence) async -> CGRect? {
     let work = Task.detached(priority: .userInitiated) {

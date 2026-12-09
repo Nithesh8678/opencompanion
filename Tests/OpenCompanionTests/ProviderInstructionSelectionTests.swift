@@ -225,6 +225,9 @@ struct ProviderInstructionSelectionTests {
       try JSONDecoder().decode(ProviderUnit.self, from: Data($0.utf8))
     }
     #expect(examples.map(\.type) == ["target", "target", "lookahead", "guidanceStatus", "text"])
+    let plan = try #require(examples.first(where: { $0.type == "lookahead" })?.plan)
+    #expect(plan.map(\.condition) == [.text("Spring"), .checked(false)])
+    #expect(plan.first?.target.pixelBounds != nil && plan.last?.target.candidateID != nil)
     let click = try #require(examples.first?.target)
     let manual = try #require(examples.dropFirst().first?.target)
     #expect(click.candidateID != nil && click.advanceOn == "click")

@@ -84,6 +84,50 @@ struct ProviderTargetGroundingTests {
     #expect(hint.type == "lookahead" && hint.target?.candidateID == "C2" && hint.text == nil)
   }
 
+  @Test func conditionalPlanPreservesExactValuesAndOrderedStepsWithoutArmingActions() async throws {
+    var stream = ProviderTextStreamDecoder()
+    let received = Received()
+    let line = #"""
+      {"type":"lookahead","text":"ignore","plan":[["Café  No. 2",["click","C2","Alerts","Enable alerts."]],[true,["continue",[5,7,120,32],"Tag","Type the tag."]],["false",["click","C4","Apply","Apply changes."]]]}
+      """#
+    for character in line + "\n" {
+      try await stream.append(String(character), onUnit: { await received.append($0) })
+    }
+    let units = await received.units
+    #expect(stream.acceptedUnits == 0)
+    try #require(units.count == 1)
+    #expect(units[0].target == nil && units[0].text == nil)
+    let plan = try #require(units[0].plan)
+    #expect(plan.map(\.condition) == [.text("Café  No. 2"), .checked(true), .text("false")])
+    #expect(plan.map { $0.target.advanceOn } == ["click", "manual", "click"])
+    #expect(plan[1].target.awaitUser == true)
+    #expect(plan[1].target.pixelBounds == .init(x: 5, y: 7, width: 120, height: 32))
+  }
+
+  @Test func malformedPlansDropAtomicallyAndPreserveTheCurrentAction() async throws {
+    var stream = ProviderTextStreamDecoder()
+    let received = Received()
+    let click = #"["click","C2","Start","Click Start."]"#
+    let valid = "[false,\(click)]"
+    let oversized = String(repeating: "a", count: 129)
+    let plans = [
+      "[]", "[\(valid),[null,\(click)]]", "[[0,\(click)]]", "[[true,\(click),1]]",
+      #"[[true,["explain","C2","Start","Start here."]]]"#,
+      #"[[true,{"candidateID":"C2","instruction":"Start","advanceOn":"click"}]]"#,
+      "[[\" \",\(click)]]", "[[\"a\\nb\",\(click)]]", "[[\"\(oversized)\",\(click)]]",
+      "[\(valid),\(valid),\(valid),\(valid)]", "[\(valid)],\"target\":\(click)",
+    ]
+    let primary = #"{"type":"target","target":["click","C1","Open","Click Open."]}"#
+    try await stream.append(primary + "\n", onUnit: { await received.append($0) })
+    for plan in plans {
+      let line = "{\"type\":\"lookahead\",\"plan\":\(plan)}\n"
+      try await stream.append(line, onUnit: { await received.append($0) })
+    }
+    let units = await received.units
+    #expect(stream.acceptedUnits == 1)
+    #expect(units.count == 1 && units.first?.target?.candidateID == "C1")
+  }
+
   @Test func primaryStreamsBeforePreviewAndBadHintsDoNotInvalidateIt() async throws {
     var stream = ProviderTextStreamDecoder()
     let received = Received()

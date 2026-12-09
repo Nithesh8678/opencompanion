@@ -113,6 +113,11 @@ struct ProviderTextStreamDecoder: Sendable {
       if decoded.type == "lookahead" {
         // This optional hint is neither a current action nor an assessment.
         // Drop malformed/passive hints and strip all unrelated payload fields.
+        if let plan = decoded.plan {
+          guard decoded.target == nil, (1...GuidancePlannedStep.maximumCount).contains(plan.count)
+          else { return nil }
+          return ProviderUnit(type: "lookahead", plan: plan)
+        }
         guard let hint = decoded.target,
           hint.advanceOn == "click" || (hint.advanceOn == "manual" && hint.awaitUser == true)
         else { return nil }

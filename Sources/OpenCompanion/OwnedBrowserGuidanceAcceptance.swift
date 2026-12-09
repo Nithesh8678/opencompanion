@@ -16,6 +16,12 @@ import CryptoKit
     let flight: Flight?
     let mounted = ProcessInfo.processInfo.systemUptime
     let landing: Task<Landing, Error>
+    var armed: ActionLease? = nil
+  }
+
+  private struct ActionLease {
+    let id: UUID
+    let time: TimeInterval
   }
 
   private struct Landing: Sendable {
@@ -39,6 +45,9 @@ import CryptoKit
       "triggerToMount": (mounted - triggeredAt) * 1_000,
       "triggerToObservedLanding": (landing.firstContact - triggeredAt) * 1_000,
     ]
+    if let armed = admission.armed {
+      ms["triggerToArmed"] = (armed.time - triggeredAt) * 1_000
+    }
     if let flight = admission.flight {
       ms["triggerToFlight"] = (flight.began - triggeredAt) * 1_000
       ms["plannedApproach"] = flight.approach * 1_000
@@ -111,7 +120,7 @@ import CryptoKit
       "observation":
         "Virtual foreground lease; no OS event monitors, global input, AX, microphone or desktop capture",
       "timingBasis":
-        "Monotonic milliseconds from Send, the previous injected Continue/click, or the previous tour caption finish. Mount follows native panel submission. Estimated ink includes the planned cursor approach, not display scanout.",
+        "Monotonic milliseconds from Send, the previous injected Continue/click, or the previous tour caption finish. Mount follows native panel submission. Armed requires a live coordinator lease after acceptance. Estimated ink includes the planned cursor approach. Display scanout is unmeasured.",
       "provider":
         "Authenticated Codex app-server; real image inputs with no DOM or ground-truth coordinates supplied",
     ]
@@ -208,8 +217,14 @@ import CryptoKit
       var completedCaptions: [String] = []
       var captionEnds: [TimeInterval] = []
       var spoken = Set<UUID>()
+      var firstSpeechRange: [UInt64: TimeInterval] = [:]
       model.onNarrationCaptionUpdate = { update in
-        if update.kind == .range { spoken.insert(update.context.narrationID) }
+        if update.kind == .range {
+          spoken.insert(update.context.narrationID)
+          if firstSpeechRange[update.context.generation] == nil {
+            firstSpeechRange[update.context.generation] = update.observedUptime
+          }
+        }
         cursor.updateNarration(update)
       }
       model.onNarrationCaptionFinished = { context in
@@ -232,6 +247,9 @@ import CryptoKit
         model.stop()
       }
       let tour = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_TOUR"] == "1"
+      let requireLocal = !tour && ProcessInfo.processInfo.environment["OPENCOMPANION_REQUIRE_LOCAL"] == "1"
+      receipt["requireLocalUnderOneSecond"] = requireLocal
+      var quickLocalSteps = 0
       var visits: [Admission] = []
       var pending: Admission?
       var samplers: [Task<Landing, Error>] = []
@@ -245,7 +263,7 @@ import CryptoKit
           return try await verifyPointing(cursor, at: global)
         }
         samplers.append(sampler)
-        let admission = Admission(
+        var admission = Admission(
           target: target, frame: frame, generation: generation, flight: flight, landing: sampler)
         flight = nil
         if tour { visits.append(admission) }
@@ -253,13 +271,33 @@ import CryptoKit
           target: target, evidence: frame, generation: generation, request: request)
         if target.advanceOn == "click" || (target.advanceOn == "manual" && target.awaitUser == true)
         {
+          let id = target.advanceOn == "click"
+            ? coordinator.clickObservationLeaseID : coordinator.manualStep?.id
+          if let id {
+            admission.armed = ActionLease(id: id, time: ProcessInfo.processInfo.systemUptime)
+          }
           pending = admission
         }
       }
       model.providerMode = "ChatGPT via Codex"
       model.codexPath = executable
-      model.guidanceModelPreference = .terra
-      let speech = tour && ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_SPEECH"] == "1"
+      // Only this in-memory acceptance model changes. Never call saveSettings().
+      let requestedModel = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_MODEL"]
+      if let requestedModel {
+        guard ["gpt-6-luna", "gpt-5.6-luna", "gpt-6.2-sol"].contains(requestedModel) else {
+          throw failure("Unsupported fixture model override")
+        }
+        model.codexModel = requestedModel
+        model.guidanceModelPreference = .conversation
+      } else {
+        model.guidanceModelPreference = .terra
+      }
+      let routingEvent = requestedModel == nil
+        ? "guidance.model.terraGuidance" : "guidance.model.configuredGuidance"
+      receipt["requestedModel"] = requestedModel ?? "terra"
+      let wrongValue = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_WRONG_VALUE"] == "1"
+      let speech = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_SPEECH"] == "1"
+      receipt["speechRequested"] = speech
       model.configuration.speechEnabled = speech
       model.setGuidanceModeArmed(true)
       let warm = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_WARM"] == "1"
@@ -301,8 +339,10 @@ import CryptoKit
       let controls = ["name", "protect", "save"]
       var previousGeneration: UInt64?
       var actionIDs = Set<UUID>()
-      var modelFrames = Set<UUID>()
-      var modelPixels = Set<String>()
+      var capturedFrames = Set<UUID>()
+      var capturedPixels = Set<String>()
+      var modelChecks = 0
+      var localChecks = 0
       while ProcessInfo.processInfo.systemUptime - began < 175 {
         try Task.checkCancellation()
         if let error = model.error { throw failure(String(error.prefix(480))) }
@@ -353,6 +393,9 @@ import CryptoKit
             guard !speech || spoken.count == visits.count else {
               throw failure("Expected native speech progress for every tour stop")
             }
+            guard model.diagnosticEvents.contains(where: { $0["event"] == routingEvent }),
+              requestedModel.map({ model.guidanceProviderStatus.hasPrefix($0 + " · ") }) ?? true
+            else { throw failure("The tour did not use the requested model route") }
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
             receipt["sendToLastCaptionMS"] = (captionEnds[controls.count - 1] - sentAt) * 1_000
             receipt["spokenStops"] = spoken.count
@@ -364,21 +407,39 @@ import CryptoKit
           try await Task.sleep(for: .milliseconds(25))
           continue
         }
-        if !model.busy, previousGeneration != generation {
+        // Speech can arm the mark after inference completes. Measure the lease
+        // in the callback above, then let narration finish before acting.
+        if !model.busy, !model.presentingGuidance, previousGeneration != generation {
           let trace = model.diagnosticEvents.filter { $0["generation"] == String(generation) }
             .compactMap { $0["event"] }
-          guard trace.contains("guidance.model.terraGuidance"),
-            trace.contains("generation.completed"),
-            let submitted = page.submissions[generation],
-            modelFrames.insert(submitted.frameID).inserted,
-            modelPixels.insert(submitted.digest).inserted
-          else {
-            throw failure(
-              "Missing distinct screenshot or confirmed Terra turn: \(model.guidanceProviderStatus)"
-            )
+          let local = trace.contains("guidance.local.confirmed")
+          let routed = trace.contains(routingEvent)
+          let path = local ? "local" : (requestedModel == nil ? "terra" : "configured")
+          let sent = trace.contains("guidance.provider.turnSubmitted")
+          guard trace.contains("generation.completed"),
+            let submitted = page.submissions[generation], submitted.began >= triggeredAt,
+            capturedFrames.insert(submitted.frameID).inserted,
+            capturedPixels.insert(submitted.digest).inserted
+          else { throw failure("Missing fresh, distinct screenshot or completed check") }
+          if local {
+            guard !trace.contains(where: { $0.hasPrefix("guidance.model.") }),
+              !sent, steps.count > 0, steps.count < controls.count
+            else {
+              throw failure("Only intermediate steps may use local confirmation without inference")
+            }
+            localChecks += 1
+          } else {
+            guard routed, sent,
+              requestedModel.map({ model.guidanceProviderStatus.hasPrefix($0 + " · ") }) ?? true
+            else {
+              throw failure("Missing requested model turn: \(model.guidanceProviderStatus)")
+            }
+            modelChecks += 1
+            receipt["model"] = model.guidanceProviderStatus
           }
-          receipt["model"] = model.guidanceProviderStatus
-          receipt["freshModelScreenshots"] = modelFrames.count
+          receipt["localConfirmedSteps"] = localChecks
+          receipt["freshModelScreenshots"] = modelChecks
+          receipt["distinctCheckedScreenshots"] = capturedFrames.count
           receipt["totalScopedCaptures"] = page.captureCount
           if steps.count == controls.count {
             let final = try await page.state()
@@ -411,11 +472,17 @@ import CryptoKit
             receipt["completionTimingMS"] = completion
             receipt["finalModelAssessment"] = "goalComplete"
             receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
+            receipt["localStepsArmedUnderOneSecond"] = quickLocalSteps
+            if requireLocal, quickLocalSteps != controls.count - 1 {
+              throw failure("Expected both intermediate action leases to arm locally within 1000 ms")
+            }
             try write(
               true, "Verified three grounded native marks, form effects, and the saved result")
             return
           }
           guard let admitted = pending, admitted.generation == generation,
+            admitted.frame.frameID == submitted.frameID,
+            digest(admitted.frame.image) == submitted.digest,
             ScreenEvidenceIdentity(admitted.frame).matches(model.evidence),
             let action = workflow.currentAction, actionIDs.insert(action.id).inserted,
             let mark = model.overlay.presentationDiagnostics.first(where: {
@@ -427,6 +494,18 @@ import CryptoKit
             throw failure("No newly admitted, mounted primary mark for step \(steps.count + 1)")
           }
           let index = steps.count
+          if wrongValue, index == 1 {
+            guard !local, trace.contains("guidance.local.fallback"),
+              !trace.contains("guidance.preview.visible"),
+              try await page.state() == "wrong", admitted.armed != nil,
+              coordinator.manualStep != nil
+            else { throw failure("A mismatched value did not trigger a fresh corrective model check") }
+            _ = try await admitted.landing.value
+            _ = try await page.activate(control: "name", target: mark.targetRect, inspectOnly: true)
+            receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
+            try write(true, "Wrong field value rejected locally. Fresh model check marked the field for correction.")
+            return
+          }
           let control = controls[index]
           guard try await page.state() == control else {
             throw failure("Unexpected public form state")
@@ -448,24 +527,35 @@ import CryptoKit
           let point = CGPoint(x: global.midX, y: global.midY)
           let manual = coordinator.manualStep?.id
           let click = coordinator.clickObservationLeaseID
-          guard manual != nil || click != nil else {
-            throw failure("The action did not arm its coordinator lease")
-          }
+          guard let lease = admitted.armed, lease.time >= admitted.mounted,
+            (manual == nil) != (click == nil), (manual ?? click) == lease.id
+          else { throw failure("The admitted coordinator lease was absent or replaced") }
           let target = mark.targetRect
           receipt["lastAttempt"] =
             [
               "control": control, "generation": generation,
               "instruction": String(admitted.target.instruction.prefix(480)),
-              "modelTarget": [target.minX, target.minY, target.width, target.height],
+              "confirmationPath": path,
+              "target": [target.minX, target.minY, target.width, target.height],
             ] as [String: Any]
-          let hit = try await page.activate(control: control, target: target)
+          let hit = try await page.activate(control: control, target: target, wrongValue: wrongValue)
           let resulting = try await page.state()
-          guard resulting == (index + 1 == controls.count ? "saved" : controls[index + 1]) else {
+          let expected = wrongValue ? "wrong" : (index + 1 == controls.count ? "saved" : controls[index + 1])
+          guard resulting == expected else {
             throw failure("Control did not cause the intended DOM state change")
           }
-          let timing = markTiming(
+          var timing = markTiming(
             admitted, landing: landing, triggeredAt: triggeredAt, capture: submitted.began,
             events: model.diagnosticEvents)
+          if speech {
+            guard let spokenAt = firstSpeechRange[generation], spokenAt >= triggeredAt else {
+              throw failure("Expected native speech progress for the confirmed action")
+            }
+            timing["triggerToFirstNativeSpeechRange"] = (spokenAt - triggeredAt) * 1_000
+          }
+          if local, let elapsed = timing["triggerToArmed"], elapsed >= 0, elapsed < 1_000 {
+            quickLocalSteps += 1
+          }
           triggeredAt = ProcessInfo.processInfo.systemUptime
           if let manual {
             coordinator.continueManualStep(id: manual)
@@ -477,17 +567,23 @@ import CryptoKit
               at: point, timestamp: ProcessInfo.processInfo.systemUptime,
               eventTargetPID: fixturePID, handlingWindowID: nil, lease: click)
           }
-          steps.append([
+          var step: [String: Any] = [
             "control": control, "generation": generation,
-            "frameID": admitted.frame.frameID.uuidString,
-            "modelFrameID": submitted.frameID.uuidString, "modelScreenshotSHA256": submitted.digest,
-            "modelTarget": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
+            "confirmationPath": path,
+            "frameID": admitted.frame.frameID.uuidString, "screenshotSHA256": submitted.digest,
+            "target": [target.minX, target.minY, target.width, target.height], "DOMHit": hit,
             "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
             "trigger": index == 0 ? "send" : "previousAction", "timingMS": timing,
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
             "submittedPointerTip": [tip.x, tip.y],
-          ])
+          ]
+          if !local {
+            step["modelFrameID"] = submitted.frameID.uuidString
+            step["modelScreenshotSHA256"] = submitted.digest
+            step["modelTarget"] = step["target"]
+          }
+          steps.append(step)
         }
         try await Task.sleep(for: .milliseconds(75))
       }
@@ -621,7 +717,7 @@ import CryptoKit
       accessibility: .init(candidates: [], status: "Screenshot only."), ocr: [])
     if let generation {
       guard submissions[generation] == nil else {
-        throw OwnedBrowserGuidanceAcceptance.failure("A model check reused its generation")
+        throw OwnedBrowserGuidanceAcceptance.failure("A screen check reused its generation")
       }
       submissions[generation] = .init(
         frameID: frameID, digest: OwnedBrowserGuidanceAcceptance.digest(jpeg), began: began)
@@ -648,6 +744,7 @@ import CryptoKit
       const protect = form.querySelector('#protect').checked;
       const saved = form.querySelector('#saved').textContent;
       if (!name && protect && !saved) return 'name';
+      if (name === 'Release QB' && protect && !saved) return 'wrong';
       if (name === 'Release QA' && protect && !saved) return 'protect';
       if (name === 'Release QA' && !protect && !saved) return 'save';
       if (name === 'Release QA' && !protect && saved === 'Saved public project') return 'saved';
@@ -656,7 +753,7 @@ import CryptoKit
     return result as? String ?? "unavailable"
   }
 
-  func activate(control: String, target: CGRect, inspectOnly: Bool = false) async throws -> [String:
+  func activate(control: String, target: CGRect, inspectOnly: Bool = false, wrongValue: Bool = false) async throws -> [String:
     Any]
   {
     let result = try await view.callAsyncJavaScript(
@@ -680,7 +777,7 @@ import CryptoKit
       hit.click();
       if (control === 'name') {
         expected.focus();
-        expected.value = 'Release QA';
+        expected.value = wrongValue ? 'Release QB' : 'Release QA';
         expected.dispatchEvent(new Event('input', { bubbles: true }));
         expected.dispatchEvent(new Event('change', { bubbles: true }));
       }
@@ -688,12 +785,12 @@ import CryptoKit
                nativeCSSBounds: [own.x, own.y, own.width, own.height] };
       """,
       arguments: [
-        "inspectOnly": inspectOnly, "control": control, "x": target.midX, "y": target.midY,
+        "wrongValue": wrongValue, "inspectOnly": inspectOnly, "control": control, "x": target.midX, "y": target.midY,
         "w": target.width, "h": target.height,
       ], contentWorld: .page)
     guard let details = result as? [String: Any] else {
       throw OwnedBrowserGuidanceAcceptance.failure(
-        "The model's target missed the \(control) control")
+        "The confirmed target missed the \(control) control")
     }
     return details
   }

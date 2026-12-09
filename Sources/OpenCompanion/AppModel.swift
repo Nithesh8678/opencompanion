@@ -900,7 +900,9 @@ struct ResponseInputPlan: Sendable {
             displayID: frame.displayID)
           try await self.awaitLiveGuidanceObservation(generation: current)
           if automaticSceneRecheck { self.bridgeGuidanceMotion(with: frame) }
-          if let preview {
+          // A failed condition may mean the user entered the wrong value.
+          // Never suggest moving on while a conditional check is unresolved.
+          if let preview, preview.plan == nil {
             self.checkPossibleDestination(frame: frame, generation: current) {
               await preview.destination(in: frame)
             }
@@ -920,6 +922,43 @@ struct ResponseInputPlan: Sendable {
             unit, generation: current, expectedEvidence: turnEvidence,
             guidanceBinding: guidanceBinding, captureToken: captureToken)
         }
+        var confirmedLocally = false
+        if liveTurn, let frame = self.evidence, let request = declaredGuidance,
+          let turnEvidence, turnEvidence.matches(frame)
+        {
+          let target: ProviderTarget?
+          if let plan = preview?.plan {
+            self.record("guidance.local.check")
+            target = await plan.confirmed(in: frame)
+          } else if !continuingWorkflow && request.step == 0 {
+            target = DirectGuidance.target(for: request.prompt, in: frame)
+          } else {
+            target = nil
+          }
+          try Task.checkCancellation()
+          guard current == self.generation, self.activeGuidanceRequest == request,
+            self.captureGate.permits(captureToken, cancelled: false),
+            turnEvidence.matches(self.evidence)
+          else { throw CancellationError() }
+          if let target, !self.guidanceRuntime.isDirty,
+            self.guidanceForegroundPID() == frame.foregroundPID,
+            ProcessInfo.processInfo.systemUptime - frame.capturedAt < 2,
+            let rect = ScreenGuidancePolicy.targetRect(target, in: frame.screenRect),
+            frame.windowID == nil || self.selectedWindowVisibility(frame, rect)
+          {
+            // The same binding, workflow limits, native overlay and interaction
+            // lease apply. A local step cannot report completion of the goal.
+            try await handler(ProviderUnit(type: "target", target: target))
+            guard current == self.generation, self.acceptedGuidanceTarget else {
+              throw CancellationError()
+            }
+            self.nextHint = preview?.plan?.following(target, on: frame)
+            self.record("guidance.local.confirmed")
+            confirmedLocally = true
+          } else if preview?.plan != nil {
+            self.record("guidance.local.fallback")
+          }
+        }
         let preview: @Sendable (ProviderTextPreview) async throws -> Void = { [weak self] value in
           try Task.checkCancellation()
           if let geometry = value.guidanceGeometry {
@@ -935,7 +974,7 @@ struct ResponseInputPlan: Sendable {
           messages: providerHistory, context: turnContext, image: turnImage, scene: activeScene,
           responsePolicy: turnPolicy)
         var attemptedRepair = false
-        while true {
+        while !confirmedLocally {
           do {
             if let responseStream = self.responseStream {
               try await responseStream(reasoningInput, handler, preview)
@@ -2591,12 +2630,18 @@ struct ResponseInputPlan: Sendable {
     case "lookahead":
       // Never route speculative output through the normal target/action path.
       guard responsePolicy.route == .screenGuidance, guidanceRuntime.isActive,
-        nextHint == nil, let previous = hintSource, let payload = unit.target,
+        nextHint == nil, let previous = hintSource,
+        let payload = unit.plan?.first?.target ?? unit.target,
         let evidence, expectedEvidence?.matches(evidence) == true,
         let proposed = try? evidence.resolvingTarget(payload),
         ScreenGuidancePolicy.targetRect(proposed, in: evidence.screenRect) != nil
       else { return }
-      nextHint = GuidanceLookahead(source: evidence, previous: previous, proposed: proposed)
+      let plan = unit.plan.flatMap {
+        GuidanceLocalPlan(source: evidence, first: previous, plan: $0, goal: guidanceRuntime.goal)
+      }
+      guard unit.plan == nil || plan != nil else { return }
+      nextHint = GuidanceLookahead(source: evidence, previous: previous, proposed: proposed, plan: plan)
+      if plan != nil { record("guidance.local.prepared") }
       record("guidance.preview.prepared")
     case "nextSteps":
       guard responsePolicy.route == .conversation, responsePolicy.requestsNextSteps, busy,

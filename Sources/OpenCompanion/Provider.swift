@@ -81,6 +81,7 @@ struct ProviderUnit: Decodable, Sendable {
   var nodes: [SceneNode]?
   var removeIDs: [String]?
   var target: ProviderTarget?
+  var plan: [GuidancePlannedStep]? = nil
   var operations: [SceneOperation]? = nil
   var baseDocumentRevision: Int? = nil
   var animations: [SceneAnimation]? = nil
@@ -167,7 +168,7 @@ extension ProviderTarget {
   /// Compact guidance travels on the same NDJSON stream as legacy objects.
   /// Neither form grants authority. The host must resolve the ID or pixel box
   /// against the owned screenshot before drawing or waiting for an action.
-  private init(compact fields: inout UnkeyedDecodingContainer) throws {
+  fileprivate init(compact fields: inout UnkeyedDecodingContainer) throws {
     enum Mode: String, Decodable { case click, `continue`, explain }
     let mode = try fields.decode(Mode.self)
     let invalid = DecodingError.dataCorrupted(
@@ -202,6 +203,46 @@ extension ProviderTarget {
       pixelBounds: bounds, awaitUser: mode == .continue ? true : nil)
   }
 }
+
+/// The condition describes the preceding control after the user's action.
+/// Only the host can establish it from a fresh observation.
+enum GuidanceCondition: Sendable, Equatable {
+  case text(String)
+  case checked(Bool)
+}
+
+struct GuidancePlannedStep: Sendable, Equatable {
+  static let maximumCount = 3
+  let condition: GuidanceCondition
+  let target: ProviderTarget
+}
+
+extension GuidancePlannedStep: Decodable {
+  init(from decoder: Decoder) throws {
+    let invalid = DecodingError.dataCorrupted(
+      .init(codingPath: decoder.codingPath, debugDescription: "Invalid conditional guidance step."))
+    // Bound allocation during array decoding, even on a hostile long line.
+    if let index = decoder.codingPath.last?.intValue, index >= Self.maximumCount { throw invalid }
+    var pair = try decoder.unkeyedContainer()
+    if let flag = try? pair.decode(Bool.self) {
+      condition = .checked(flag)
+    } else {
+      let exact = try pair.decode(String.self)
+      guard (1...128).contains(exact.utf8.count),
+        exact == exact.trimmingCharacters(in: .whitespacesAndNewlines),
+        exact.rangeOfCharacter(from: .controlCharacters) == nil
+      else { throw invalid }
+      condition = .text(exact)
+    }
+    var fields = try pair.nestedUnkeyedContainer()
+    target = try ProviderTarget(compact: &fields)
+    guard pair.isAtEnd, target.instruction.utf8.count <= 480,
+      (target.candidateID?.utf8.count ?? 0) <= 100,
+      target.advanceOn == "click" || (target.advanceOn == "manual" && target.awaitUser == true)
+    else { throw invalid }
+  }
+}
+
 struct ChatLine: Identifiable, Codable, Sendable {
   var id = UUID()
   var role: String
@@ -554,8 +595,9 @@ actor ReasoningProvider {
     {"type":"target","target":["click","CURRENT_ID","Account","Click Account."]}
     {"type":"target","target":["continue",[120,80,240,40],"Project name","Enter the name, then choose Continue."]}
     Give exactly one advancing task target. Use click for a control, continue for typing or dragging followed by Continue. The user acts. For a tour or explanation use explain with 1–3 distinct visible targets in teaching order, explaining each in its instruction. Never mix a tour and an action.
-    For multi-step tasks, immediately after the target, ALWAYS emit one lookahead line if the next requested control is already visible and predictable. Include it even for one-step-at-a-time guidance and after typing. It only prepares cursor motion. Omit for hidden or uncertain destinations, tours and final actions.
-    {"type":"lookahead","target":["click","OTHER_CURRENT_ID","Save","Click Save."]}
+    Immediately after a task target, plan ALL consecutive explicitly requested actions already visible on this same screen, up to 3 more. Emit ONE lookahead line even for one-step-at-a-time guidance. Each pair is [required new state of the PREVIOUS control, next distinct click or continue target]. State is the exact user-requested plain text string after typing, or a JSON boolean after toggling a checkbox (true checked, false unchecked). The host verifies each condition before showing the next action. Include the final requested button when visible.
+    {"type":"lookahead","plan":[["Spring",["click",[48,164,18,18],"Alerts","Turn off alerts."]],[false,["click","CURRENT_BUTTON_ID","Apply","Click Apply."]]]}
+    Never guess or include secrets. Stop the chain at uncertainty, navigation or hidden controls. If no condition fits but the next control is clear, use lookahead with target alone for a passive preview. Omit lookahead for tours and final actions.
     Prefer exact current enabled accessibility IDs for clicks. OCR and disabled elements are explanatory only. Otherwise use [x,y,width,height] in encoded screenshot pixels, top left, tightly inside the image, especially checkbox indicators. Never invent coordinates or reuse a previous frame's candidateID.
     Infer function from the app (new chat may be New task). Mark visible openers for hidden goals. Replan from the actual page after changes. Check the ENTIRE original goal. Mark the next unmet step. Never infer success from an action, Continue or prior text.
     {"type":"guidanceStatus","guidance":{"status":"progress","summary":"Settings are visible."}}

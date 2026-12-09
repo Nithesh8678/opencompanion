@@ -167,6 +167,65 @@ enum ScreenTargetFreshness {
     return next
   }
 
+  /// Conditional actions require stronger evidence than a passive preview.
+  /// Reject unrelated edits, dialogs and layout changes outside the controls
+  /// whose new state is independently checked by GuidanceStateProof.
+  static func localDestination(
+    proposed: ProviderTarget, changed: [ProviderTarget],
+    original: ScreenEvidence, refreshed: ScreenEvidence
+  ) throws -> ProviderTarget {
+    guard (1...3).contains(changed.count), refreshed.capturedAt > original.capturedAt,
+      refreshed.capturedWindowBounds == original.capturedWindowBounds,
+      refreshed.foregroundName == original.foregroundName,
+      let destination = ScreenGuidancePolicy.targetRect(proposed, in: original.screenRect)
+    else { throw failure() }
+    // A pixel prediction cannot override fresh native evidence of a disabled
+    // control. Ignore unrelated containers enclosing the whole form.
+    for candidate in refreshed.groundingCandidates where candidate.source == .accessibility && !candidate.enabled {
+      let box = CGRect(x: candidate.x, y: candidate.y, width: candidate.width, height: candidate.height)
+      if box.contains(CGPoint(x: proposed.x + proposed.width / 2, y: proposed.y + proposed.height / 2)),
+        box.width <= proposed.width * 3, box.height <= proposed.height * 3 { throw failure() }
+    }
+    let current = proposed.candidateID == nil ? proposed : try stableAccessibilityTarget(
+      target: proposed, original: original, refreshed: refreshed)
+    _ = try check(target: proposed, original: original, refreshed: refreshed, requiresFullScene: false)
+    let before = try decode(original)
+    let after = try decode(refreshed)
+    let scale = min(1, 640 / Double(max(before.width, before.height)))
+    let w = max(1, Int(Double(before.width) * scale))
+    let h = max(1, Int(Double(before.height) * scale))
+    let a = try colorSamples(before, width: w, height: h)
+    let b = try colorSamples(after, width: w, height: h)
+    let masks = try changed.map { field -> CGRect in
+      guard let box = ScreenGuidancePolicy.targetRect(field, in: original.screenRect),
+        !box.intersects(destination), box.width * box.height < original.screenRect.width * original.screenRect.height * 0.25
+      else { throw failure() }
+      // Allow focus rings and downsampled JPEG edge pixels.
+      return CGRect(x: field.x * Double(w), y: field.y * Double(h),
+        width: field.width * Double(w), height: field.height * Double(h)).insetBy(
+          dx: -2 - 6 * Double(w) / original.screenRect.width,
+          dy: -2 - 6 * Double(h) / original.screenRect.height)
+    }
+    var unexpected = 0
+    for pixel in 0..<(w * h) {
+      if pixel % 4096 == 0 { try Task.checkCancellation() }
+      let i = pixel * 4
+      guard abs(Int(a[i]) - Int(b[i])) > 24 || abs(Int(a[i+1]) - Int(b[i+1])) > 24
+        || abs(Int(a[i+2]) - Int(b[i+2])) > 24 else { continue }
+      let point = CGPoint(x: pixel % w, y: pixel / w)
+      if !masks.contains(where: { $0.contains(point) }) {
+        unexpected += 1
+        if unexpected > 8 { throw failure() }
+      }
+    }
+    let crop = CGRect(x: current.x, y: current.y, width: current.width, height: current.height)
+      .applying(CGAffineTransform(scaleX: CGFloat(after.width), y: CGFloat(after.height)))
+    guard let image = after.cropping(to: crop.integral) else { throw failure() }
+    let ink = try grayscale(image, width: 64, height: 64)
+    guard let lo = ink.min(), let hi = ink.max(), Int(hi) - Int(lo) >= 24 else { throw failure() }
+    return current
+  }
+
   /// A hint needs visible change at the last step, a stable surrounding scene
   /// and an unchanged destination. Return geometry only, never a reusable ID.
   static func previewDestination(

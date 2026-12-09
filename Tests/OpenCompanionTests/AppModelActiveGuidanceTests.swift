@@ -10,6 +10,21 @@ import Testing
 /// callbacks. These tests perform no capture, OS observation, model, microphone,
 /// audio playback, displayed window, or external input.
 @Suite @MainActor struct AppModelActiveGuidanceTests {
+  @Test func exactNamedClickArmsTheNormalActionWithoutInference() async throws {
+    let probe = ActiveGuidanceProbe()
+    probe.includeNativeControl = true
+    let model = try makeFixture(probe).model
+    defer { model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Click Public control"
+    model.send()
+    try await until { !model.busy }
+    #expect(model.error == nil)
+    #expect(probe.frames.count == 1 && probe.inputs.isEmpty)
+    #expect(model.guidanceSession.workflow?.actions.count == 1)
+    #expect(model.diagnosticEvents.contains { $0["event"] == "guidance.local.confirmed" })
+  }
+
   @Test func streamedGeometryCannotArmAnActionAndStopRevokesIt() async throws {
     let probe = ActiveGuidanceProbe()
     probe.blockedCalls = [0]
@@ -513,13 +528,20 @@ import Testing
           id: ScreenGrounding.candidateID(frameID: frameID, index: 0), source: .ocr,
           role: "text", label: "Public control", enabled: true, actionable: false,
           x: 0.1, y: 0.1, width: 0.2, height: 0.1)
+        var candidates = [candidate]
+        if probe.includeNativeControl {
+          candidates.append(ScreenGroundingCandidate(
+            id: ScreenGrounding.candidateID(frameID: frameID, index: 1), source: .accessibility,
+            role: "AXButton", label: candidate.label, enabled: true, actionable: true,
+            x: candidate.x, y: candidate.y, width: candidate.width, height: candidate.height))
+        }
         let frame = OpenCompanion.ScreenEvidence(
           frameID: frameID, revision: UInt64(probe.frames.count + 1),
           capturedAt: ProcessInfo.processInfo.systemUptime, displayID: probe.displayID,
           foregroundPID: probe.foregroundPID, foregroundName: "Authored public application",
           screenRect: .init(x: -800, y: -200, width: 800, height: 600), image: bytes,
           semanticText: "PUBLIC_FRAME_\(probe.frames.count + 1) " + candidate.id,
-          groundingCandidates: [candidate], imageWidth: 32, imageHeight: 24)
+          groundingCandidates: candidates, imageWidth: 32, imageHeight: 24)
         probe.requests.append(request)
         probe.frames.append(frame)
         return frame
@@ -639,6 +661,7 @@ import Testing
   var requests: [ScreenGuidanceRequest] = []
   var inputs: [ReasoningTurnInput] = []
   var handlers: [@Sendable (ProviderUnit) async throws -> Void] = []
+  var includeNativeControl = false
   var geometry: ProviderTarget?
   var blockedCalls: Set<Int> = []
   var gates: [Int: ActiveGuidanceGate] = [:]

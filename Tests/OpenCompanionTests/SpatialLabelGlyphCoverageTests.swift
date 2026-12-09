@@ -6,6 +6,37 @@ import Testing
 @testable import OpenCompanion
 
 @Suite @MainActor struct SpatialLabelGlyphCoverageTests {
+  @Test func floatingDiagramInkPreservesAlphaAndRestoresEditorColors() throws {
+    let view = RetainedCanvasView(
+      frame: CGRect(x: 0, y: 0, width: 460, height: 220), motionPolicy: .reducedMotion)
+    let document = try SceneDocument(width: 460, height: 220, nodes: [
+      .init(id: "panel", kind: .rectangle, x: 10, y: 110, width: 440, height: 90, fill: "#F4E6A1"),
+      .init(id: "dark", kind: .text, x: 30, y: 30, width: 360, height: 48,
+        text: "Energy transfer", color: "#183854", fontSize: 32),
+      .init(id: "light", kind: .text, x: 30, y: 130, width: 360, height: 48,
+        text: "Energy transfer", color: "#183854", fontSize: 32),
+      .init(id: "hidden", kind: .text, text: "Hidden", color: "#18385400"),
+    ]).validated()
+    #expect(view.render(document, time: 0, selectedID: nil))
+    let layers = (view.layer?.sublayers ?? []).flatMap { $0.sublayers ?? [] }
+      .compactMap { $0 as? CATextLayer }
+    let label = try #require(layers.first { $0.position.y == 30 })
+    let onCard = try #require(layers.first { $0.position.y == 130 })
+    let hidden = try #require(layers.first { $0.string as? String == "Hidden" })
+    let original = try #require(label.foregroundColor)
+    let bounds = label.bounds
+    view.overlayTrayEnabled = true
+    view.presentation = .passiveOverlay
+    let ink = try #require(label.foregroundColor.flatMap { NSColor(cgColor: $0) })
+    #expect(onCard.foregroundColor == original)
+    #expect(ink.greenComponent > 0.6 && ink.blueComponent > ink.redComponent)
+    #expect(ink.alphaComponent == original.alpha && label.shadowOpacity > 0)
+    #expect(hidden.foregroundColor?.alpha == 0 && hidden.shadowOpacity == 0)
+    #expect(label.bounds == bounds)
+    view.presentation = .editor
+    #expect(label.foregroundColor == original && label.shadowOpacity == 0)
+  }
+
   @Test func completeUtf16LayoutRejectsClippedHeightAndNarrowSingleLineBounds() throws {
     let text = "2 Caterpillar 👩🏽‍🚀"
     let font = NSFont.systemFont(ofSize: 18, weight: .medium)

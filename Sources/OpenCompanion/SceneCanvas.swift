@@ -224,6 +224,7 @@ struct SceneCanvas: NSViewRepresentable {
   var overlayTrayEnabled = false {
     didSet {
       updateCanvasBackground()
+      if overlayTrayEnabled != oldValue { refreshFlatLabelInk() }
       layer?.cornerRadius = overlayTrayEnabled ? 18 : 0
       layer?.masksToBounds = overlayTrayEnabled
     }
@@ -278,6 +279,7 @@ struct SceneCanvas: NSViewRepresentable {
       overlayCameraAdjusted = false
       cameraFitDocumentID = nil
       updateCanvasBackground()
+      refreshFlatLabelInk()
       stage?.allowsCameraControl = presentation == .editor
       if presentation == .passiveOverlay {
         drawing = false
@@ -683,9 +685,13 @@ struct SceneCanvas: NSViewRepresentable {
               ofSize: max(10, node.fontSize), weight: node.fontSize >= 24 ? .semibold : .regular)
             textLayer.fontSize = max(10, node.fontSize)
           }
-          textLayer.foregroundColor =
-            (anchored && presentation == .passiveOverlay
-            ? NSColor(sceneHex: "#F2F4F8") : NSColor(sceneHex: node.color)).cgColor
+          if anchored {
+            textLayer.shadowOpacity = 0
+            textLayer.foregroundColor =
+              NSColor(sceneHex: presentation == .passiveOverlay ? "#F2F4F8" : node.color).cgColor
+          } else if !documentChanged {
+            applyFlatLabelInk(node, to: textLayer)
+          }
           textLayer.isWrapped = true
           textLayer.truncationMode = .end
           textLayer.alignmentMode = .left
@@ -708,6 +714,8 @@ struct SceneCanvas: NSViewRepresentable {
       target.borderWidth = node.id == selectedID ? 1.5 : 0
       target.borderColor = NSColor.systemBlue.cgColor
     }
+    // Wait until every sibling shape has its new path, fill and stacking order.
+    if documentChanged { refreshFlatLabelInk() }
     renderMeshes(nodes.filter(Self.isSpatialBody))
     CATransaction.commit()
     applyLayout()
@@ -927,6 +935,74 @@ struct SceneCanvas: NSViewRepresentable {
 
   private static func isSpatialBody(_ node: SceneNode) -> Bool {
     node.kind == .mesh || (node.kind == .group && node.spatial3D != nil)
+  }
+
+  private func refreshFlatLabelInk() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for (id, node) in originals where node.kind == .text && node.spatial3D == nil {
+      if let layer = nodeLayers[id] as? CATextLayer { applyFlatLabelInk(node, to: layer) }
+    }
+    CATransaction.commit()
+  }
+
+  /// Sample the start of the label against the topmost filled sibling. The
+  /// dark tray can contain light cards. Brightening every label makes the
+  /// lettering on those cards unreadable. Keep this local to retained layers.
+  private func labelBackdrop(_ label: CATextLayer) -> NSColor {
+    let point = CGPoint(
+      x: min(label.bounds.midX, label.fontSize * 0.5),
+      y: min(label.bounds.midY, label.fontSize * 0.6))
+    var backing: CAShapeLayer?
+    for case let shape as CAShapeLayer in label.superlayer?.sublayers ?? [] {
+      guard (shape.zPosition < label.zPosition),
+        shape.zPosition > (backing?.zPosition ?? -CGFloat.infinity),
+        !shape.isHidden, shape.opacity >= 0.75, (shape.fillColor?.alpha ?? 0) >= 0.75,
+        let path = shape.path
+      else { continue }
+      let local = shape.convert(point, from: label)
+      if path.boundingBoxOfPath.contains(local), path.contains(local) { backing = shape }
+    }
+    if let fill = backing?.fillColor, let color = NSColor(cgColor: fill)?.usingColorSpace(.sRGB) {
+      return color
+    }
+    return NSColor(sceneHex: "#101114")
+  }
+
+  private func applyFlatLabelInk(_ node: SceneNode, to layer: CATextLayer) {
+    let authored = NSColor(sceneHex: node.color)
+    guard presentation == .passiveOverlay, overlayTrayEnabled, authored.alphaComponent > 0 else {
+      layer.foregroundColor = authored.cgColor
+      layer.shadowOpacity = 0
+      return
+    }
+    func luminance(_ ink: NSColor) -> CGFloat {
+      func linear(_ v: CGFloat) -> CGFloat {
+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+      }
+      return 0.2126 * linear(ink.redComponent) + 0.7152 * linear(ink.greenComponent)
+        + 0.0722 * linear(ink.blueComponent)
+    }
+    let backing = luminance(labelBackdrop(layer))
+    let dark = backing < 0.179
+    let destination: CGFloat = dark ? 1 : 0
+    var ink = authored
+    // Keep authored hues whenever they already read clearly. Cap work even
+    // for midtones where neither pure black nor pure white reaches 7:1.
+    for step in 1...8 {
+      let value = luminance(ink)
+      if (max(value, backing) + 0.05) / (min(value, backing) + 0.05) >= 7 { break }
+      let t = CGFloat(step) / 8
+      func blend(_ channel: CGFloat) -> CGFloat { channel * (1 - t) + destination * t }
+      ink = NSColor(
+        srgbRed: blend(authored.redComponent), green: blend(authored.greenComponent),
+        blue: blend(authored.blueComponent), alpha: authored.alphaComponent)
+    }
+    layer.foregroundColor = ink.cgColor
+    layer.shadowColor = (dark ? NSColor.black : NSColor.white).cgColor
+    layer.shadowOpacity = dark ? 0.85 : 0.35
+    layer.shadowOffset = .zero
+    layer.shadowRadius = min(2.5, max(0.8, node.fontSize * 0.06))
   }
 
   private func updateCanvasBackground() {
@@ -1281,7 +1357,7 @@ struct SceneCanvas: NSViewRepresentable {
       let source = document.nodes.first(where: { $0.id == nodeID }),
       (source.kind == .mesh && source.spatial3D?.geometry != nil)
         || (source.kind == .group && source.spatial3D != nil)
-        || (source.spatial3D == nil && [.rectangle, .ellipse].contains(source.kind))
+        || (source.spatial3D == nil && [.rectangle, .ellipse, .text, .line, .arrow, .path].contains(source.kind))
     else {
       clearSceneFocus()
       return nil
@@ -1391,7 +1467,7 @@ struct SceneCanvas: NSViewRepresentable {
 
   private func updateSceneFocusProjection() {
     guard let targetID = sceneFocusTargetID else { return }
-    sceneFocusCanvasPoint = stage == nil ? visibleFilledShapePoint(id: targetID) : nil
+    sceneFocusCanvasPoint = stage == nil ? visibleDiagramPoint(id: targetID) : nil
     sceneFocusCameraStamp = currentFocusCameraStamp()
     focusAwaitingVisibleFade = false
     if let id = sceneFocusAttachment?.surfaceNodeID, let node = meshNodes[id],
@@ -1437,27 +1513,70 @@ struct SceneCanvas: NSViewRepresentable {
     ]
   }
 
-  /// Admit real filled ink only. Text/open paths have no native glyph/stroke
-  /// ownership query here, and mixed SceneKit/layer overlap is left unsupported.
-  private func visibleFilledShapePoint(id: String) -> CGPoint? {
-    guard stage == nil, let root = layer, let target = nodeLayers[id] as? CAShapeLayer,
-      let kind = layerKinds[id], [.rectangle, .ellipse].contains(kind),
-      Self.visibleFocusLayer(target),
-      let fill = target.fillColor, fill.alpha > 0, let path = target.path
+  /// Only the app-owned diagram can supply these coordinates. A spoken label
+  /// points to its first line, even when its frame spans an entire column.
+  private func visibleDiagramPoint(id: String) -> CGPoint? {
+    guard stage == nil, let root = layer, let target = nodeLayers[id],
+      Self.visibleFocusLayer(target)
     else { return nil }
-    let box = path.boundingBoxOfPath
-    let local = CGPoint(x: box.midX, y: box.midY)
-    guard path.contains(local), target.bounds.contains(local) else { return nil }
-    let native = target.convert(local, to: root)
-    guard bounds.contains(native) else { return nil }
-    // Conservative overlap rejection avoids inventing a pixel owner from the
-    // bounds of text, a hollow stroke, or a differently nested layer hierarchy.
-    for (otherID, other) in nodeLayers where otherID != id && layerKinds[otherID] != .group {
-      guard Self.visibleFocusLayer(other) else { continue }
-      let localOther = other.convert(native, from: root)
-      if other.bounds.contains(localOther) { return nil }
+    var candidates: [CGPoint] = []
+    if let label = target as? CATextLayer, let text = label.string as? String,
+      let first = text.split(whereSeparator: { $0.isWhitespace }).first,
+      (label.foregroundColor?.alpha ?? 0) > 0
+    {
+      let font = NSFont.systemFont(ofSize: label.fontSize)
+      let width = (String(first) as NSString).size(withAttributes: [.font: font]).width
+      candidates.append(CGPoint(
+        x: min(width, label.bounds.width) / 2,
+        y: min(font.ascender - font.descender, label.bounds.height) / 2))
+    } else if let shape = target as? CAShapeLayer, let path = shape.path {
+      let box = path.boundingBoxOfPath
+      if (shape.fillColor?.alpha ?? 0) > 0 {
+        // A label often occupies the center of a filled shape. Try exposed
+        // positions inside the shape before giving up on the whole part.
+        for (x, y) in [(0.5, 0.5), (0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8)] {
+          let point = CGPoint(x: box.minX + box.width * x, y: box.minY + box.height * y)
+          if path.contains(point) { candidates.append(point) }
+        }
+      }
+      if let kind = layerKinds[id], [.line, .arrow, .path].contains(kind),
+        shape.lineWidth > 0, (shape.strokeColor?.alpha ?? 0) > 0,
+        let node = originals[id]
+      {
+        // Native diagram strokes are polylines. Prefer the longest visible
+        // segment, avoiding an arrowhead or the empty center of a curved path.
+        var longest = 0.0
+        var middle: CGPoint?
+        for line in node.subpaths.isEmpty ? [node.points] : node.subpaths {
+          for (a, b) in zip(line, line.dropFirst()) {
+            let length = hypot(b.x - a.x, b.y - a.y)
+            if length > longest {
+              longest = length
+              middle = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+            }
+          }
+        }
+        if let middle { candidates.append(middle) }
+      }
     }
-    return native
+    for point in candidates {
+      let native = target.convert(point, to: root)
+      guard bounds.contains(native) else { continue }
+      let covered = nodeLayers.contains { otherID, other in
+        guard otherID != id, layerKinds[otherID] != .group, Self.visibleFocusLayer(other) else {
+          return false
+        }
+        if other.superlayer === target.superlayer && other.zPosition < target.zPosition { return false }
+        let local = other.convert(native, from: root)
+        if let shape = other as? CAShapeLayer, let path = shape.path {
+          return path.boundingBoxOfPath.insetBy(dx: -shape.lineWidth / 2, dy: -shape.lineWidth / 2)
+            .contains(local)
+        }
+        return other.bounds.contains(local)
+      }
+      if !covered { return native }
+    }
+    return nil
   }
 
   private static func visibleFocusLayer(_ layer: CALayer) -> Bool {

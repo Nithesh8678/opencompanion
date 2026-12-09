@@ -137,6 +137,41 @@ import Testing
     #expect(fixture.view.currentSceneFocusProjection == nil)
   }
 
+  @Test func labeledShapesAndConnectorsOfferVisibleTeachingPoints() throws {
+    let document = try SceneDocument(nodes: [
+      SceneNode(id: "box", kind: .rectangle, x: 80, y: 80, width: 240, height: 100, fill: "#235486"),
+      SceneNode(id: "name", kind: .text, x: 145, y: 115, width: 115, text: "Reservoir"),
+      SceneNode(id: "flow", kind: .arrow, points: [.init(x: 330, y: 130), .init(x: 500, y: 130)]),
+    ]).validated()
+    let fixture = try Mounted(document)
+    defer { fixture.close() }
+    let box = try #require(fixture.view.focusPoint(for: "box"))
+    let label = try #require(fixture.view.focusPoint(for: "name"))
+    let arrow = try #require(fixture.view.focusPoint(for: "flow"))
+    #expect(box.globalPoint.x < label.globalPoint.x && label.globalPoint.x < arrow.globalPoint.x)
+  }
+
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_MOUNTED_LESSON"] == "1"))
+  func everyIllustratedStageProjectsOntoItsOwnVisibleMesh() async throws {
+    let stages = try MonarchLesson.stages()
+    let first = try #require(stages.first)
+    let fixture = try Mounted(first.document)
+    defer { fixture.close() }
+    fixture.view.overlayTrayEnabled = true
+    for stage in stages {
+      let rendered = fixture.view.render(
+        stage.document, time: 0, selectedID: nil, presentationGeneration: 7)
+      try #require(rendered)
+      fixture.view.layoutSubtreeIfNeeded()
+      SCNTransaction.flush()
+      _ = fixture.view.focusPoint(for: stage.focusID)
+      try await waitForNativeWork { fixture.view.currentSceneFocusProjection != nil }
+      let projection = try #require(fixture.view.currentSceneFocusProjection)
+      #expect(projection.targetID == stage.focusID && projection.surfaceNodeID == stage.focusID)
+      try assertSurface(projection, in: fixture)
+    }
+  }
+
   @Test func nativeFilledRectanglesAndEllipsesRejectOverlappingOrHollowInk() throws {
     for kind in [SceneNode.Kind.rectangle, .ellipse] {
       var document = SceneDocument(

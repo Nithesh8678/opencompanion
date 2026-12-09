@@ -146,6 +146,7 @@ struct GuidanceLatestFrameState: Sendable {
         var total = 0
         var substantial = 0
         let count = frame.width * frame.height
+        let changedPixelThreshold = (count + 999) / 1_000
         for pixel in 0..<count {
           let index = pixel * 4
           let difference = max(
@@ -155,11 +156,11 @@ struct GuidanceLatestFrameState: Sendable {
               abs(Int(a[index + 2]) - Int(b[index + 2]))))
           total += difference
           if difference > 16 { substantial += 1 }
+          if total >= count || substantial >= changedPixelThreshold { return true }
         }
         // Authored noise thresholds, not a proof that all controls stayed
         // unchanged. AX/input metadata covers smaller semantic changes.
-        return Double(total) / Double(count) >= 1
-          || Double(substantial) / Double(count) >= 0.001
+        return false
       }
     }
     if changed { comparisonBaseline = frame }

@@ -21,6 +21,7 @@ import QuartzCore
   private var anchor: GuidanceScrollAnchor?
   private var previous = CGPoint.zero
   private var latestTime: TimeInterval = 0
+  private var lastMatchedTime: TimeInterval?
   private var sampleDeadline: TimeInterval = 0
   private var pending: GuidanceObservationFrame?
   private var worker: Task<Void, Never>?
@@ -141,11 +142,15 @@ import QuartzCore
       self.panel = panel
     }
     let origin = CGPoint(x: dx, y: -dy)
+    let interval = frame.contentTime - (lastMatchedTime ?? frame.contentTime)
+    lastMatchedTime = frame.contentTime
     if let annotation, annotation.frame.origin != origin {
       if panel?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
         NSAnimationContext.runAnimationGroup { context in
-          context.duration = 0.065
-          context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          // Match the measured sample cadence. Easing to a halt on every
+          // individual update makes continuous trackpad motion pulse.
+          context.duration = min(0.075, max(1.0 / 120, interval))
+          context.timingFunction = CAMediaTimingFunction(name: .linear)
           annotation.animator().setFrameOrigin(origin)
         }
       } else {
@@ -181,6 +186,7 @@ import QuartzCore
     anchor = nil
     previous = .zero
     latestTime = 0
+    lastMatchedTime = nil
     sampleDeadline = 0
     panel?.orderOut(nil)
     panel?.contentView = nil

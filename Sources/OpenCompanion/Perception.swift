@@ -254,31 +254,20 @@ actor CaptureService {
     let frameID = UUID()
     let imageWidth = image.width
     let imageHeight = image.height
-    let bitmap = NSBitmapImageRep(cgImage: image)
-    guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8])
-    else { throw ProviderError.message("Screen image could not be encoded.") }
+    // Run both local observations while encoding the exact same cropped pixels.
+    // Vision can read that image directly, avoiding a JPEG round trip.
+    let pixels = image
+    async let text = Self.recognizeText(in: pixels, fast: fastGuidance)
     let captureSourceRect = sourceRect
     async let accessibilityResult = AccessibilityService.describe(
       pid: foregroundPID, frameID: frameID,
       primaryTop: Double(screens[CGMainDisplayID()]?.maxY ?? rect.maxY),
       sourceRect: captureSourceRect,
       scope: scope, budget: fastGuidance ? 0.25 : 1.2)
-    let ocr = try await Task.detached(priority: .userInitiated) { @Sendable in
-      let request = VNRecognizeTextRequest()
-      request.recognitionLevel = fastGuidance ? .fast : .accurate
-      try VNImageRequestHandler(data: data).perform([request])
-      return (request.results ?? []).prefix(250).compactMap { observation in
-        let label = ScreenGrounding.firstNonemptyLabel([
-          observation.topCandidates(1).first?.string
-        ])
-        guard !label.isEmpty,
-          let bounds = ScreenGrounding.normalizedOCRRect(observation.boundingBox)
-        else {
-          return nil as OCRGroundingObservation?
-        }
-        return OCRGroundingObservation(label: label, bounds: bounds)
-      }
-    }.value
+    let bitmap = NSBitmapImageRep(cgImage: pixels)
+    guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8])
+    else { throw ProviderError.message("Screen image could not be encoded.") }
+    let ocr = try await text
     let accessibility = await accessibilityResult
     try Task.checkCancellation()
     let context = CaptureGroundingContext.make(
@@ -293,6 +282,27 @@ actor CaptureService {
       semanticText: context.text, groundingCandidates: context.candidates,
       imageWidth: imageWidth, imageHeight: imageHeight
     )
+  }
+
+  static func recognizeText(in image: CGImage, fast: Bool) throws -> [OCRGroundingObservation] {
+    try Task.checkCancellation()
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = fast ? .fast : .accurate
+    do {
+      try VNImageRequestHandler(cgImage: image).perform([request])
+    } catch {
+      // A readable screenshot still supports pixel targets when Vision is unavailable.
+      try Task.checkCancellation()
+      return []
+    }
+    try Task.checkCancellation()
+    return (request.results ?? []).prefix(250).compactMap { observation in
+      let label = ScreenGrounding.firstNonemptyLabel([observation.topCandidates(1).first?.string])
+      guard !label.isEmpty,
+        let bounds = ScreenGrounding.normalizedOCRRect(observation.boundingBox)
+      else { return nil }
+      return OCRGroundingObservation(label: label, bounds: bounds)
+    }
   }
 }
 enum AccessibilityService {

@@ -25,6 +25,17 @@ struct GuidanceScrollAnchorTests {
     #expect(anchor.offset(in: try frame([.zero], changedSidebar: true), near: .zero) == .zero)
   }
 
+  @Test func compactIconTracksFractionalBoundsButRefusesADistantTwin() throws {
+    let icon = CGRect(x: 32.1 / 128, y: 12.2 / 64, width: 3.1 / 128, height: 3.0 / 64)
+    let anchor = try #require(
+      GuidanceScrollAnchor(target: icon, width: width, height: height, pixels: pixels([.zero])))
+    let movement = CGPoint(x: 3, y: 6)
+    let distant = CGPoint(x: 60, y: 0)
+    #expect(anchor.offset(in: try frame([movement]), near: .zero) == movement)
+    #expect(anchor.offset(in: try frame([movement, distant]), near: .zero) == nil)
+    #expect(anchor.offset(in: try frame([distant]), near: .zero) == nil)
+  }
+
   @Test func rejectsRepetitionInEitherFrameAndInsufficientTexture() throws {
     #expect(makeAnchor(pixels([])) == nil)
     #expect(makeAnchor(pixels([.zero, CGPoint(x: 60, y: 0)])) == nil)

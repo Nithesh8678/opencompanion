@@ -62,11 +62,13 @@ struct GuidanceScrollAnchor: Sendable {
     targetPixels = CGRect(
       x: target.minX * CGFloat(width), y: target.minY * CGFloat(height),
       width: target.width * CGFloat(width), height: target.height * CGFloat(height))
-    let left = Int(ceil(targetPixels.minX))
-    let top = Int(ceil(targetPixels.minY))
-    let right = Int(floor(targetPixels.maxX)) - 1
-    let bottom = Int(floor(targetPixels.maxY)) - 1
-    guard right - left >= 4, bottom - top >= 4 else { return nil }
+    // A typical toolbar icon occupies just three or four detector pixels.
+    // Sample pixels whose centers belong to the target, never a neighboring pane.
+    let left = max(0, Int(ceil(targetPixels.minX - 0.5)))
+    let top = max(0, Int(ceil(targetPixels.minY - 0.5)))
+    let right = min(width - 1, Int(ceil(targetPixels.maxX - 0.5)) - 1)
+    let bottom = min(height - 1, Int(ceil(targetPixels.maxY - 0.5)) - 1)
+    guard right - left >= 2, bottom - top >= 2 else { return nil }
     let columns = min(7, right - left + 1)
     let rows = min(7, bottom - top + 1)
     var selected = [Sample]()
@@ -99,7 +101,14 @@ struct GuidanceScrollAnchor: Sendable {
   /// Offsets are integer detector pixels measured from the grounded frame.
   func offset(in frame: GuidanceObservationFrame, near previous: CGPoint) -> CGPoint? {
     guard frame.width == width, frame.height == height else { return nil }
-    return locate(in: frame.pixels, near: previous, wholeScope: false)
+    // Small templates are easier to confuse with repeated toolbar glyphs.
+    // Require uniqueness across the whole new frame as well as bounded travel.
+    let compact = min(targetPixels.width, targetPixels.height) < 5
+    guard let match = locate(in: frame.pixels, near: previous, wholeScope: compact),
+      abs(match.x - previous.x) <= CGFloat(Self.searchRadius),
+      abs(match.y - previous.y) <= CGFloat(Self.searchRadius)
+    else { return nil }
+    return match
   }
 
   private func locate(in pixels: Data, near previous: CGPoint, wholeScope: Bool) -> CGPoint? {

@@ -342,7 +342,9 @@ struct GuidanceObservationDiagnostics: Codable, Equatable, Sendable {
     config.width = sampling.width
     config.height = sampling.height
     config.sourceRect = sampling.sourceRect
-    config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+    // Small, changing regions need frequent samples for continuous scroll motion.
+    // Only the latest detector frame survives a busy consumer.
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
     config.queueDepth = 3
     config.pixelFormat = kCVPixelFormatType_32BGRA
     config.showsCursor = false

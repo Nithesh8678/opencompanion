@@ -12,6 +12,13 @@
 
 The existing guidance benchmark measures model response on authored screenshots. Collect local cursor/render measurements and real end-to-end timings separately. A successful model response can precede a misplaced mark, a missing drawing, or an unsuccessful external action.
 
+## 9 December implementation order
+
+1. Fit the compact island to the published motion samples. Preserve velocity on interruption and keep Reduce Motion immediate. Check the cursor separately using an isolated render surface.
+2. Overlap screen processing and session preparation. Track small controls during scroll and hide ambiguous matches. Check cancellation before sending a turn. Bind the recognition language when recording starts.
+3. Connect completed answers to replayable drawings. Validate stored scenes before rendering and keep replay data out of prompts. Test the transition from waiting to visible text.
+4. Exercise image, diagram and 3D routing with project fixtures. Build a signed archive inside the project. Leave the installed copy unchanged under the project-only deletion rule. Report device and service coverage separately.
+
 ## Results through 2 December 2026
 
 **Time to the first correct highlight.** Two sequential runs sent the same authored screenshot cases through the ChatGPT subscription using `gpt-6.1-terra` at low effort. Both passed 35/35. The clock started before image encoding and stopped at the first model target that matched the expected control. Microphone input, desktop capture and painting the ring were outside this measurement.

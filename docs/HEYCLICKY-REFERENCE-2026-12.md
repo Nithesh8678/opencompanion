@@ -2,6 +2,8 @@
 
 **The latest public Mac release found was 1.1.7, build 76.** Its live Sparkle feed dates it to 21 November at 19:14:43 Pacific, with macOS 14.2 as the minimum. The publisher's latest GitHub release resolves to the same version. The November 6 project inventory covered Mac 1.1.2. The feed also contains intermediate builds 1.1.4 and 1.1.6, without separate Mac feature sections for those versions on the changelog. [Live Mac update feed](https://farzaa.github.io/clicky-releases/appcast.xml) · [Tagged release](https://github.com/farzaa/clicky-releases/releases/tag/v1.1.7) · [Earlier project inventory](HEYCLICKY-PUBLIC-FEATURES.md)
 
+The [public changelog](https://www.heyclicky.com/changelog) still listed 1.1.7 first on 9 December. The measurements below use published footage and previously recorded artifact evidence. No private application content is needed to reproduce the fit.
+
 ## What changed since 1.1.2
 
 | Mac release | Published behavior relevant to OpenCompanion |
@@ -21,6 +23,8 @@ The installed Mac application also identifies itself as 1.1.7 (76). Passive insp
 | Encoded time (s) | 9.33 | 9.40 | 9.47 | 9.53 | 9.60 | 9.67 | 9.73 | 9.93 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Left dark edge (px) | 396 | 413 | 476 | 522 | 544 | 551 | 553 | 552 |
+
+**OpenCompanion reconstruction.** Fit a damped spring with angular frequency 15.4 rad/s and damping ratio 0.84. The fitted start is 36 ms into the first encoded interval. That offset aligns the test samples only. The live animation starts immediately and retains velocity when interrupted. The regression checks the continuous edge against all eight samples within 2.3 reference pixels. Actual compositor timing and the original implementation remain unknown.
 
 The sample uses GIF presentation timestamps rounded to 0.01 s. On each decoded grayscale frame, the edge is the first run of five pixels below intensity 20, scanning from x=190 along y=32. Pixel measurements include compression and rasterization. The measured transition is the **status strip collapsing into a camera island**. A dashboard hover or cursor flight needs its own measurement. Source SHA-256 `2a35ee25923f27a8d5ee5f02275e863e51e44eb5b383ecda6b154312aea2db73`. [Measurement source](https://www.heyclicky.com/assets/changelog/heyclicky-1.1.4-island-bg.gif)
 

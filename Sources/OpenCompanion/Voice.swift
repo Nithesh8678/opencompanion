@@ -2,6 +2,38 @@ import AVFoundation
 import Foundation
 import Speech
 
+enum VoiceRecognitionLanguage {
+  static let preferenceKey = "speechLocale"
+  static let defaultIdentifier = "en-US"
+
+  static var savedIdentifier: String {
+    UserDefaults.standard.string(forKey: preferenceKey) ?? defaultIdentifier
+  }
+
+  static func name(_ locale: Locale) -> String {
+    Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
+  }
+
+  // Speech can omit a region's usual script (zh_TW for zh-Hant-TW).
+  // Expand the script but keep the explicitly selected dialect and variant.
+  static func equivalent(_ lhs: Locale, _ rhs: Locale) -> Bool {
+    lhs.language.languageCode == rhs.language.languageCode && lhs.region == rhs.region
+      && lhs.variant == rhs.variant
+      && lhs.language.maximalIdentifier == rhs.language.maximalIdentifier
+  }
+
+  static func match(_ identifier: String, in locales: some Collection<Locale>) -> Locale? {
+    if let exact = locales.first(where: { $0.identifier == identifier }) { return exact }
+    let selection = Locale(identifier: identifier)
+    return locales.first { equivalent(selection, $0) }
+  }
+
+  static let unsupportedMessage =
+    "This Mac doesn’t support the selected recognition language. Choose another in OpenCompanion Settings → Voice."
+  static let noLanguagesMessage =
+    "macOS currently reports no speech recognition languages. Try again later or type your question."
+}
+
 struct VoiceRecognitionUpdate: Sendable {
   let text: String?
   let final: Bool
@@ -225,6 +257,7 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var recognizer: SFSpeechRecognizer?
   private var input = VoiceInputStateMachine()
+  private var inputLanguage: String?
   private var tailTask: Task<Void, Never>?
   private var microphoneLevelSession: VoiceMicrophoneLevelSession?
   private struct UtteranceRecord {
@@ -476,16 +509,31 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
 
   /// Synchronous setup closes the keyDown -> scheduled Task race. Async startup
   /// never creates a new session and cannot revive a released/cancelled one.
-  func beginInput(id: UUID, mode: VoiceInputMode) {
+  func beginInput(
+    id: UUID, mode: VoiceInputMode, language: String = VoiceRecognitionLanguage.savedIdentifier
+  ) {
     cancelInput()
+    inputLanguage = language
     input.begin(id: id, mode: mode)
     onInputLevel?(id, 0)
     publishInputState()
   }
 
+  func preparingLocale(id: UUID, supported: Set<Locale>) throws -> Locale {
+    try requirePreparing(id)
+    guard let inputLanguage else { throw CancellationError() }
+    guard !supported.isEmpty else {
+      throw ProviderError.message(VoiceRecognitionLanguage.noLanguagesMessage)
+    }
+    guard let locale = VoiceRecognitionLanguage.match(inputLanguage, in: supported) else {
+      throw ProviderError.message(VoiceRecognitionLanguage.unsupportedMessage)
+    }
+    return locale
+  }
+
   func startListening(id: UUID) async throws {
     do {
-      try requirePreparing(id)
+      let locale = try preparingLocale(id: id, supported: SFSpeechRecognizer.supportedLocales())
       let mic = await AVCaptureDevice.requestAccess(for: .audio)
       try requirePreparing(id)
       guard mic else {
@@ -500,11 +548,12 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
           "Allow Speech Recognition for OpenCompanion in System Settings → Privacy & Security → Speech Recognition, then try voice again. Text input remains available."
         )
       }
-      let locale = Locale(
-        identifier: UserDefaults.standard.string(forKey: "speechLocale") ?? "en-US")
-      guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+      guard let recognizer = SFSpeechRecognizer(locale: locale),
+        VoiceRecognitionLanguage.equivalent(recognizer.locale, locale)
+      else { throw ProviderError.message(VoiceRecognitionLanguage.unsupportedMessage) }
+      guard recognizer.isAvailable else {
         throw ProviderError.message(
-          "Speech recognition is unavailable for this language or network. Try again or use text input."
+          "Speech recognition for \(VoiceRecognitionLanguage.name(locale)) is temporarily unavailable. Try again, type your question, or choose another language in OpenCompanion Settings → Voice."
         )
       }
       try requirePreparing(id)
@@ -676,6 +725,7 @@ final class VoiceUtteranceTokens: @unchecked Sendable {
   }
 
   private func cleanupRecognition() {
+    inputLanguage = nil
     stopAudioCapture()
     request?.endAudio()
     request = nil

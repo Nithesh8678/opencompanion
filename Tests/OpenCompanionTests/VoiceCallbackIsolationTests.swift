@@ -5,6 +5,56 @@ import Testing
 @testable import OpenCompanion
 
 @Suite struct VoiceCallbackIsolationTests {
+  @Test func savedSpeechLocaleMatchesMacSpellingWithoutChangingDialectOrScript() {
+    let english = Locale(identifier: "en_US")
+    let traditional = Locale(identifier: "zh_Hant_TW")
+    let choices = [Locale(identifier: "en_GB"), english, traditional]
+    let defaultID = VoiceRecognitionLanguage.defaultIdentifier
+    #expect(VoiceRecognitionLanguage.match(defaultID, in: choices) == english)
+    #expect(VoiceRecognitionLanguage.match("zh-Hant-TW", in: choices) == traditional)
+    #expect(VoiceRecognitionLanguage.match("zh-Hans-TW", in: choices) == nil)
+    #expect(VoiceRecognitionLanguage.match("en-IN", in: choices) == nil)
+    #expect(VoiceRecognitionLanguage.match("en", in: choices) == nil)
+    #expect(VoiceRecognitionLanguage.match("und-US", in: choices) == nil)
+  }
+
+  @Test @MainActor func eachRecordingOwnsItsLanguageFromKeyDownUntilCancellation() throws {
+    let service = VoiceService()
+    let first = UUID()
+    let next = UUID()
+    let english = Locale(identifier: "en_US")
+    let french = Locale(identifier: "fr_FR")
+    let choices: Set<Locale> = [english, french]
+    var preference = "fr-FR"
+    service.beginInput(id: first, mode: .pushToTalk, language: preference)
+    preference = "en-US"
+    #expect(try service.preparingLocale(id: first, supported: choices) == french)
+    service.beginInput(id: next, mode: .manualReview, language: preference)
+    #expect(throws: CancellationError.self) {
+      try service.preparingLocale(id: first, supported: choices)
+    }
+    #expect(try service.preparingLocale(id: next, supported: choices) == english)
+    service.cancelInput()
+    #expect(throws: CancellationError.self) {
+      try service.preparingLocale(id: next, supported: choices)
+    }
+  }
+
+  @Test @MainActor func unsupportedSpeechLocaleOffersRecoveryBeforeMicrophoneAccess() {
+    let service = VoiceService()
+    let id = UUID()
+    service.beginInput(id: id, mode: .pushToTalk, language: "fr-CA")
+    defer { service.cancelInput() }
+    let unsupported = #expect(throws: ProviderError.self) {
+      try service.preparingLocale(id: id, supported: [Locale(identifier: "fr_FR")])
+    }
+    #expect(unsupported?.localizedDescription.contains("Settings → Voice") == true)
+    let unavailable = #expect(throws: ProviderError.self) {
+      try service.preparingLocale(id: id, supported: [])
+    }
+    #expect(unavailable?.localizedDescription.contains("type your question") == true)
+  }
+
   @Test @MainActor func authorizationCompletionCanArriveOnABackgroundQueue() async {
     let status = await VoiceService.speechAuthorization { completion in
       DispatchQueue.global().async {

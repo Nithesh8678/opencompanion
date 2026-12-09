@@ -15,7 +15,9 @@ import SwiftUI
   @State private var feedback: String?
   @State private var feedbackIsError = false
   @State private var permissions = CompanionPermissionSnapshot.current()
-  @AppStorage("speechLocale") private var speechLocale = "en-US"
+  @AppStorage(VoiceRecognitionLanguage.preferenceKey)
+  private var speechLocale = VoiceRecognitionLanguage.defaultIdentifier
+  @State private var recognitionLocales: [Locale]?
 
   var body: some View {
     HStack(spacing: 0) {
@@ -215,23 +217,16 @@ import SwiftUI
         }
       }
       settingsGroup("Speech recognition") {
-        Text("Recognition language").fontWeight(.medium)
-        Picker("Recognition language", selection: $speechLocale) {
-          if !Self.recognitionLocales.contains(where: { $0.identifier == speechLocale }) {
-            Text("Unavailable: \(speechLocale)").tag(speechLocale)
-          }
-          ForEach(Self.recognitionLocales, id: \.identifier) { locale in
-            Text(
-              Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
-            )
-            .tag(locale.identifier)
-          }
-        }
-        .labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("companion.settings.speechLocale")
+        if let recognitionLocales { languagePicker(recognitionLocales) }
         detail(
-          "Saved automatically for your next recording. Apple Speech runs on-device when available; otherwise Apple may process audio."
+          "Changes apply to your next recording. Apple Speech runs on this Mac when available. Otherwise Apple may process audio."
         )
+      }
+      .onAppear {
+        recognitionLocales = SFSpeechRecognizer.supportedLocales().sorted {
+          VoiceRecognitionLanguage.name($0).localizedStandardCompare(
+            VoiceRecognitionLanguage.name($1)) == .orderedAscending
+        }
       }
       settingsGroup("Talk your way") {
         instruction(
@@ -670,11 +665,28 @@ import SwiftUI
     return build.map { "Version \(version) (\($0))" } ?? "Version \(version)"
   }
 
-  private static let recognitionLocales = SFSpeechRecognizer.supportedLocales().sorted {
-    (Locale.current.localizedString(forIdentifier: $0.identifier) ?? $0.identifier)
-      .localizedStandardCompare(
-        Locale.current.localizedString(forIdentifier: $1.identifier) ?? $1.identifier)
-      == .orderedAscending
+  @ViewBuilder private func languagePicker(_ locales: [Locale]) -> some View {
+    if locales.isEmpty {
+      detail(VoiceRecognitionLanguage.noLanguagesMessage)
+    } else {
+      let selected = VoiceRecognitionLanguage.match(speechLocale, in: locales)
+      let selection = Binding(
+        get: { selected?.identifier ?? speechLocale },
+        set: { speechLocale = $0 })
+      Text("Recognition language").fontWeight(.medium)
+      Picker("Recognition language", selection: selection) {
+        if selected == nil {
+          let name = VoiceRecognitionLanguage.name(Locale(identifier: speechLocale))
+          Text("\(name) is unavailable").tag(speechLocale).disabled(true)
+        }
+        ForEach(locales, id: \.identifier) { locale in
+          Text(VoiceRecognitionLanguage.name(locale)).tag(locale.identifier)
+        }
+      }
+      .labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
+      .accessibilityIdentifier("companion.settings.speechLocale")
+      if selected == nil { detail("Choose another language before your next recording.") }
+    }
   }
 }
 

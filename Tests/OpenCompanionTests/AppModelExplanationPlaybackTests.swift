@@ -63,6 +63,58 @@ import Testing
     #expect(!stale)
   }
 
+  @Test func generatedLabelsLeadIntoSpeechAndResolveBackToNamedParts() throws {
+    let document = try SceneDocument(nodes: [
+      SceneNode(id: "board", kind: .rectangle, width: 140, height: 64,
+        accessibilityLabel: "Processor"),
+      SceneNode(id: "caption", kind: .text, text: "Stage 1: Processor (CPU)"),
+      SceneNode(id: "channel", kind: .text, text: "Data bus — carries bytes"),
+      SceneNode(id: "cache", kind: .text, text: "Cache"),
+    ]).validated()
+    let text = "🖥 Start at the processor. Follow the data bus to the caches."
+    var tour = NarratedPointing(document: document, text: text, initial: nil)
+    #expect(tour.target == "board")
+    let bus = (text as NSString).range(of: "data bus").location
+    let before = tour.advance(to: bus, in: document)
+    #expect(!before && tour.target == "board")
+    let moved = tour.advance(to: bus + 1, in: document)
+    #expect(moved && tour.target == "channel")
+    let finished = tour.advance(to: text.utf16.count, in: document)
+    #expect(finished && tour.target == "cache")
+  }
+
+  @Test func generatedSpatialLabelsSupportAbbreviationsAndPrintedSubscripts() throws {
+    let nodes: [SceneNode] = [
+      .init(id: "one", kind: .mesh, spatial3D: .init(geometry: .sphere(radius: 0.5))),
+      .init(id: "two", kind: .mesh, spatial3D: .init(geometry: .sphere(radius: 0.5))),
+      .init(id: "first", kind: .text, width: 180, height: 42, text: "Adenosine triphosphate (ATP)",
+        spatial3D: .init(labelAnchor: .init(targetID: "one"))),
+      .init(id: "second", kind: .text, width: 120, height: 42, text: "CO₂",
+        spatial3D: .init(labelAnchor: .init(targetID: "two"))),
+    ]
+    let document = try SceneDocument(nodes: nodes).validated()
+    let text = "ATP stores energy. Now look at CO2."
+    var tour = NarratedPointing(document: document, text: text, initial: nil)
+    #expect(tour.target == "one")
+    let moved = tour.advance(to: text.utf16.count, in: document)
+    #expect(moved && tour.target == "two")
+  }
+
+  @Test func ambiguousShortNamesAndDelayedMentionsDoNotLaunchAnEarlyFlight() throws {
+    let document = try SceneDocument(nodes: [
+      SceneNode(id: "a", kind: .text, text: "Lens — front"),
+      SceneNode(id: "b", kind: .text, text: "Lens — rear"),
+      SceneNode(id: "c", kind: .text, text: "Sensor"),
+    ]).validated()
+    let text = "Each lens bends incoming rays toward the sensor."
+    var tour = NarratedPointing(document: document, text: text, initial: nil)
+    #expect(tour.target == nil)
+    let early = tour.advance(to: 12, in: document)
+    #expect(!early && tour.target == nil)
+    let moved = tour.advance(to: text.utf16.count, in: document)
+    #expect(moved && tour.target == "c")
+  }
+
   @Test func partFocusStartsAfterItsRenderAndEndsBeforeTheNextPartNarration() throws {
     let fixture = Fixture()
     let model = fixture.model

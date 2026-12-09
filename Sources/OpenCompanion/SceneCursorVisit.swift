@@ -72,8 +72,12 @@ struct SceneCursorVisit: Sendable {
     // Preserve a landed gesture while the same animated feature drifts.
     // A large re-projection gets a fresh landing only at its new location.
     let end = Self.bodyCenter(for: point)
-    if uptime < contactAt || hypot(current.point.x - end.x, current.point.y - end.y) > 6 {
+    if hypot(current.point.x - end.x, current.point.y - end.y) > 6 {
       contactAt = uptime + flight.duration
+    } else {
+      // A continuously animated mesh can publish every frame. Once the tip
+      // catches up, let the halo settle even if the mesh never stands still.
+      contactAt = min(contactAt, uptime + flight.duration)
     }
     began = uptime
     return true

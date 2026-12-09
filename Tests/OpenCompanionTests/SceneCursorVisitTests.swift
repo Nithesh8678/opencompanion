@@ -56,6 +56,25 @@ struct SceneCursorVisitTests {
     #expect(visit.pose(at: 12.08)?.travelling == false)
   }
 
+  @Test func continuouslyMovingPartStillGetsALandingHalo() throws {
+    let owner = try authority()
+    var visit = try #require(
+      SceneCursorVisit(authority: owner, from: origin, point: target, bounds: bounds, at: 10))
+    for frame in 1...120 {
+      let time = 10 + Double(frame) / 60
+      let next = CGPoint(x: target.x + CGFloat(frame) * 0.5, y: target.y)
+      let accepted = visit.update(authority: owner, point: next, bounds: bounds, at: time)
+      #expect(accepted)
+    }
+    let emphasis = try #require(visit.emphasis(at: 12, reduceMotion: false))
+    #expect(emphasis.opacity > 0.6)
+    let moved = visit.update(
+      authority: owner, point: CGPoint(x: -800, y: 0),
+      bounds: bounds, at: 12.01)
+    #expect(moved)
+    #expect(visit.emphasis(at: 12.01, reduceMotion: false) == nil)
+  }
+
   @Test func teachingCaptionOpensAwayFromCenterAndLeavesThePointClear() {
     let display = CGRect(x: 0, y: 0, width: 1_440, height: 900)
     let tray = CGRect(x: 520, y: 230, width: 400, height: 440)

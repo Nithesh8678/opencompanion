@@ -47,6 +47,8 @@ struct CursorCompanionSnapshot: Codable {
     let evidence: ScreenEvidenceIdentity
     let capturedAt: TimeInterval
     let labelFrame: CGRect
+    let fullyVisibleLabel: String?
+    let isManualExplanation: Bool
     let prefixWidths: [CGFloat]
     let ellipse: CGRect?
   }
@@ -312,9 +314,17 @@ struct CursorCompanionSnapshot: Codable {
   @discardableResult func beginGuidanceNarration(
     text: String, context: VoiceNarrationContext, nativeSpeech: Bool
   ) -> Bool {
-    guard let evidence = model?.evidence else { return false }
+    guard let evidence = model?.evidence, generation == context.generation,
+      model?.taskGeneration == context.generation
+    else { return false }
     let source = guidance?.evidence ?? ScreenEvidenceIdentity(evidence)
     guard source.matches(evidence) else { return false }
+    if !nativeSpeech, let visibleLabel = guidance?.fullyVisibleLabel,
+      visibleLabel == text.trimmingCharacters(in: .whitespacesAndNewlines)
+    {
+      clearGuidanceExplanation()
+      return false
+    }
     let accepted = beginCaption(
       text: text, context: context, nativeSpeech: nativeSpeech,
       guidanceCaption: true)
@@ -603,8 +613,8 @@ struct CursorCompanionSnapshot: Codable {
       annotationLayout.map {
         GuidanceAnnotationLayout.globalLabelFrame($0, display: display)
       } ?? GuidanceAnnotationLayout.labelFrame(target: target, display: display)
-    let widths = GuidanceAnnotationLayout.labelPrefixWidths(
-      text: GuidanceAnnotationLayout.labelText(target: target))
+    let label = GuidanceAnnotationLayout.labelText(target: target)
+    let widths = GuidanceAnnotationLayout.labelPrefixWidths(text: label)
     let ellipse = target.shape == "ellipse" ? targetFrame : nil
     let destination =
       ellipse.map { Self.ellipsePoint($0, progress: 0) }
@@ -620,11 +630,16 @@ struct CursorCompanionSnapshot: Codable {
       ? 0.35
       : GuidanceAnnotationLayout.labelFadeDuration + Double(max(0, widths.count - 1))
         * GuidanceAnnotationLayout.glyphInterval
+    let labelFits = !labelFrame.isEmpty
+      && GuidanceAnnotationLayout.labelSize(text: label).width <= labelFrame.width
     guidance = Guidance(
       flight: flight, began: now,
       expires: now + (reduceMotion ? 0 : flight.duration + writing) + 0.35,
       evidence: ScreenEvidenceIdentity(evidence), capturedAt: evidence.capturedAt,
-      labelFrame: labelFrame, prefixWidths: widths, ellipse: ellipse)
+      labelFrame: labelFrame,
+      fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+      isManualExplanation: target.advanceOn == "manual" && target.awaitUser != true,
+      prefixWidths: widths, ellipse: ellipse)
     // A short attached label is not a substitute for the full screen answer.
     // Reveal the explanation beside the follower after its pointing animation.
     if target.advanceOn == "manual",
@@ -814,7 +829,9 @@ struct CursorCompanionSnapshot: Codable {
         y.advance(by: min(elapsed, 0.1))
       }
     }
-    if guidance == nil || narration != nil {
+    // Native ranges follow real speech. A silent explanatory caption waits
+    // for the cursor to finish pointing and resume following the user's mouse.
+    if guidance == nil || (narration != nil && guidance?.isManualExplanation == false) {
       if var owned = narration {
         let previous = owned.visibleText
         if owned.advance(by: min(elapsed, 0.1), reduceMotion: reduceMotion) {

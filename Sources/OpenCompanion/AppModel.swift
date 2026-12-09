@@ -731,14 +731,12 @@ struct ResponseInputPlan: Sendable {
     turnSpeaksAloud = speakAloud
     voiceNotice = nil
     error = nil
-    generation += 1
-    let current = generation
     activeGuidanceRequest = declaredGuidance
     var outputPolicy = policy
     outputPolicy.requestsNextSteps =
       policy.route == .conversation && nextStepPreferences.allows(at: Date())
     let turnPolicy = outputPolicy
-    configureResponseOutput(turnPolicy)
+    let current = beginResponseGeneration(turnPolicy)
     record("response.route.\(policy.route.rawValue)")
     acceptedGuidanceTarget = false
     guidanceNarration = nil
@@ -1118,6 +1116,14 @@ struct ResponseInputPlan: Sendable {
     guard pid > 0, guidanceForegroundPID() == pid else {
       throw ProviderError.message("The active app changed. Ask for screen guidance again.")
     }
+  }
+
+  /// Stop retires its generation. A new response needs a distinct generation
+  /// before any of its cursor, narration or provider output can be admitted.
+  @discardableResult func beginResponseGeneration(_ policy: ResponsePolicy) -> UInt64 {
+    generation += 1
+    configureResponseOutput(policy)
+    return generation
   }
 
   /// Declare output ownership once for the current turn, independent of any

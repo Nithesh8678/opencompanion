@@ -163,7 +163,7 @@ enum CursorCompanionAcceptance {
     model.stop()
     model.busy = true
     model.state = "Thinking"
-    model.configureResponseOutput(
+    model.beginResponseGeneration(
       .resolve(text: "Show me where to click on this screen", screenGuidanceEnabled: true))
     cursor.beginResponse(generation: model.taskGeneration, isGuidance: true)
     let fixture = ScreenEvidence(
@@ -255,7 +255,7 @@ enum CursorCompanionAcceptance {
     // Queue a different public explanation, then invalidate its actual source
     // while the new flight is active. It must never reveal after that flight.
     model.stop()
-    model.configureResponseOutput(
+    model.beginResponseGeneration(
       .resolve(text: "Show me this control on screen", screenGuidanceEnabled: true))
     model.busy = true
     model.state = "Thinking"

@@ -104,4 +104,47 @@ import Testing
     let ordinary = cursor.beginNarration(text: "Explain", context: context, nativeSpeech: false)
     #expect(!guidance && ordinary)
   }
+
+  @Test func silentLabelIsShownOnceAndAClippedOrSpokenAnswerKeepsItsCaption() {
+    let model = AppModel(acceptanceMode: true)
+    let display = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let evidence = ScreenEvidence(
+      frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime,
+      displayID: 1, foregroundPID: 42, foregroundName: "Public fixture",
+      screenRect: display, image: Data(), semanticText: "")
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), guidanceForegroundPID: { 42 })
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    model.stop()
+    let stopped = model.taskGeneration
+    let current = model.beginResponseGeneration(
+      .init(route: .screenGuidance, includesExistingNotebook: false))
+    #expect(current > stopped)
+    model.busy = true
+    model.evidence = evidence
+    cursor.beginResponse(generation: current, isGuidance: true)
+    let target = ProviderTarget(
+      x: 0.2, y: 0.2, width: 0.1, height: 0.1, instruction: "Open menu", label: "Open menu",
+      shape: "roundedRectangle", advanceOn: "manual")
+    _ = cursor.guide(target: target, evidence: evidence, generation: current)
+    let context = VoiceNarrationContext(generation: current, narrationID: UUID())
+    #expect(
+      !cursor.beginGuidanceNarration(
+        text: target.instruction, context: context, nativeSpeech: false))
+    #expect(cursor.snapshot.text.isEmpty && !cursor.snapshot.following)
+    #expect(
+      cursor.beginGuidanceNarration(text: target.instruction, context: context, nativeSpeech: true))
+    let clipped = GuidanceAnnotationLayout(
+      target: CGRect(x: 160, y: 120, width: 80, height: 60),
+      label: CGRect(x: 160, y: 180, width: 24, height: 24))
+    _ = cursor.guide(
+      target: target, evidence: evidence, generation: current, annotationLayout: clipped)
+    #expect(
+      cursor.beginGuidanceNarration(
+        text: target.instruction, context: .init(generation: current, narrationID: UUID()),
+        nativeSpeech: false))
+  }
 }

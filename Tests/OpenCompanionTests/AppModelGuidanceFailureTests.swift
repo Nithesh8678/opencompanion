@@ -7,6 +7,36 @@ import Testing
 /// The production failure boundary is exercised without starting a provider,
 /// microphone, capture, window, or user's local library.
 @Suite @MainActor struct AppModelGuidanceFailureTests {
+  @Test func freshResponseAfterStopAdmitsSilentGuidanceAndRejectsTheRetiredGeneration() throws {
+    var marks = 0
+    let model = AppModel(
+      acceptanceMode: true, guidanceForegroundPID: { 42 },
+      presentGuidancePanel: { panel in
+        #expect(!panel.isVisible)
+        marks += 1
+      })
+    defer { model.stop() }
+    model.configuration.speechEnabled = false
+    model.stop()
+    let stopped = model.taskGeneration
+    let current = model.beginResponseGeneration(guidancePolicy)
+    let frame = ScreenEvidence(
+      frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime,
+      displayID: 1, foregroundPID: 42, foregroundName: "Public synthetic fixture",
+      screenRect: .init(x: 0, y: 0, width: 800, height: 600), image: Data(), semanticText: "")
+    model.evidence = frame
+    let unit = ProviderUnit(
+      type: "target",
+      target: .init(x: 0.1, y: 0.2, width: 0.1, height: 0.1, instruction: "Select menu",
+                    label: "Menu", shape: "ellipse", advanceOn: "manual"))
+    #expect(throws: CancellationError.self) {
+      try model.accept(unit, generation: stopped, expectedEvidence: ScreenEvidenceIdentity(frame))
+    }
+    #expect(marks == 0 && model.messages.isEmpty)
+    try model.accept(unit, generation: current, expectedEvidence: ScreenEvidenceIdentity(frame))
+    #expect(marks == 1 && model.messages.last?.text == "Select menu")
+  }
+
   @Test func currentGuidanceFailureRemainsVisibleWithoutChangingConversationOrNotebook() throws {
     let model = fixture()
     defer { model.stop() }

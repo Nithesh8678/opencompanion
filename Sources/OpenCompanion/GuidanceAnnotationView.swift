@@ -204,7 +204,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    textLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    textLayer.contentsScale = window?.backingScaleFactor ?? 2
   }
 
   override func viewDidChangeBackingProperties() {
@@ -350,7 +350,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     textLayer.alignmentMode = .left
     textLayer.truncationMode = .end
     textLayer.isWrapped = false
-    textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+    textLayer.contentsScale = 2
     labelLayer.addSublayer(textLayer)
     textMask.backgroundColor = NSColor.white.cgColor
     textMask.anchorPoint = .zero

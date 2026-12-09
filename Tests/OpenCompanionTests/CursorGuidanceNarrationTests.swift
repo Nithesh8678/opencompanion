@@ -4,6 +4,21 @@ import Testing
 @testable import OpenCompanion
 
 @Suite @MainActor struct CursorGuidanceNarrationTests {
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_OFFSCREEN_CURSOR"] == "1"))
+  func isolatedCursorAcceptance() async throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let output = root.appendingPathComponent(".build/cursor-acceptance")
+      .appendingPathComponent(UUID().uuidString)
+    print("Offscreen cursor evidence at \(output.path)")
+    try await CursorCompanionAcceptance.runOffscreen(output: output)
+    let receipt = try JSONSerialization.jsonObject(
+      with: Data(contentsOf: output.appendingPathComponent("cursor-acceptance.json"))) as? [String: Any]
+    #expect(receipt?["result"] as? String == "passed")
+    #expect(receipt?["mode"] as? String == "offscreen")
+    #expect(receipt?["frontmostUnchanged"] == nil)
+  }
+
   @Test func returningFromAnExclusionWakesTheFollowerWithoutPaintingARevokedFlight() throws {
     let model = AppModel(acceptanceMode: true)
     let display = try #require(NSScreen.main).frame
@@ -106,14 +121,14 @@ import Testing
   }
 
   @Test func silentLabelIsShownOnceAndAClippedOrSpokenAnswerKeepsItsCaption() {
-    let model = AppModel(acceptanceMode: true)
+    let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
     let display = CGRect(x: 0, y: 0, width: 800, height: 600)
     let evidence = ScreenEvidence(
       frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime,
       displayID: 1, foregroundPID: 42, foregroundName: "Public fixture",
       screenRect: display, image: Data(), semanticText: "")
     let cursor = CursorCompanionCoordinator(
-      model: model, observePointer: false, preferences: .init(), guidanceForegroundPID: { 42 })
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
     defer {
       cursor.shutdown()
       model.stop()

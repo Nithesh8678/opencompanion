@@ -59,14 +59,20 @@ struct CursorCompanionSnapshot: Codable {
   private let exclusionFrames: () -> [CGRect]
   let observesPointer: Bool
   private let guidanceForegroundPID: () -> pid_t?
-  private var preferences = CursorCompanionPreferences.load()
+  private var preferences: CursorCompanionPreferences
+  // An unordered acceptance panel has no display link. Its clock drives the
+  // same frame update against a fixed display without observing the desktop.
+  private let fixtureDisplay: CGRect?
+  private var fixtureMounted = false
+  private var fixtureClock: Task<Void, Never>?
+  private var mounted: Bool { fixtureDisplay == nil ? panel.isVisible : fixtureMounted }
   private var subscriptions = Set<AnyCancellable>()
   private var globalMouse: Any?
   private var localMouse: Any?
   private var link: CADisplayLink?
   private var scheduledUpdate = false
   private var suspended = false
-  private var pointer = NSEvent.mouseLocation
+  private var pointer: CGPoint
   private var x = NotchSpring(0, frequency: 38)
   private var y = NotchSpring(0, frequency: 38)
   private var heading = CursorHeading()
@@ -115,16 +121,25 @@ struct CursorCompanionSnapshot: Codable {
   init(
     model: AppModel, observePointer: Bool = true,
     preferences: CursorCompanionPreferences? = nil,
+    fixture: (display: CGRect, foregroundPID: pid_t)? = nil,
     exclusionFrames: @escaping () -> [CGRect] = { [] },
     guidanceForegroundPID: @escaping () -> pid_t? = {
       NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
   ) {
+    precondition(fixture == nil || !observePointer)
     self.model = model
+    fixtureDisplay = fixture?.display
+    self.preferences = preferences ?? CursorCompanionPreferences.load()
+    if let fixture {
+      pointer = CGPoint(x: fixture.display.midX, y: fixture.display.midY)
+      self.guidanceForegroundPID = { fixture.foregroundPID }
+    } else {
+      pointer = NSEvent.mouseLocation
+      self.guidanceForegroundPID = guidanceForegroundPID
+    }
     observesPointer = observePointer
-    self.guidanceForegroundPID = guidanceForegroundPID
     self.exclusionFrames = exclusionFrames
-    if let preferences { self.preferences = preferences }
     panel = CursorCompanionPanel(
       contentRect: CGRect(x: 0, y: 0, width: 80, height: 60),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -145,6 +160,11 @@ struct CursorCompanionSnapshot: Codable {
     model.objectWillChange.sink { [weak self] in
       MainActor.assumeIsolated { self?.scheduleModelUpdate() }
     }.store(in: &subscriptions)
+    if fixtureDisplay != nil {
+      syntheticReduceMotion = false
+      pointerMoved(to: pointer)
+      return
+    }
     NotificationCenter.default.publisher(for: .cursorCompanionPreferencesDidChange).sink {
       [weak self] _ in
       MainActor.assumeIsolated {
@@ -222,9 +242,10 @@ struct CursorCompanionSnapshot: Codable {
     let sorted = intervals.sorted()
     return CursorCompanionSnapshot(
       generation: generation, phase: phase.rawValue, text: visibleText,
-      frame: panel.frame, bodyCenter: lastBodyCenter, visible: panel.isVisible,
+      frame: panel.frame, bodyCenter: lastBodyCenter, visible: mounted,
       ignoresMouseEvents: panel.ignoresMouseEvents, canBecomeKey: panel.canBecomeKey,
-      following: guidance == nil && sceneVisit == nil, displayLinkRunning: link != nil,
+      following: guidance == nil && sceneVisit == nil,
+      displayLinkRunning: link != nil || fixtureClock != nil,
       callbacks: intervals.count,
       p95CallbackIntervalMS: sorted.isEmpty
         ? 0 : sorted[Int(Double(sorted.count - 1) * 0.95)] * 1_000,
@@ -678,7 +699,7 @@ struct CursorCompanionSnapshot: Codable {
     }
     // NSView's display link does not tick an offscreen window. Mount the first
     // pose (or returning follower) before asking the clock to animate it.
-    if !panel.isVisible { renderNow() }
+    if !mounted { renderNow() }
     wake()
   }
 
@@ -787,7 +808,18 @@ struct CursorCompanionSnapshot: Codable {
       hidePanel()
       return
     }
-    guard panel.isVisible else { return }
+    guard mounted else { return }
+    if fixtureDisplay != nil {
+      guard fixtureClock == nil else { return }
+      lastTick = ProcessInfo.processInfo.systemUptime
+      fixtureClock = Task { @MainActor [weak self] in
+        while !Task.isCancelled, self != nil {
+          do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+          self?.advanceFrame()
+        }
+      }
+      return
+    }
     if link == nil {
       lastTick = ProcessInfo.processInfo.systemUptime
       let clock = view.displayLink(target: self, selector: #selector(tick(_:)))
@@ -810,6 +842,10 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   @objc private func tick(_ sender: CADisplayLink) {
+    advanceFrame()
+  }
+
+  private func advanceFrame() {
     let now = ProcessInfo.processInfo.systemUptime
     let elapsed = max(0, now - lastTick)
     if intervals.count < 2_400 { intervals.append(elapsed) }
@@ -878,7 +914,7 @@ struct CursorCompanionSnapshot: Codable {
     let now = ProcessInfo.processInfo.systemUptime
     // The clock sleeps while the notch conceals the pointer. Recheck a former
     // flight before the first visible layer submission on the way back out.
-    if !panel.isVisible { validateGuidanceFlight(at: now) }
+    if !mounted { validateGuidanceFlight(at: now) }
     var center = CGPoint(x: x.value, y: y.value)
     var rotation: CGFloat = 0
     var text =
@@ -931,16 +967,23 @@ struct CursorCompanionSnapshot: Codable {
     // The full reply remains in Chat. A rolling caption bounds layout work and
     // keeps long answers beside the pointer rather than covering the display.
     visibleText = Self.captionWindow(text)
-    guard
-      let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
-        ?? NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
-    else {
+    let display: CGRect
+    let visibleFrame: CGRect
+    if let fixtureDisplay {
+      display = fixtureDisplay
+      visibleFrame = fixtureDisplay
+    } else if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
+      ?? NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
+    {
+      display = screen.frame
+      visibleFrame = screen.visibleFrame
+    } else {
       hidePanel()
       return
     }
     var placement = CursorCompanionLayout.placement(
       anchor: center, bubbleSize: view.measure(text: visibleText, maxWidth: 300),
-      display: screen.frame, visible: screen.visibleFrame, previous: lastPlacement)
+      display: display, visible: visibleFrame, previous: lastPlacement)
     if sceneVisit != nil {
       placement = SceneCursorVisit.anchoring(placement, bodyCenter: center)
     }
@@ -948,7 +991,7 @@ struct CursorCompanionSnapshot: Codable {
       sceneVisit?.authority == visit.authority
     {
       placement = SceneCursorVisit.avoidingScene(
-        placement, bounds: bounds, display: screen.frame, visible: screen.visibleFrame)
+        placement, bounds: bounds, display: display, visible: visibleFrame)
     }
     if lastRequestedWindowFrame != placement.frame || lastPlacement?.frame != panel.frame {
       panel.setFrame(placement.frame, display: false)
@@ -974,7 +1017,11 @@ struct CursorCompanionSnapshot: Codable {
     if lastBodyCenter.y != center.y { lastBodyVelocity.y = 0 }
     hasRenderedBody = true
     panel.alphaValue = guidanceVisibilitySuspended && isGuidance ? 0 : 1
-    if !panel.isVisible { panel.orderFrontRegardless() }
+    if fixtureDisplay != nil {
+      fixtureMounted = true
+    } else if !panel.isVisible {
+      panel.orderFrontRegardless()
+    }
     if guidance == nil, !firstGlyphRecorded, !visibleText.isEmpty {
       firstGlyphRecorded = true
       timing.firstGlyphRenderSubmissionMS = (now - beganAt) * 1_000
@@ -1087,6 +1134,13 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   func exportSnapshot(to url: URL) async throws {
+    if fixtureDisplay != nil {
+      guard fixtureMounted, !panel.isVisible else {
+        throw ProviderError.message("The isolated cursor must be mounted offscreen.")
+      }
+      try CursorCompanionAcceptance.exportRetainedLayers(view: view, to: url)
+      return
+    }
     guard panel.isVisible else { throw ProviderError.message("Cursor panel is hidden.") }
     let inventory = try await SCShareableContent.excludingDesktopWindows(
       false, onScreenWindowsOnly: true)
@@ -1119,6 +1173,8 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func stopClock() {
+    fixtureClock?.cancel()
+    fixtureClock = nil
     link?.invalidate()
     link = nil
   }
@@ -1127,7 +1183,7 @@ struct CursorCompanionSnapshot: Codable {
     // A visible return starts at the submitted glyph. After an exclusion,
     // resume at the real mouse without repainting the former screen target.
     let target = followTarget
-    let origin = panel.isVisible && !reduceMotion ? lastBodyCenter : target
+    let origin = mounted && !reduceMotion ? lastBodyCenter : target
     x = NotchSpring(origin.x, frequency: 38)
     y = NotchSpring(origin.y, frequency: 38)
     x.target = target.x
@@ -1136,6 +1192,7 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   private func hidePanel() {
+    fixtureMounted = false
     heading = CursorHeading()
     initialized = false
     panel.orderOut(nil)
@@ -1149,6 +1206,7 @@ struct CursorCompanionSnapshot: Codable {
   }
 
   func shutdown() {
+    fixtureMounted = false
     stopClock()
     if let globalMouse { NSEvent.removeMonitor(globalMouse) }
     if let localMouse { NSEvent.removeMonitor(localMouse) }

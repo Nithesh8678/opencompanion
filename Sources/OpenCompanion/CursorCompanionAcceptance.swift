@@ -5,12 +5,70 @@ import QuartzCore
 /// Isolated native acceptance. Synthetic locations drive this app's own panel;
 /// it never injects system input, records audio, or sends private screen content.
 enum CursorCompanionAcceptance {
+  private enum Surface {
+    case native(CompanionShell)
+    case isolated(notch: CGRect, annotation: @MainActor () -> AnnotationPanel?)
+
+    var isNative: Bool {
+      if case .native = self { return true }
+      return false
+    }
+
+    @MainActor func checkFocus(_ foreground: pid_t?) throws {
+      guard isNative else { return }
+      try require(
+        NSApp.keyWindow == nil
+          && NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
+        "Cursor presentation changed foreground focus.")
+    }
+  }
+
   @MainActor static func run(
     cursor: CursorCompanionCoordinator, shell: CompanionShell, model: AppModel, output: URL
   ) async throws {
     guard !cursor.observesPointer, !shell.observesPointer, let screen = NSScreen.main else {
       throw Failure.message("Cursor acceptance requires isolated pointer observation.")
     }
+    let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    try await exercise(
+      cursor: cursor, model: model, output: output, surface: .native(shell),
+      display: screen.frame, displayID: number?.uint32Value ?? 0,
+      foreground: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+  }
+
+  /// The test owns both unordered panels and supplies all pointer positions,
+  /// foreground identity and display bounds. No desktop inventory is needed.
+  @MainActor static func runOffscreen(output: URL) async throws {
+    let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let notch = CGRect(x: 620, y: 868, width: 200, height: 32)
+    let foreground: pid_t = 42
+    var annotation: AnnotationPanel?
+    let model = AppModel(
+      acceptanceMode: true, guidanceForegroundPID: { foreground },
+      presentGuidancePanel: { annotation = $0 }, screenGuidanceEnabled: { true })
+    model.overlay.reduceMotion = { false }
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(),
+      fixture: (display, foreground), exclusionFrames: { [notch] })
+    model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
+    model.onCursorCancelled = { cursor.cancel(generation: $0) }
+    model.onCursorTextPreview = { cursor.accept($1, generation: $0) }
+    model.onCursorTargetPlanned = { generation, target, evidence, layout in
+      cursor.guide(target: target, evidence: evidence, generation: generation, annotationLayout: layout)
+    }
+    model.onGuidanceCaptionStarted = { cursor.beginGuidanceNarration(text: $0, context: $1, nativeSpeech: $2) }
+    model.onNarrationCaptionFinished = { cursor.finishNarration(context: $0) }
+    cursor.onNarrationCaptionCompleted = { [weak model] in model?.completeExplanationCaption(context: $0) }
+    try await exercise(
+      cursor: cursor, model: model, output: output,
+      surface: .isolated(notch: notch, annotation: { annotation }),
+      display: display, displayID: 1, foreground: foreground)
+  }
+
+  @MainActor private static func exercise(
+    cursor: CursorCompanionCoordinator, model: AppModel, output: URL, surface: Surface,
+    display: CGRect, displayID: CGDirectDisplayID, foreground: pid_t?
+  ) async throws {
     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     let originalSpeechEnabled = model.configuration.speechEnabled
     model.configuration.speechEnabled = false
@@ -19,8 +77,6 @@ enum CursorCompanionAcceptance {
       model.configuration.speechEnabled = originalSpeechEnabled
       cursor.shutdown()
     }
-    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    let display = screen.frame
     let first = CGPoint(x: display.midX - 190, y: display.midY + 100)
     cursor.pointerMoved(to: first)
     try await Task.sleep(for: .milliseconds(400))
@@ -138,7 +194,9 @@ enum CursorCompanionAcceptance {
     try await Task.sleep(for: .milliseconds(100))
     try await cursor.exportSnapshot(
       to: output.appendingPathComponent("cursor-restarted-listening.png"))
-    try require(shell.geometry.surface == "tucked", "Cursor feedback expanded the notch dashboard.")
+    if case .native(let shell) = surface {
+      try require(shell.geometry.surface == "tucked", "Cursor feedback expanded the notch dashboard.")
+    }
 
     // Reduce Motion bypasses travel/reveal, including long Unicode captions.
     model.stop()
@@ -168,8 +226,7 @@ enum CursorCompanionAcceptance {
     cursor.beginResponse(generation: model.taskGeneration, isGuidance: true)
     let fixture = ScreenEvidence(
       frameID: UUID(), revision: 1, capturedAt: ProcessInfo.processInfo.systemUptime,
-      displayID: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-        .uint32Value ?? 0,
+      displayID: displayID,
       foregroundPID: foreground ?? 0, foregroundName: "Acceptance fixture", screenRect: display,
       image: Data(), semanticText: "")
     model.evidence = fixture
@@ -192,16 +249,33 @@ enum CursorCompanionAcceptance {
     try await Task.sleep(for: .milliseconds(2_100))
     try require(
       cursor.snapshot.text.isEmpty, "Guidance duplicated its attached label in a cursor caption.")
-    let annotation = try annotationPanel(label: "Open this control")
+    let annotation: AnnotationPanel
+    switch surface {
+    case .native:
+      annotation = try annotationPanel(label: "Open this control")
+    case .isolated(_, let panel):
+      guard let owned = panel(), !owned.isVisible else {
+        throw Failure.message("Expected an unordered fixture annotation.")
+      }
+      annotation = owned
+    }
     let annotationText = try annotationTextLayer(in: annotation)
     try require(
       annotation.ignoresMouseEvents && !annotation.canBecomeKey,
       "Guidance annotation was interactive or able to steal keyboard focus.")
-    try require(
-      annotationText.mask?.animation(forKey: "guidance.labelReveal") == nil,
-      "The attached guidance label had not completed its native glyph reveal.")
-    try await exportAnnotationSnapshot(
-      panel: annotation, to: output.appendingPathComponent("guidance-attached-label.png"))
+    let annotationOutput = output.appendingPathComponent("guidance-attached-label.png")
+    if surface.isNative {
+      try require(
+        annotationText.mask?.animation(forKey: "guidance.labelReveal") == nil,
+        "The attached guidance label had not completed its native glyph reveal.")
+      try await exportAnnotationSnapshot(panel: annotation, to: annotationOutput)
+    } else {
+      guard (annotationText.string as? NSAttributedString)?.string == "Open this control",
+        annotationText.mask?.bounds.width == annotationText.bounds.width,
+        let view = annotation.contentView as? GuidanceAnnotationView
+      else { throw Failure.message("The isolated annotation lost its retained label.") }
+      try writePNG(GuidanceMarkRaster.render(view: view).image, to: annotationOutput)
+    }
     try await cursor.exportSnapshot(
       to: output.appendingPathComponent("cursor-guidance-caption.png"))
     var explanation = unit
@@ -232,7 +306,14 @@ enum CursorCompanionAcceptance {
     }
     model.busy = false
     model.state = "Ready"
-    try await Task.sleep(for: .milliseconds(150))
+    // Seeing the final word precedes its fade, completion callback and clock
+    // shutdown. Check the resulting state within the reading hold.
+    let settleDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while cursor.snapshot.displayLinkRunning && ContinuousClock.now < settleDeadline {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    try JSONEncoder().encode(cursor.snapshot).write(
+      to: output.appendingPathComponent("cursor-manual-hold.json"))
     try require(
       cursor.snapshot.text == answer && !cursor.snapshot.displayLinkRunning,
       "A completed manual answer did not enter its static reading hold.")
@@ -288,8 +369,12 @@ enum CursorCompanionAcceptance {
     try await cursor.exportSnapshot(
       to: output.appendingPathComponent("cursor-invalidated-screen-explanation.png"))
     model.overlay.clear()
-    NotificationCenter.default.post(
-      name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    if surface.isNative {
+      NotificationCenter.default.post(
+        name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    } else {
+      model.invalidateScreenEvidence()
+    }
     try require(
       model.evidence == nil,
       "Display rearrangement retained coordinate authority from an old capture.")
@@ -301,7 +386,11 @@ enum CursorCompanionAcceptance {
     try require(
       rejectedTopologyTarget, "A late target reused coordinates after a display rearrangement.")
 
-    let notch = shell.geometry.cutoutFrame ?? shell.geometry.frame
+    let notch: CGRect
+    switch surface {
+    case .native(let shell): notch = shell.geometry.cutoutFrame ?? shell.geometry.frame
+    case .isolated(let frame, _): notch = frame
+    }
     cursor.pointerMoved(to: CGPoint(x: notch.midX, y: notch.midY))
     try await Task.sleep(for: .milliseconds(80))
     try require(!cursor.snapshot.visible, "Cursor obscured the notch surface.")
@@ -312,10 +401,7 @@ enum CursorCompanionAcceptance {
       cursor.snapshot.visible && !cursor.snapshot.displayLinkRunning
         && cursor.snapshot.text.isEmpty,
       "Stopped response did not return to the quiet settled follower.")
-    try require(
-      NSApp.keyWindow == nil
-        && NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
-      "Cursor presentation changed foreground focus.")
+    try surface.checkFocus(foreground)
     model.busy = true
     model.state = "Thinking"
     cursor.beginResponse(generation: model.taskGeneration)
@@ -329,7 +415,12 @@ enum CursorCompanionAcceptance {
     try require(
       !cursor.snapshot.displayLinkRunning && cursor.snapshot.text == "Done.",
       "A static reading hold kept the display clock running.")
-    try await Task.sleep(for: .milliseconds(3_800))
+    let dismissalDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while (!cursor.snapshot.text.isEmpty || cursor.snapshot.displayLinkRunning)
+      && ContinuousClock.now < dismissalDeadline
+    {
+      try await Task.sleep(for: .milliseconds(25))
+    }
     try JSONEncoder().encode(cursor.snapshot).write(
       to: output.appendingPathComponent("cursor-reading-hold-boundary.json"))
     try require(
@@ -358,10 +449,9 @@ enum CursorCompanionAcceptance {
         && cursor.snapshot.visible && cursor.snapshot.text == "Screen access needs repair.",
       "Guidance failure feedback disappeared after the queued model update.")
     try require(
-      model.messages.map(\.id) == previousMessages.map(\.id) && model.scene == previousScene
-        && NSApp.keyWindow == nil
-        && NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
-      "Failure feedback changed history, notebook or foreground focus.")
+      model.messages.map(\.id) == previousMessages.map(\.id) && model.scene == previousScene,
+      "Failure feedback changed history or notebook.")
+    try surface.checkFocus(foreground)
     try await cursor.exportSnapshot(
       to: output.appendingPathComponent("cursor-guidance-failure-feedback.png"))
     model.stop()
@@ -372,27 +462,55 @@ enum CursorCompanionAcceptance {
     let statistics = cursor.snapshot
     try JSONEncoder().encode(statistics).write(
       to: output.appendingPathComponent("cursor-final.json"))
-    let evidence: [String: Any] = [
+    var evidence: [String: Any] = [
       "result": "passed", "firstObservedWordMS": firstObservedWordMS,
+      "mode": surface.isNative ? "native" : "offscreen",
       "wordObservationIncludesIntentionalWait": true,
       "unfinishedWordHeldUntilBoundary": true,
       "canonicalCompletedTextCommittedExactlyOnce": true,
-      "guidanceLabelCapturedFromOwnedAnnotationPanel": true,
       "guidanceDoesNotDuplicateCursorCaption": true,
       "manualExplanationClearsDuringFlight": true,
       "manualExplanationClearsDuringStoppedReadingHold": true,
       "guidanceFailureFeedbackSurvivesModelObserver": true,
-      "guidanceFailureDoesNotOpenNotebookOrStealFocus": true,
-      "displayClockCallbacks": statistics.callbacks,
+      "guidanceFailurePreservedNotebook": true,
       "p95CallbackIntervalMS": statistics.p95CallbackIntervalMS,
       "callbackIntervalsAreNotPresentedFPS": true,
       "microphoneAndProviderUsed": false,
-      "frontmostUnchanged": true,
       "canonicalChatUnchangedByPartialPreview": true,
-      "fullNotchDashboardStayedTucked": true,
+      "cursorHidesInNotchExclusion": true,
     ]
+    if surface.isNative {
+      evidence["guidanceLabelCapturedFromOwnedAnnotationPanel"] = true
+      evidence["guidanceFailureDoesNotOpenNotebookOrStealFocus"] = true
+      evidence["frontmostUnchanged"] = true
+      evidence["fullNotchDashboardStayedTucked"] = true
+      evidence["displayClockCallbacks"] = statistics.callbacks
+    } else {
+      evidence["fixtureClockCallbacks"] = statistics.callbacks
+      evidence["desktopCaptureUsed"] = false
+      evidence["inputs"] = "Synthetic pointer, display, notch, foreground and provider units"
+      evidence["images"] = "Retained model layers of unordered OpenCompanion panels"
+      evidence["clock"] = "A local timer drives the production frame update. Snapshot visible and displayLinkRunning describe fixture mounting and timer state."
+      evidence["unverified"] = [
+        "Physical input", "Foreground focus", "Native notch shell", "Desktop composition",
+        "Native display-link cadence", "Presented animation frames", "System display-change delivery",
+      ]
+    }
     try JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys])
       .write(to: output.appendingPathComponent("cursor-acceptance.json"))
+  }
+
+  @MainActor static func exportRetainedLayers(view: NSView, to url: URL) throws {
+    view.layoutSubtreeIfNeeded()
+    view.displayIfNeeded()
+    let raster = try GuidanceMarkRaster.renderFlippedLayers(view: view, region: view.bounds)
+    try writePNG(raster.image, to: url)
+  }
+
+  private static func writePNG(_ image: CGImage, to url: URL) throws {
+    guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    else { throw CocoaError(.fileWriteUnknown) }
+    try data.write(to: url, options: .atomic)
   }
 
   @MainActor static func exportGuidanceAnnotation(label: String, to url: URL) async throws {
@@ -441,9 +559,7 @@ enum CursorCompanionAcceptance {
     let image = try await SCScreenshotManager.captureImage(
       contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration
     )
-    guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
-    else { throw CocoaError(.fileWriteUnknown) }
-    try data.write(to: url, options: .atomic)
+    try writePNG(image, to: url)
   }
 
   private static func require(_ condition: Bool, _ message: String) throws {

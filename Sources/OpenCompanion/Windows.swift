@@ -67,6 +67,13 @@ struct GuidanceMarkRaster {
     var region = path.boundingBoxOfPath.insetBy(dx: -14, dy: -14)
     if !label.isHidden { region = region.union(label.frame.insetBy(dx: -12, dy: -12)) }
     region = region.integral.intersection(view.bounds)
+    return try renderFlippedLayers(view: view, region: region)
+  }
+
+  @MainActor static func renderFlippedLayers(view: NSView, region: CGRect) throws -> Self {
+    guard view.isFlipped, let root = view.layer else {
+      throw ProviderError.message("The retained overlay layers were unavailable.")
+    }
     guard [region.minX, region.minY, region.width, region.height].allSatisfy({ $0.isFinite }),
       region.width > 0, region.height > 0, region.width <= 4_096, region.height <= 4_096
     else { throw ProviderError.message("The own-mark render exceeded its geometry budget.") }
@@ -85,8 +92,7 @@ struct GuidanceMarkRaster {
         bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
           | CGImageAlphaInfo.premultipliedLast.rawValue)
     else { throw ProviderError.message("The own-mark bitmap exceeded its pixel budget.") }
-    // Match the flipped annotation view. Pixel-row mapping is also recorded by
-    // the acceptance oracle; no synthetic replacement mark is rendered here.
+    // Both owned overlays use top-left coordinates.
     context.scaleBy(x: scale, y: scale)
     context.translateBy(x: -region.minX, y: region.maxY)
     context.scaleBy(x: 1, y: -1)
@@ -119,6 +125,7 @@ struct GuidanceMarkRaster {
   private var guidanceVisibilitySuspended = false
   private let foregroundPID: @MainActor () -> pid_t?
   private let presentPanel: @MainActor (AnnotationPanel) -> Void
+  var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
   init(
     foregroundPID: @escaping @MainActor () -> pid_t? = {
@@ -179,7 +186,7 @@ struct GuidanceMarkRaster {
     let annotation = GuidanceAnnotationView(
       frame: CGRect(origin: .zero, size: display.size), target: rect, shape: shape,
       text: GuidanceAnnotationLayout.labelText(target: target, showInstruction: showInstruction),
-      reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      reduceMotion: reduceMotion(),
       layout: layout
         ?? makeLayout(target: target, evidence: evidence, showInstruction: showInstruction))
     panel.contentView = annotation

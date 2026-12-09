@@ -341,7 +341,7 @@ struct CursorCaptionWord: Equatable, Sendable {
   }
 
   private func updateScale() {
-    let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    let scale = window?.backingScaleFactor ?? 2
     bodyLayer.contentsScale = scale
     captionView.layer?.contentsScale = scale
     wordView.layer?.contentsScale = scale

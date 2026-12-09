@@ -91,6 +91,9 @@ struct SpatialSurfaceCandidatesTests {
       .cone(topRadius: 0, bottomRadius: 1, height: 3),
       .cone(topRadius: 0.6, bottomRadius: 1.2, height: 3),
       .capsule(radius: 0.5, height: 3), .capsule(radius: 1, height: 2),
+      .sweep(path: [
+        .init(x: 0, y: -1, z: 0, radius: 0.3), .init(x: 0, y: 1, z: 0, radius: 0.1),
+      ]),
       .lathe(profile: [
         .init(radius: 1, y: -1), .init(radius: 1, y: 1), .init(radius: 0.8, y: 1),
         .init(radius: 0.8, y: -0.8),
@@ -143,6 +146,11 @@ struct SpatialSurfaceCandidatesTests {
       let halfStraight = (height - 2 * radius) / 2
       let centerY = min(halfStraight, max(-halfStraight, p.y))
       return near(hypot(radial, p.y - centerY), radius)
+    case .sweep:
+      // The straight tapered fixture has r = 0.2 - 0.1y, with flat end caps.
+      let radius = 0.2 - 0.1 * p.y
+      return abs(p.y) <= 1.00000001
+        && (near(radial, radius) || (near(abs(p.y), 1) && radial <= radius + 1e-8))
     case .lathe(let profile, _):
       guard let contour = try? SpatialProfile3D.latheContour(profile) else { return false }
       return contour.indices.contains { index in

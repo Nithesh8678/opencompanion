@@ -1,5 +1,6 @@
 import CompanionCore
 import SceneKit
+import simd
 
 /// Builds host-owned geometry only after the semantic primitive passes its allocation budget.
 @MainActor
@@ -47,6 +48,8 @@ enum Spatial3DGeometryFactory {
           .init(x: index == rings ? 0 : radius * cos(angle), y: halfStraight + radius * sin(angle)))
       }
       return try revolved(contour, segments: segments, budget: budget, smoothProfile: true)
+    case .sweep(let path, let segments):
+      return try swept(path, segments: segments, budget: budget)
     case .lathe(let profile, let segments):
       return try revolved(
         SpatialProfile3D.latheContour(profile), segments: segments, budget: budget,
@@ -67,6 +70,58 @@ enum Spatial3DGeometryFactory {
         innerRadius: innerRadius, outerRadius: outerRadius, height: height, segments: segments,
         startAngleDegrees: startAngleDegrees, sweepAngleDegrees: sweepAngleDegrees, budget: budget)
     }
+  }
+
+  private static func swept(
+    _ path: [SweepPoint3D], segments: Int, budget: SpatialGeometryBudget
+  ) throws -> SCNGeometry {
+    let rings = SweepRing.samples(path)
+    var mesh = ProceduralMesh(budget: budget)
+    let directions = (0..<segments).map { i in
+      let angle = 2 * Double.pi * Double(i) / Double(segments)
+      return SIMD2(cos(angle), sin(angle))
+    }
+    func native(_ p: SIMD3<Double>) -> SCNVector3 {
+      SCNVector3(Float(p.x), Float(p.y), Float(p.z))
+    }
+    for (index, ring) in rings.enumerated() {
+      let previous = rings[max(0, index - 1)]
+      let next = rings[min(index + 1, rings.count - 1)]
+      for (j, direction) in directions.enumerated() {
+        let point = ring.point(direction)
+        // Follow the taper as well as the bend. Caps have independent normals.
+        let radial = ring.direction(direction)
+        let longitudinal = next.point(direction) - previous.point(direction)
+        let perpendicular = simd_cross(ring.tangent, radial)
+        let normal = simd_cross(perpendicular, longitudinal)
+        guard simd_dot(normal, radial) > 0 else {
+          throw CoreError.invalidDocument("A sweep bends too tightly for its radius.")
+        }
+        mesh.vertices.append(native(point))
+        mesh.normals.append(native(simd_normalize(normal)))
+        guard index > 0 else { continue }
+        let a = UInt32((index - 1) * segments + j)
+        let b = UInt32((index - 1) * segments + (j + 1) % segments)
+        let c = a + UInt32(segments)
+        let d = b + UInt32(segments)
+        mesh.indices.append(contentsOf: [a, b, c, b, d, c])
+      }
+    }
+    for index in [0, rings.count - 1] {
+      let ring = rings[index]
+      let center = UInt32(mesh.vertices.count)
+      let normal = native(index == 0 ? -ring.tangent : ring.tangent)
+      mesh.vertices.append(native(ring.center))
+      mesh.normals.append(normal)
+      for (j, direction) in directions.enumerated() {
+        mesh.vertices.append(native(ring.point(direction)))
+        mesh.normals.append(normal)
+        let a = center + 1 + UInt32(j)
+        let b = center + 1 + UInt32((j + 1) % segments)
+        mesh.indices.append(contentsOf: index == 0 ? [center, b, a] : [center, a, b])
+      }
+    }
+    return try mesh.geometry()
   }
 
   /// All new primitives use host-authored indexed triangles, so no native

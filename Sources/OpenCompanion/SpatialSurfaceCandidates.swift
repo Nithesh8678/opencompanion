@@ -65,6 +65,22 @@ enum SpatialSurfaceCandidates {
         return .init(
           x: unit.x * radius, y: sign(unit.y) * halfStraight + unit.y * radius, z: unit.z * radius)
       }
+    case .sweep(let path, let segments):
+      // Use actual tessellated positions, including the caps. Sample at most
+      // eight vertices per ring, independent of radial tessellation.
+      let rings = SweepRing.samples(path)
+      for (index, ring) in rings.enumerated() {
+        if index == 0 || index == rings.count - 1 {
+          samples.append(.init(x: ring.center.x, y: ring.center.y, z: ring.center.z))
+        }
+        let count = min(segments, 8)
+        for j in 0..<count {
+          let angle = 2 * Double.pi * Double(j * segments / count) / Double(segments)
+          let point = ring.point(.init(cos(angle), sin(angle)))
+          samples.append(.init(x: point.x, y: point.y, z: point.z))
+        }
+      }
+      closest = nearest(samples, to: hint)
     case .lathe(let profile, _):
       guard let contour = try? SpatialProfile3D.latheContour(profile) else { return [] }
       (closest, samples) = revolutionPoints(contour, hint: hint)

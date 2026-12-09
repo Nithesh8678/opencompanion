@@ -210,6 +210,7 @@ enum SpatialSceneLiveAcceptance {
     case .tube: "tube"
     case .cone: "cone"
     case .capsule: "capsule"
+    case .sweep: "sweep"
     case .lathe: "lathe"
     case .extrusion: "extrusion"
     }

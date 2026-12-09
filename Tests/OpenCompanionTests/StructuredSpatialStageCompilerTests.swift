@@ -58,12 +58,13 @@ struct StructuredSpatialStageCompilerTests {
     #"{"type":"tube","innerRadius":0.9,"outerRadius":1.1,"height":1.8,"segments":32,"startAngleDegrees":120,"sweepAngleDegrees":240}"#,
     #"{"type":"cone","topRadius":0,"bottomRadius":1,"height":2,"segments":24}"#,
     #"{"type":"capsule","radius":0.5,"height":3,"segments":24}"#,
+    #"{"type":"sweep","path":[{"x":0,"y":0,"z":0,"radius":0.12},{"x":1,"y":1,"z":0,"radius":0.08},{"x":1,"y":2,"z":0.5,"radius":0.02}],"segments":16}"#,
     #"{"type":"lathe","profile":[{"radius":1,"y":-1},{"radius":0.5,"y":1}],"segments":24}"#,
     #"{"type":"extrusion","profile":[{"x":0,"y":0},{"x":2,"y":0},{"x":1,"y":1}],"depth":0.4}"#,
     #"{"type":"extrusion","profile":[{"x":0,"y":0},{"x":2,"y":0},{"x":1,"y":1}],"depth":0.4,"cornerRounding":0.2}"#,
     #"{"type":"extrusion","profile":[{"x":0,"y":0},{"x":2,"y":0},{"x":1,"y":1}],"depth":0.4,"cornerRounding":0}"#,
   ])
-  func allNinePrimitivesArePreservedWithoutNameBasedRepairs(_ geometry: String) throws {
+  func allPrimitivesArePreservedWithoutNameBasedRepairs(_ geometry: String) throws {
     var step = try fields(Self.minimal)
     var part = try firstPart(step)
     part["id"] = .string("arbitrary-part")

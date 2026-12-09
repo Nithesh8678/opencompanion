@@ -9,6 +9,9 @@ struct ProceduralGeometryTests {
       .cone(topRadius: 0, bottomRadius: 1, height: 2),
       .cone(topRadius: 0.4, bottomRadius: 1, height: 2),
       .capsule(radius: 0.5, height: 3), .capsule(radius: 1, height: 2),
+      .sweep(path: [
+        .init(x: 0, y: 0, z: 0, radius: 0.15), .init(x: 1, y: 1, z: 1, radius: 0.05),
+      ]),
       .lathe(profile: vessel), .extrusion(profile: concave, depth: 0.4),
     ]
     for shape in shapes {
@@ -31,6 +34,7 @@ struct ProceduralGeometryTests {
     for raw in [
       #"{"type":"cone","topRadius":0,"bottomRadius":1,"height":2,"radius":1}"#,
       #"{"type":"capsule","radius":1,"height":3,"asset":"unused"}"#,
+      #"{"type":"sweep","path":[{"x":0,"y":0,"z":0,"radius":1,"asset":"unused"}]}"#,
       #"{"type":"lathe","profile":[{"radius":1,"y":-1,"x":0},{"radius":1,"y":1}]}"#,
       #"{"type":"extrusion","depth":1,"profile":[{"x":0,"y":0,"z":0},{"x":1,"y":0},{"x":0,"y":1}]}"#,
     ] {
@@ -41,6 +45,28 @@ struct ProceduralGeometryTests {
     let points = Array(repeating: #"{"radius":1,"y":0}"#, count: 33).joined(separator: ",")
     let tooMany = Data((#"{"type":"lathe","profile":["# + points + "]}").utf8)
     #expect(throws: CoreError.self) { try JSONDecoder().decode(Geometry3D.self, from: tooMany) }
+  }
+
+  @Test func sweepsRejectDegeneratePathsAndBudgetEveryRingAndCap() throws {
+    let a = SweepPoint3D(x: 0, y: 0, z: 0, radius: 0.1)
+    let b = SweepPoint3D(x: 1, y: 1, z: 1, radius: 0.05)
+    let badPaths: [[SweepPoint3D]] = [
+      [], [a], [a, a], [a, b, a], Array(repeating: a, count: 17),
+      [a, .init(x: 1, y: 0, z: 0, radius: 10), .init(x: 1, y: 1, z: 0, radius: 10)],
+      [a, .init(x: 1, y: 0, z: 0, radius: 0)],
+      [a, .init(x: 1, y: .nan, z: 0, radius: 1)],
+    ]
+    for path in badPaths {
+      #expect(throws: CoreError.self) { try Geometry3D.sweep(path: path).validatedBudget() }
+    }
+    let path = (0..<16).map { SweepPoint3D(x: Double($0), y: 0, z: 0, radius: 0.1) }
+    let shape = Geometry3D.sweep(path: path, segments: 64)
+    let cost = try shape.validatedBudget()
+    #expect(cost.vertices == 93 * 64 + 2)
+    #expect(cost.triangles == 2 * 91 * 64)
+    var limits = SceneLimits()
+    limits.maximumSpatialVertices = cost.vertices - 1
+    #expect(throws: CoreError.self) { try shape.validatedBudget(limits: limits) }
   }
 
   @Test func concaveExtrusionTriangulationPreservesAreaForBothWindings() throws {

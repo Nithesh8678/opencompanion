@@ -8,7 +8,7 @@ import CompanionCore
 enum StructuredSceneOutputSchema {
   static let instructions = """
     This turn uses a standalone explanation schema. Return one JSON object with a units array, not newline-delimited objects or Markdown. Units are either text or scene; no targets, tools or desktop actions. Start with a concise text unit, then a small useful scene unit and add physical parts progressively in later units. Use stable IDs. Each scene unit is a valid atomic native transaction: referenced parents and anchored-label targets must exist in that unit or an earlier unit; remove dependent labels when removing their target. Use [] for unused nodes, removeIDs or animations and null for a genuinely unused nullable field. Omitted schema fields use native defaults; never invent properties or add null geometry keys belonging to another primitive.
-    Typed 3D supports group, mesh and target-anchored text. Geometry uses exactly the keys of its selected box, sphere, cylinder, torus, tube, cone, capsule, lathe or extrusion variant. Cone/frustum and capsule axes are +Y; capsule height is total end-to-end height. Lathe revolves an ordered radius/Y contour around +Y, closing endpoints to the axis; an outer wall followed by rim and inner wall can form an actually hollow vessel. Profiles preserve local coordinates and must be simple, with no crossing or overlapping edges. Extrusion closes a simple XY polygon and extends it by depth/2 on either side of Z=0. Optional cornerRounding in 0...0.25 explicitly trims adjacent edges and rounds corners using a bounded quadratic approximation; omitted or zero stays exactly linear. Rounding can shrink convex roots or expand concave corners, so allow clearance. Sub-precision or crossing derived outlines are rejected. No bevel or executable curves. Keep spatial hierarchy, geometry, connections and label hints physically meaningful; a schema does not prove those relationships. Ordinary 2D uses a 900x560 canvas, separate text nodes and point-based directional lines/arrows. This prototype excludes bindings, parameters, expressions, operations, retained-document edits, legacy inferred mesh geometry, external assets and renderer code. Native validation and bounded transport still apply; do not claim exact physics, audio synchronization or external actions.
+    Typed 3D supports group, mesh and target-anchored text. Geometry uses exactly the keys of its selected box, sphere, cylinder, torus, tube, cone, capsule, lathe, sweep or extrusion variant. Sweep follows 2–16 local {x,y,z,radius} knots with smoothly curved, tapered solid sides and flat caps. Keep bends gentle and avoid backtracking. Cone/frustum and capsule axes are +Y; capsule height is total end-to-end height. Lathe revolves an ordered radius/Y contour around +Y, closing endpoints to the axis; an outer wall followed by rim and inner wall can form an actually hollow vessel. Profiles preserve local coordinates and must be simple, with no crossing or overlapping edges. Extrusion closes a simple XY polygon and extends it by depth/2 on either side of Z=0. Optional cornerRounding in 0...0.25 explicitly trims adjacent edges and rounds corners using a bounded quadratic approximation; omitted or zero stays exactly linear. Rounding can shrink convex roots or expand concave corners, so allow clearance. Sub-precision or crossing derived outlines are rejected. No bevel or executable curves. Keep spatial hierarchy, geometry, connections and label hints physically meaningful; a schema does not prove those relationships. Ordinary 2D uses a 900x560 canvas, separate text nodes and point-based directional lines/arrows. This prototype excludes bindings, parameters, expressions, operations, retained-document edits, legacy inferred mesh geometry, external assets and renderer code. Native validation and bounded transport still apply; do not claim exact physics, audio synchronization or external actions.
     """
 
   static let value: JSONValue = {
@@ -55,6 +55,14 @@ enum StructuredSceneOutputSchema {
         ]),
         "A solid rounded rod along +Y: hemispherical ends and a straight middle. Height is total tip-to-tip height and must be at least twice radius."
       ),
+      "sweep": described(
+        object([
+          "type": literal("sweep"),
+          "path": array(reference("sweepPoint"), minimum: 2, maximum: 16),
+          "segments": integer(3, 64),
+        ]),
+        "A solid, capped curved form through local centerline knots with varying circular radius. Use gentle bends wider than the radius, distinct adjacent knots, and usually 16 radial segments."
+      ),
       "lathe": described(
         object([
           "type": literal("lathe"),
@@ -99,6 +107,10 @@ enum StructuredSceneOutputSchema {
       "identifier": identifier,
       "point": object(["x": coordinate, "y": coordinate]),
       "profilePoint": object(["x": number(-1_000, 1_000), "y": number(-1_000, 1_000)]),
+      "sweepPoint": object([
+        "x": number(-1_000, 1_000), "y": number(-1_000, 1_000), "z": number(-1_000, 1_000),
+        "radius": spatialDimension,
+      ]),
       "lathePoint": object(["radius": number(0, 1_000), "y": number(-1_000, 1_000)]),
       "position": vector(number(-1_000, 1_000)),
       "rotation": vector(number(-360_000, 360_000)),

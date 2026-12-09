@@ -604,6 +604,19 @@ enum ButterflyLifecycleOracle {
     case .tube(_, let r, let h, _, _, _):
       high = .init(r, h / 2, r)
       low = -high
+    case .sweep(let path, _):
+      let rings = SweepRing.samples(path)
+      guard !rings.isEmpty else { return nil }
+      var minimum = SIMD3<Double>(repeating: .infinity)
+      var maximum = SIMD3<Double>(repeating: -.infinity)
+      for ring in rings {
+        let squared = ring.u * ring.u + ring.v * ring.v
+        let extent = SIMD3(sqrt(squared.x), sqrt(squared.y), sqrt(squared.z)) * ring.radius
+        minimum = simd_min(minimum, ring.center - extent)
+        maximum = simd_max(maximum, ring.center + extent)
+      }
+      low = minimum
+      high = maximum
     case .lathe(let profile, _):
       let radii: [Double] = profile.map(\.radius)
       let ys: [Double] = profile.map(\.y)

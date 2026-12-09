@@ -108,6 +108,112 @@ public struct LathePoint3D: Codable, Equatable, Hashable, Sendable {
   }
 }
 
+/// Local centerline sample. The renderer interpolates position and radius between knots.
+public struct SweepPoint3D: Codable, Equatable, Hashable, Sendable {
+  public let x, y, z, radius: Double
+  public init(x: Double, y: Double, z: Double, radius: Double) {
+    self.x = x
+    self.y = y
+    self.z = z
+    self.radius = radius
+  }
+  public var center: SIMD3<Double> { SIMD3(x, y, z) }
+  private enum CodingKeys: String, CodingKey { case x, y, z, radius }
+  public init(from decoder: any Decoder) throws {
+    try SpatialDecoding.rejectUnknown(decoder, allowing: ["x", "y", "z", "radius"])
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y),
+      z: try c.decode(Double.self, forKey: .z), radius: try c.decode(Double.self, forKey: .radius))
+  }
+  public static let subdivisions = 6
+}
+
+/// Shared by mesh tessellation and pointer placement. Callers validate the
+/// path before sampling. Parallel transport prevents sudden twists as a bend
+/// crosses a world axis. Each cubic interpolates both authored endpoints.
+public struct SweepRing: Sendable {
+  public let center, tangent, u, v: SIMD3<Double>
+  public let radius: Double
+
+  public func direction(_ d: SIMD2<Double>) -> SIMD3<Double> { u * d.x + v * d.y }
+  public func point(_ d: SIMD2<Double>) -> SIMD3<Double> { center + radius * direction(d) }
+
+  private static func dot(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double {
+    let p = a * b
+    return p.x + p.y + p.z
+  }
+
+  private static func cross(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> SIMD3<Double> {
+    .init(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+  }
+
+  private static func unit(_ p: SIMD3<Double>) -> SIMD3<Double> { p / sqrt(dot(p, p)) }
+
+  public static func samples(_ path: [SweepPoint3D]) -> [Self] {
+    guard (2...16).contains(path.count) else { return [] }
+    let chords = (1..<path.count).map { path[$0].center - path[$0 - 1].center }
+    let directions = chords.map { unit($0) }
+    var tangents = [directions[0]]
+    for i in 1..<directions.count {
+      tangents.append(unit(directions[i - 1] + directions[i]))
+    }
+    tangents.append(directions[directions.count - 1])
+    var result: [Self] = []
+    let divisions = SweepPoint3D.subdivisions
+    for i in chords.indices {
+      let start = path[i]
+      let end = path[i + 1]
+      let length = sqrt(dot(chords[i], chords[i]))
+      let a = start.center
+      let b = a + tangents[i] * (length / 3)
+      let d = end.center
+      let c = d - tangents[i + 1] * (length / 3)
+      for j in (i == 0 ? 0 : 1)...divisions {
+        let t = Double(j) / Double(divisions)
+        let s = 1 - t
+        // De Casteljau gives both the point and its tangent.
+        let ab = a * s + b * t
+        let bc = b * s + c * t
+        let cd = c * s + d * t
+        let left = ab * s + bc * t
+        let right = bc * s + cd * t
+        let tangent = unit(right - left)
+        let u: SIMD3<Double>
+        if let last = result.last {
+          // Reflect the radial axis across the tangent bisector plane.
+          let bisector = unit(last.tangent + tangent)
+          u = last.u - bisector * (2 * dot(last.u, bisector))
+        } else {
+          let axis: SIMD3<Double> = abs(tangent.x) < 0.9 ? .init(1, 0, 0) : .init(0, 1, 0)
+          u = unit(cross(axis, tangent))
+        }
+        let v = unit(cross(tangent, u))
+        result.append(
+          .init(
+            center: left * s + right * t, tangent: tangent, u: cross(v, tangent), v: v,
+            radius: start.radius * s + end.radius * t))
+      }
+    }
+    return result
+  }
+
+  /// Every point of each successive ring must advance beyond the previous
+  /// ring plane, and vice versa. Reject local folds before admitting a scene.
+  fileprivate static func advances(_ path: [SweepPoint3D]) -> Bool {
+    let rings = samples(path)
+    for (a, b) in zip(rings, rings.dropFirst()) {
+      let delta = b.center - a.center
+      let axis = cross(a.tangent, b.tangent)
+      let sine = sqrt(dot(axis, axis))
+      guard dot(delta, a.tangent) > b.radius * sine,
+        dot(delta, b.tangent) > a.radius * sine
+      else { return false }
+    }
+    return true
+  }
+}
+
 /// Dimensions are world units. Shape-specific keys are strict; there are no assets or shaders.
 public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
   case box(width: Double, height: Double, depth: Double, chamferRadius: Double = 0)
@@ -115,6 +221,7 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
   case cylinder(radius: Double, height: Double, segments: Int = 32)
   case cone(topRadius: Double, bottomRadius: Double, height: Double, segments: Int = 32)
   case capsule(radius: Double, height: Double, segments: Int = 24)
+  case sweep(path: [SweepPoint3D], segments: Int = 16)
   case lathe(profile: [LathePoint3D], segments: Int = 32)
   case extrusion(profile: [Point2D], depth: Double, cornerRounding: Double = 0)
   case torus(ringRadius: Double, pipeRadius: Double, ringSegments: Int = 32, pipeSegments: Int = 12)
@@ -124,10 +231,10 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
   private enum Keys: String, CodingKey {
     case type, width, height, depth, chamferRadius, radius, segments, ringRadius, pipeRadius,
       ringSegments, pipeSegments, innerRadius, outerRadius, startAngleDegrees, sweepAngleDegrees,
-      topRadius, bottomRadius, profile, cornerRounding
+      topRadius, bottomRadius, profile, cornerRounding, path
   }
   private enum Tag: String, Codable {
-    case box, sphere, cylinder, torus, tube, cone, capsule, lathe, extrusion
+    case box, sphere, cylinder, torus, tube, cone, capsule, lathe, extrusion, sweep
   }
   public init(from decoder: any Decoder) throws {
     let c = try decoder.container(keyedBy: Keys.self)
@@ -139,6 +246,7 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
     case .cylinder: allowed = ["type", "radius", "height", "segments"]
     case .cone: allowed = ["type", "topRadius", "bottomRadius", "height", "segments"]
     case .capsule: allowed = ["type", "radius", "height", "segments"]
+    case .sweep: allowed = ["type", "path", "segments"]
     case .lathe: allowed = ["type", "profile", "segments"]
     case .extrusion: allowed = ["type", "profile", "depth", "cornerRounding"]
     case .torus: allowed = ["type", "ringRadius", "pipeRadius", "ringSegments", "pipeSegments"]
@@ -176,6 +284,14 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
         radius: try c.decode(Double.self, forKey: .radius),
         height: try c.decode(Double.self, forKey: .height),
         segments: try c.decodeIfPresent(Int.self, forKey: .segments) ?? 24)
+    case .sweep:
+      var points = try c.nestedUnkeyedContainer(forKey: .path)
+      var path: [SweepPoint3D] = []
+      while !points.isAtEnd {
+        guard path.count < 16 else { throw CoreError.budgetExceeded("3D sweep knots") }
+        path.append(try points.decode(SweepPoint3D.self))
+      }
+      self = .sweep(path: path, segments: try c.decodeIfPresent(Int.self, forKey: .segments) ?? 16)
     case .lathe:
       self = .lathe(
         profile: try Self.decodeProfile(LathePoint3D.self, from: c, keys: ["radius", "y"]),
@@ -229,6 +345,10 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
       try c.encode(Tag.capsule, forKey: .type)
       try c.encode(radius, forKey: .radius)
       try c.encode(height, forKey: .height)
+      try c.encode(segments, forKey: .segments)
+    case .sweep(let path, let segments):
+      try c.encode(Tag.sweep, forKey: .type)
+      try c.encode(path, forKey: .path)
       try c.encode(segments, forKey: .segments)
     case .lathe(let profile, let segments):
       try c.encode(Tag.lathe, forKey: .type)
@@ -294,6 +414,31 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
       guard dimension(radius, height), height >= 2 * radius, segments(s) else { throw invalid() }
       let profileEdges = 2 * max(3, s / 2) + 2
       cost = .init(vertices: 4 * s * profileEdges, triangles: 2 * s * profileEdges)
+    case .sweep(let path, let s):
+      guard (2...16).contains(path.count), segments(s) else { throw invalid() }
+      var previousDirection: SIMD3<Double>?
+      for (index, point) in path.enumerated() {
+        let bound = min(1_000, limits.maximumSpatialDimension)
+        guard dimension(point.radius), abs(point.x) <= bound, abs(point.y) <= bound,
+          abs(point.z) <= bound
+        else { throw invalid() }
+        guard index > 0 else { continue }
+        let delta = point.center - path[index - 1].center
+        let length = hypot(hypot(delta.x, delta.y), delta.z)
+        guard length >= 0.001 else { throw invalid() }
+        let direction = delta / length
+        if let previousDirection {
+          let product = direction * previousDirection
+          guard product.x + product.y + product.z > -0.98 else { throw invalid() }
+        }
+        previousDirection = direction
+      }
+      guard SweepRing.advances(path) else {
+        throw CoreError.invalidDocument("A sweep bends too tightly for its radius.")
+      }
+      let spans = (path.count - 1) * SweepPoint3D.subdivisions
+      // Shared side rings and separate flat cap rims with center vertices.
+      cost = .init(vertices: (spans + 3) * s + 2, triangles: 2 * s * (spans + 1))
     case .lathe(let profile, let s):
       guard segments(s) else { throw invalid() }
       let contour = try SpatialProfile3D.latheContour(
@@ -340,6 +485,24 @@ public enum Geometry3D: Equatable, Hashable, Sendable, Codable {
     case .cone(let top, let bottom, let height, _):
       return .init(x: max(top, bottom), y: height / 2, z: max(top, bottom))
     case .capsule(let radius, let height, _): return .init(x: radius, y: height / 2, z: radius)
+    case .sweep(let path, _):
+      // Each cubic control lies within one third of its chord length of a knot.
+      // The Bézier convex hull plus the maximum radius encloses every ring.
+      var extent = Vector3D.zero
+      var chord = 0.0
+      var radius = 0.0
+      for (index, point) in path.enumerated() {
+        extent.x = max(extent.x, abs(point.x))
+        extent.y = max(extent.y, abs(point.y))
+        extent.z = max(extent.z, abs(point.z))
+        radius = max(radius, point.radius)
+        if index > 0 {
+          let d = point.center - path[index - 1].center
+          chord = max(chord, hypot(hypot(d.x, d.y), d.z))
+        }
+      }
+      let margin = chord / 3 + radius
+      return .init(x: extent.x + margin, y: extent.y + margin, z: extent.z + margin)
     case .lathe(let profile, _):
       return .init(
         x: profile.map(\.radius).max() ?? 0, y: profile.map { abs($0.y) }.max() ?? 0,

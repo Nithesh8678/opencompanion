@@ -15,6 +15,11 @@ struct ProceduralGeometryNativeTests {
       .cone(topRadius: 0.5, bottomRadius: 1, height: 2, segments: 64),
       .capsule(radius: 1, height: 2, segments: 3),
       .capsule(radius: 0.5, height: 3, segments: 64),
+      .sweep(path: [
+        .init(x: -1, y: 0, z: 0, radius: 0.15),
+        .init(x: 0, y: 1, z: 0.25, radius: 0.1),
+        .init(x: 1, y: 0, z: 0.5, radius: 0.02),
+      ]),
       .lathe(profile: vessel, segments: 64),
       .lathe(profile: Array(vessel.reversed()), segments: 24),
       .extrusion(profile: profile, depth: 0.4),
@@ -47,6 +52,34 @@ struct ProceduralGeometryNativeTests {
         #expect(dot.isFinite && dot > 0, "\(shape): triangle \(i / 3)")
       }
     }
+  }
+
+  @Test @MainActor func curvedSweepPointerLandsOnTheActualTaperedSurface() throws {
+    let shape = Geometry3D.sweep(path: [
+      .init(x: -1, y: 0, z: 0, radius: 0.15),
+      .init(x: 0, y: 1, z: 0, radius: 0.1),
+      .init(x: 1, y: 0, z: 0, radius: 0.02),
+    ])
+    let geometry = try Spatial3DGeometryFactory.make(shape)
+    let scene = SCNScene()
+    let node = SCNNode(geometry: geometry)
+    scene.rootNode.addChildNode(node)
+    SCNTransaction.flush()
+    let hint = Vector3D(x: 0, y: 1, z: 0.1)
+    let point = try #require(SpatialSurfaceCandidates.points(for: shape, hint: hint).first)
+    #expect(abs(point.x) < 0.0001 && abs(point.y - 1) < 0.0001 && abs(point.z - 0.1) < 0.0001)
+    // Sample just inside the segment adjacent to the knot to avoid a ray
+    // coinciding exactly with a shared vertex on different SceneKit versions.
+    let hit = try #require(
+      scene.rootNode.hitTestWithSegment(
+        from: SCNVector3(0.001, 1.001, 2), to: SCNVector3(0.001, 1.001, -2),
+        options: [SCNHitTestOption.backFaceCulling.rawValue: true]
+      ).first)
+    #expect(hit.node === node)
+    #expect(abs(Double(hit.localCoordinates.z) - point.z) < 0.002)
+    let budget = try shape.validatedBudget()
+    #expect(geometry.sources(for: .vertex).first?.vectorCount == budget.vertices)
+    #expect(geometry.elements.first?.primitiveCount == budget.triangles)
   }
 
   @Test @MainActor func hollowVesselHasAnOpenMouthRealFloorAndOppositeInnerOuterFaces() throws {

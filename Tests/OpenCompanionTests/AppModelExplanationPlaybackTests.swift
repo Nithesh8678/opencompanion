@@ -6,6 +6,63 @@ import Testing
 @testable import OpenCompanion
 
 @Suite @MainActor struct AppModelExplanationPlaybackTests {
+  @Test func separateSpeechVisitsTheRenderedLabelsWithoutRepublishingTheScene() throws {
+    let fixture = Fixture()
+    let model = fixture.model
+    defer { model.stop() }
+    var visits: [ExplanationPresentation] = []
+    model.onExplanationFocusStarted = { _, point in visits.append(point) }
+    let nodes = [
+      SceneNode(id: "source", kind: .text, text: "1. Reservoir"),
+      SceneNode(id: "sink", kind: .text, text: "Outlet"),
+    ]
+    try model.accept(
+      ProviderUnit(type: "scene", nodes: nodes, focusID: "source"),
+      generation: model.taskGeneration, expectedEvidence: nil)
+    let visible = try #require(model.explanationPresentation)
+    let text = "💧 Water leaves the reservoir and reaches the outlet."
+    try model.accept(
+      ProviderUnit(type: "text", text: text), generation: model.taskGeneration, expectedEvidence: nil)
+    #expect(visits.isEmpty)
+    model.acknowledgeExplanationRenderSubmitted(visible)
+    let queued = try #require(fixture.updates.first { $0.kind == .enqueued })
+    #expect(visits.map(\.focusID) == ["source"])
+    fixture.deliver(.started, index: 0, token: queued.token)
+    let outlet = (text as NSString).range(of: "outlet")
+    fixture.deliver(.range(location: outlet.location, length: outlet.length), index: 0, token: queued.token)
+    #expect(visits.map(\.focusID) == ["source", "sink"])
+    #expect(model.explanationPresentation == visible)
+    let authority = try SceneFocusAuthority.make(
+      presentationLease: UUID(), generation: visible.generation, beatID: queued.context.narrationID,
+      document: visible.document, focusID: "sink")
+    #expect(model.explanationFocusIsCurrent(authority))
+    model.stop()
+    model.advanceExplanationFocus(queued.context, revealedUTF16End: text.utf16.count)
+    #expect(!model.explanationFocusIsCurrent(authority) && visits.count == 2)
+  }
+
+  @Test func captionCuesRespectBoundariesAmbiguityAndUTF16Offsets() throws {
+    let document = try SceneDocument(nodes: [
+      SceneNode(id: "left", kind: .text, text: "Valve"),
+      SceneNode(id: "right", kind: .text, text: "Valve"),
+      SceneNode(id: "long", kind: .text, text: "02. Valve stem"),
+      SceneNode(id: "port", kind: .text, text: "Port"),
+    ]).validated()
+    let text = "🧭 Transport through the valve. Valve stem, then port."
+    var tour = NarratedPointing(document: document, text: text, initial: nil)
+    let start = (text as NSString).range(of: "Valve stem").location
+    let early = tour.advance(to: start, in: document)
+    #expect(!early)
+    let stem = tour.advance(to: start + 1, in: document)
+    #expect(stem)
+    #expect(tour.target == "long")
+    let port = tour.advance(to: text.utf16.count, in: document)
+    #expect(port)
+    #expect(tour.target == "port")
+    let stale = tour.advance(to: start, in: document)
+    #expect(!stale)
+  }
+
   @Test func partFocusStartsAfterItsRenderAndEndsBeforeTheNextPartNarration() throws {
     let fixture = Fixture()
     let model = fixture.model

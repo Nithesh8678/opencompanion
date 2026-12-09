@@ -272,6 +272,8 @@ struct ResponseInputPlan: Sendable {
   private var explanationPlaybackEnabled = false
   private var explanationCanonicalTip: SceneDocument?
   private var committingExplanationScene = false
+  private var narratedPointing: NarratedPointing?
+  private var unspokenPresentationID: UUID?
   private var currentExplanationNarration: (context: VoiceNarrationContext, text: String)?
   private var explanationRenderWait: Task<Void, Never>?
   private var explanationRenderWaitID: UUID?
@@ -423,6 +425,7 @@ struct ResponseInputPlan: Sendable {
         presentation.generation == self.generation,
         self.scene == self.explanationCanonicalTip
       else { return }
+      self.unspokenPresentationID = presentation.beatID
       self.explanationPresentation = presentation
       self.record("explanation.visual.released")
       self.explanationRenderWait?.cancel()
@@ -2541,6 +2544,15 @@ struct ResponseInputPlan: Sendable {
       scene == explanationCanonicalTip
     else { return }
     currentExplanationNarration = (context, text)
+    narratedPointing = nil
+    if let visible = explanationPresentation, visible.generation == context.generation {
+      // Structured providers can publish geometry and its spoken line separately.
+      // Only the first line inherits the preceding visual's initial focus.
+      narratedPointing = NarratedPointing(
+        document: visible.document, text: text,
+        initial: unspokenPresentationID == visible.beatID ? visible.focusID : nil)
+    }
+    unspokenPresentationID = nil
     let useSpeech = (configuration.speechEnabled || turnSpeaksAloud) && narrationGate.allows(text)
     if useSpeech { _ = onNarrationCaptionStarted?(text, context, true) }
     guard explanationPlaybackEnabled, context.generation == generation,
@@ -2577,17 +2589,30 @@ struct ResponseInputPlan: Sendable {
 
   private func beginExplanationFocus(context: VoiceNarrationContext) {
     guard explanationPlaybackEnabled, currentExplanationNarration?.context == context,
-      let presentation = explanationPresentation, presentation.beatID == context.narrationID,
-      presentation.generation == context.generation, presentation.focusID != nil
+      let presentation = explanationPresentation, presentation.generation == context.generation,
+      let focusID = narratedPointing?.target
     else { return }
-    onExplanationFocusStarted?(context, presentation)
+    // A pointing change owns the narration identity and the already-rendered
+    // revision. Never enqueue another render or restart speech for this movement.
+    onExplanationFocusStarted?(context, ExplanationPresentation(
+      beatID: context.narrationID, generation: context.generation,
+      document: presentation.document, focusID: focusID))
+  }
+
+  func advanceExplanationFocus(_ context: VoiceNarrationContext, revealedUTF16End: Int) {
+    guard explanationPlaybackEnabled, currentExplanationNarration?.context == context,
+      context.generation == generation, let visible = explanationPresentation,
+      visible.generation == generation, scene == explanationCanonicalTip,
+      narratedPointing?.advance(to: revealedUTF16End, in: visible.document) == true
+    else { return }
+    beginExplanationFocus(context: context)
   }
 
   func explanationFocusIsCurrent(_ authority: SceneFocusAuthority) -> Bool {
     guard explanationPlaybackEnabled, generation == authority.generation,
       currentExplanationNarration?.context.narrationID == authority.beatID,
-      explanationPresentation?.beatID == authority.beatID,
-      explanationPresentation?.focusID == authority.focusID,
+      explanationPresentation?.generation == authority.generation,
+      narratedPointing?.target == authority.focusID,
       let document = explanationDisplayDocument
     else { return false }
     return authority.matches(document: document)
@@ -2617,7 +2642,9 @@ struct ResponseInputPlan: Sendable {
       // has a visible, paced fallback rather than silently skipping the beat.
       startExplanationTextFallback(context: update.context, text: current.text)
     case .started: record("explanation.narration.engineStarted")
-    case .range: record("explanation.narration.wordProgress")
+    case .range:
+      advanceExplanationFocus(update.context, revealedUTF16End: update.revealedUTF16End)
+      record("explanation.narration.wordProgress")
     case .enqueued: break
     }
   }
@@ -2635,6 +2662,7 @@ struct ResponseInputPlan: Sendable {
       currentExplanationNarration?.context == context
     else { return }
     currentExplanationNarration = nil
+    narratedPointing = nil
     _ = explanationPlayback.completeNarration(context: context)
   }
 
@@ -2660,9 +2688,11 @@ struct ResponseInputPlan: Sendable {
       explanationPresentation = nil
     }
     let owned = explanationPlaybackEnabled
+    unspokenPresentationID = nil
     let endedFocus = currentExplanationNarration?.context
     explanationPlaybackEnabled = false
     currentExplanationNarration = nil
+    narratedPointing = nil
     explanationRenderWait?.cancel()
     explanationRenderWait = nil
     explanationRenderWaitID = nil

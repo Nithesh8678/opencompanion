@@ -47,6 +47,138 @@ import Testing
     #expect(model.error == nil && model.codex == nil && probe.nativeSpeechCalls == 0)
   }
 
+  @Test(arguments: ["prose", "progress", "unchanged"])
+  func missingMarkGetsOneFreshSameScopeCheckWithoutAnnouncingSuccess(_ first: String)
+    async throws
+  {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    let draft = textUnit("Everything is finished.")
+    var initial = [draft]
+    if first != "prose" {
+      initial.append(ProviderUnit(type: "guidanceStatus", guidance: .init(
+        status: first == "progress" ? .progress : .unchanged, summary: "The form is open.")))
+    }
+    probe.replies = [initial, [draft]]
+    model.messages = [.init(role: "assistant", text: "UNRELATED_PRIOR_ANSWER")]
+    model.setGuidanceModeArmed(true)
+    model.input = "How do I create a new table on this screen?"
+    model.send()
+    try await until { !model.busy }
+    try #require(probe.inputs.count == 2 && probe.frames.count == 2)
+    #expect(probe.frames[0].frameID != probe.frames[1].frameID)
+    #expect(probe.requests[0].id == probe.requests[1].id)
+    #expect(probe.requests[0].expires == probe.requests[1].expires)
+    #expect(probe.requests[1].step == 1)
+    #expect(probe.inputs[1].context.contains(probe.frames[1].semanticText))
+    #expect(!probe.inputs[1].context.contains(probe.frames[0].semanticText))
+    #expect(probe.inputs[1].messages.last?.text.contains(probe.requests[0].prompt) == true)
+    #expect(!probe.inputs[1].messages.contains { $0.text.contains("UNRELATED_PRIOR_ANSWER") })
+    #expect(model.messages.filter { $0.role == "user" }.count == 1)
+    #expect(!model.messages.contains { $0.text == draft.text })
+    #expect(model.guidanceSession.workflow?.phase == .needsAttention)
+    #expect(model.guidanceRuntime.isActive)
+    #expect(model.error == nil)
+  }
+
+  @Test func onlyStructuredCompletionEndsTheReplannedGuide() async throws {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    let proof = "The saved project appears in the list."
+    probe.replies = [
+      [ProviderUnit(type: "guidanceStatus", guidance: .init(status: .progress, summary: "Saving"))],
+      [ProviderUnit(type: "guidanceStatus", guidance: .init(status: .complete, summary: proof))],
+    ]
+    model.setGuidanceModeArmed(true)
+    model.input = "Guide me through saving the project"
+    model.send()
+    try await until { !model.busy }
+    #expect(probe.inputs.count == 2)
+    #expect(model.guidanceSession.workflow?.phase == .modelReportedComplete)
+    #expect(model.guidanceSession.workflow?.checks.last?.verification == nil)
+    #expect(model.messages.last?.text == proof)
+    #expect(!model.guidanceRuntime.isActive)
+  }
+
+  @Test func ordinaryScreenReadingCanStillAnswerInProse() async throws {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    probe.replies = [[textUnit("The page describes a public project.")]]
+    model.setGuidanceModeArmed(true)
+    model.input = "Summarize the text on this screen"
+    model.send()
+    try await until { !model.busy }
+    #expect(probe.frames.count == 1)
+    #expect(model.messages.last?.text == "The page describes a public project.")
+  }
+
+  @Test func expiryRefreshKeepsTheRequestDeadlineAndRejectsStaleCallbacks() async throws {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Help me open the profile panel"
+    model.send()
+    try await until { !model.busy }
+    let generation = model.taskGeneration
+    model.guidanceMarkExpired(generation: generation)
+    try await until { !model.busy }
+    model.guidanceMarkExpired(generation: generation)
+    try #require(probe.requests.count == 2)
+    #expect(probe.requests[0].expires == probe.requests[1].expires)
+    #expect(probe.requests[0].id == probe.requests[1].id)
+    #expect(probe.frames[0].frameID != probe.frames[1].frameID)
+    #expect(model.error == nil)
+    probe.foregroundPID += 1
+    model.guidanceMarkExpired(generation: model.taskGeneration)
+    #expect(!model.guidanceRuntime.isActive)
+    #expect(probe.requests.count == 2)
+  }
+
+  @Test func expiryCannotSendPixelsFromAnotherDisplay() async throws {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    model.setGuidanceModeArmed(true)
+    model.input = "Help me open the profile panel"
+    model.send()
+    try await until { !model.busy }
+    probe.displayID = 8
+    model.guidanceMarkExpired(generation: model.taskGeneration)
+    try await until { !model.busy }
+    #expect(probe.frames.count == 2)
+    #expect(probe.inputs.count == 1)
+    #expect(model.error != nil)
+  }
+
+  @Test func explicitClarificationKeepsTheGuideOpenWithoutAnotherCapture() async throws {
+    let probe = ActiveGuidanceProbe()
+    let fixture = try makeFixture(probe)
+    let model = fixture.model
+    defer { model.stop() }
+    let question = "Which account should I highlight?"
+    probe.replies = [[
+      ProviderUnit(type: "guidanceStatus", guidance: .init(status: .uncertain, summary: question)),
+      textUnit(question),
+    ]]
+    model.setGuidanceModeArmed(true)
+    model.input = "Show me my account on this screen"
+    model.send()
+    try await until { !model.busy }
+    #expect(probe.frames.count == 1)
+    #expect(model.guidanceSession.workflow?.phase == .needsAttention)
+    #expect(model.messages.last?.text == question)
+    #expect(model.guidanceRuntime.isActive)
+  }
+
   @Test func shortFollowupKeepsOriginalGoalWorkflowAndFreshImageWithoutCapabilityDenial()
     async throws
   {
@@ -357,7 +489,7 @@ import Testing
           x: 0.1, y: 0.1, width: 0.2, height: 0.1)
         let frame = OpenCompanion.ScreenEvidence(
           frameID: frameID, revision: UInt64(probe.frames.count + 1),
-          capturedAt: ProcessInfo.processInfo.systemUptime, displayID: 7,
+          capturedAt: ProcessInfo.processInfo.systemUptime, displayID: probe.displayID,
           foregroundPID: probe.foregroundPID, foregroundName: "Authored public application",
           screenRect: .init(x: -800, y: -200, width: 800, height: 600), image: bytes,
           semanticText: "PUBLIC_FRAME_\(probe.frames.count + 1) " + candidate.id,
@@ -376,7 +508,9 @@ import Testing
           probe.gates[index] = gate
           await gate.wait()
         }
-        if input.responsePolicy.route == .screenGuidance {
+        if input.responsePolicy.route == .screenGuidance, probe.replies.indices.contains(index) {
+          for unit in probe.replies[index] { try await onUnit(unit) }
+        } else if input.responsePolicy.route == .screenGuidance {
           try await onUnit(
             ProviderUnit(
               type: "guidanceStatus", text: nil, title: nil, nodes: nil, removeIDs: nil,
@@ -469,6 +603,8 @@ import Testing
 }
 
 @MainActor private final class ActiveGuidanceProbe {
+  var replies: [[ProviderUnit]] = []
+  var displayID: CGDirectDisplayID = 7
   var foregroundPID: pid_t = 424_242
   var frames: [OpenCompanion.ScreenEvidence] = []
   var requests: [ScreenGuidanceRequest] = []

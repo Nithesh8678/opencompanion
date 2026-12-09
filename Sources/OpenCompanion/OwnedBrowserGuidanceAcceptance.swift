@@ -71,14 +71,38 @@ import CryptoKit
         })
       let coordinator = ScreenGuidanceCoordinator(
         model: model, observeInput: false, foregroundPID: { fixturePID })
+      let cursor = CursorCompanionCoordinator(
+        model: model, observePointer: false, preferences: .init(),
+        guidanceForegroundPID: { fixturePID })
+      cursor.pointerMoved(to: CGPoint(x: page.window.frame.midX, y: page.window.frame.midY))
+      model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
+      model.onCursorCancelled = { cursor.cancel(generation: $0) }
+      model.onGuidanceVisualsRevoked = { cursor.cancel(generation: $0) }
+      model.onGuidanceVisibilitySuspended = { cursor.setGuidanceVisibilitySuspended($0) }
+      model.onCursorTargetPlanned = { generation, target, evidence, layout in
+        cursor.guide(
+          target: target, evidence: evidence, generation: generation, annotationLayout: layout)
+      }
+      model.onGuidanceCaptionStarted = {
+        cursor.beginGuidanceNarration(text: $0, context: $1, nativeSpeech: $2)
+      }
+      var completedCaptions: [String] = []
+      cursor.onNarrationCaptionCompleted = { [weak model, weak cursor] in
+        completedCaptions.append(cursor?.snapshot.text ?? "")
+        model?.completeExplanationCaption(context: $0)
+      }
       defer {
+        cursor.shutdown()
         receipt["trace"] = Array(model.diagnosticEvents.suffix(160))
         receipt["scopedCaptureCount"] = page.captureCount
         coordinator.shutdown()
         model.stop()
       }
+      let tour = ProcessInfo.processInfo.environment["OPENCOMPANION_OWNED_TOUR"] == "1"
+      var visits: [Admission] = []
       var pending: Admission?
       model.onScreenGuidanceTargetAccepted = { target, frame, generation, request in
+        if tour { visits.append(Admission(target: target, frame: frame, generation: generation)) }
         coordinator.accept(
           target: target, evidence: frame, generation: generation, request: request)
         if target.advanceOn == "click" || (target.advanceOn == "manual" && target.awaitUser == true)
@@ -93,6 +117,14 @@ import CryptoKit
       model.setGuidanceModeArmed(true)
       model.input =
         "Help me name this public project Release QA, turn off Protect data, and save it. Guide me one step at a time and check the page afterward."
+      if tour {
+        receipt["input"] = "Read-only tour. DOM checks only, no actions."
+        model.input = """
+          Give me a visual tour of this screen. Point to and explain each of these three controls
+          in order: Project name input, Protect data checkbox, Save project button.
+          I only want to learn what they mean. Do not ask me to click or type anything.
+          """
+      }
       model.send()
       guard let workflowID = model.guidanceSession.workflow?.id, model.guidanceRuntime.isActive
       else { throw failure("Active guidance did not start") }
@@ -108,6 +140,46 @@ import CryptoKit
         guard let workflow = model.guidanceSession.workflow, workflow.id == workflowID,
           model.scene == nil
         else { throw failure("Guide ownership changed") }
+        if tour {
+          guard pending == nil, workflow.actions.isEmpty, visits.count <= controls.count else {
+            throw failure("Explanatory tour unexpectedly armed an action or repeated a stop")
+          }
+          let index = steps.count
+          if visits.indices.contains(index) {
+            let visit = visits[index]
+            guard
+              let global = ScreenGuidancePolicy.targetRect(
+                visit.target, in: visit.frame.screenRect),
+              let mark = model.overlay.presentationDiagnostics.last, mark.panelVisible,
+              mark.ownerGeneration == visit.generation, mark.frameID == visit.frame.frameID
+            else { throw failure("Tour lost its visible mark") }
+            let tip = try await verifyPointing(cursor, at: global)
+            let hit = try await page.activate(
+              control: controls[index], target: mark.targetRect, inspectOnly: true)
+            steps.append([
+              "control": controls[index], "DOMHit": hit,
+              "submittedPointerTip": [tip.x, tip.y], "instruction": visit.target.instruction,
+            ])
+          } else if !model.busy {
+            guard steps.count == controls.count, try await page.state() == "name" else {
+              throw failure("Tour ended after \(steps.count) verified controls")
+            }
+            if completedCaptions.count < visits.count {
+              try await Task.sleep(for: .milliseconds(25))
+              continue
+            }
+            guard
+              completedCaptions
+                == visits.map({ CursorCompanionCoordinator.captionWindow($0.target.instruction) })
+            else { throw failure("The written explanations did not finish in the expected order") }
+            receipt["completedCaptions"] = completedCaptions.count
+            receipt["model"] = model.guidanceProviderStatus
+            try write(true, "Verified three narrated cursor stops without changing the form")
+            return
+          }
+          try await Task.sleep(for: .milliseconds(25))
+          continue
+        }
         if !model.busy, previousGeneration != generation {
           let trace = model.diagnosticEvents.filter { $0["generation"] == String(generation) }
             .compactMap { $0["event"] }
@@ -159,6 +231,7 @@ import CryptoKit
           guard try await page.state() == control else {
             throw failure("Unexpected public form state")
           }
+          let tip = try await verifyPointing(cursor, at: global)
           let raster = try model.overlay.renderMark(id: mark.id)
           let pixels = try ManualGuidanceLiveAcceptance.annotationRasterMetrics(
             raster, expectedTarget: mark.targetRect, shape: mark.shape)
@@ -207,6 +280,7 @@ import CryptoKit
             "freshState": resulting, "continuation": manual == nil ? "pointer" : "explicitContinue",
             "nativeMarkLatencyMS": (mark.createdAt - submitted.began) * 1_000,
             "nativeOutlinePixels": pixels.opaqueOutlinePixels,
+            "submittedPointerTip": [tip.x, tip.y],
           ])
         }
         try await Task.sleep(for: .milliseconds(75))
@@ -216,6 +290,41 @@ import CryptoKit
       try write(false, String(error.localizedDescription.prefix(600)))
       throw error
     }
+  }
+
+  /// Measure the actual rotated glyph, independently of the motion planner.
+  /// Require sustained contact outside the clickable area, not a passing frame.
+  private static func verifyPointing(_ cursor: CursorCompanionCoordinator, at target: CGRect)
+    async throws -> CGPoint
+  {
+    let deadline = ContinuousClock.now + .seconds(4)
+    var consecutive = 0
+    while ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+      guard !cursor.snapshot.following,
+        let window = NSApp.windows.first(where: {
+          $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.cursor"
+        }), let view = window.contentView as? CursorCompanionView,
+        let local = view.submittedBodyTip
+      else {
+        consecutive = 0
+        continue
+      }
+      let tip = window.convertPoint(toScreen: view.convert(local, to: nil))
+      let edges = [
+        CGPoint(x: target.midX, y: target.minY - 5),
+        CGPoint(x: target.midX, y: target.maxY + 5),
+        CGPoint(x: target.minX - 5, y: target.midY),
+        CGPoint(x: target.maxX + 5, y: target.midY),
+      ]
+      if edges.contains(where: { hypot(tip.x - $0.x, tip.y - $0.y) <= 3 }) {
+        consecutive += 1
+        if consecutive >= 5 { return tip }
+      } else {
+        consecutive = 0
+      }
+    }
+    throw failure("The visible teaching cursor did not settle beside the verified control.")
   }
 
   fileprivate static func failure(_ message: String) -> ProviderError { .message(message) }
@@ -336,7 +445,9 @@ import CryptoKit
     return result as? String ?? "unavailable"
   }
 
-  func activate(control: String, target: CGRect) async throws -> [String: Any] {
+  func activate(control: String, target: CGRect, inspectOnly: Bool = false) async throws -> [String:
+    Any]
+  {
     let result = try await view.callAsyncJavaScript(
       """
       const form = document.querySelector('#project');
@@ -354,6 +465,7 @@ import CryptoKit
       const contains = (r, a, b) => a >= r.left && a < r.right && b >= r.top && b < r.bottom;
       if (!contains(region, x, y) || w > Math.max(region.width, own.width) * 1.65 + 24 ||
           h > Math.max(region.height, own.height) * 1.65 + 20) return null;
+      if (inspectOnly) return { tag: hit.tagName, actualControl: control, hitPoint: [x, y] };
       hit.click();
       if (control === 'name') {
         expected.focus();
@@ -365,7 +477,7 @@ import CryptoKit
                nativeCSSBounds: [own.x, own.y, own.width, own.height] };
       """,
       arguments: [
-        "control": control, "x": target.midX, "y": target.midY,
+        "inspectOnly": inspectOnly, "control": control, "x": target.midX, "y": target.midY,
         "w": target.width, "h": target.height,
       ], contentWorld: .page)
     guard let details = result as? [String: Any] else {

@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// Paints a passive copy of a revoked mark while its content scrolls and the
+/// Paints a passive copy of a revoked mark while its content moves and the
 /// next semantic check settles. This host has no click, speech or Continue hooks.
 @MainActor final class GuidanceScrollPreview {
   private struct Source {
@@ -103,18 +103,22 @@ import QuartzCore
     guard let state = source, state.id == id else { return }
     worker = nil
     let now = self.now()
-    guard let template, let offset, now < sampleDeadline,
+    guard let template, now < sampleDeadline,
       now >= frame.receivedAt, now - frame.contentTime < 0.35, state.isCurrent()
     else {
       stop()
       return
     }
     anchor = template
-    previous = offset
-    if pending != nil {
+    guard let offset else {
+      // A single blurred or ambiguous sample hides the marker immediately.
+      // A unique nearby match can restore it only inside the previous deadline.
+      panel?.orderOut(nil)
+      lastMatchedTime = nil
       process(state)
       return
     }
+    previous = offset
     let display = state.scope.sourceRect
     let dx = offset.x * display.width / CGFloat(frame.width)
     let dy = offset.y * display.height / CGFloat(frame.height)
@@ -159,6 +163,9 @@ import QuartzCore
     }
     if let panel, !panel.isVisible { presentPanel(panel) }
     expire(state, at: min(state.expires, frame.contentTime + 0.35))
+    // Publish each finished measurement, even if a newer one is waiting.
+    // Dropping all completed work starves the overlay during sustained motion.
+    process(state)
   }
 
   private func expire(_ state: Source, at time: TimeInterval) {
@@ -173,6 +180,32 @@ import QuartzCore
         }
         do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
       }
+    }
+  }
+
+  /// Bridge the provider round trip using independently corroborated pixels.
+  /// This panel is removed on the next observation, cancellation or timeout.
+  func showCorroborated(_ target: ProviderTarget, in evidence: ScreenEvidence, expires: TimeInterval) {
+    let display = evidence.screenRect
+    guard expires.isFinite, expires > now(),
+      let global = ScreenGuidancePolicy.targetRect(target, in: display),
+      GuidanceSelectedWindowCheck.permits(evidence: evidence, targetRect: global)
+    else { return }
+    stop()
+    let panel = OverlayHost.makePanel(display: display)
+    let bounds = CGRect(origin: .zero, size: display.size)
+    let rect = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
+    panel.contentView = GuidanceAnnotationView(
+      frame: bounds, target: rect.applying(CGAffineTransform(scaleX: display.width, y: display.height)),
+      shape: .init(rawValue: target.shape ?? "") ?? .roundedRectangle,
+      text: GuidanceAnnotationLayout.labelText(target: target, showInstruction: false),
+      reduceMotion: true)
+    self.panel = panel
+    presentPanel(panel)
+    let delay = max(0, min(6, expires - now()))
+    expiry = Task { [weak self, weak panel] in
+      do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+      if self?.panel === panel { self?.stop() }
     }
   }
 

@@ -41,16 +41,14 @@ struct CursorCompanionSnapshot: Codable {
 @MainActor final class CursorCompanionCoordinator: NSObject {
   private enum Stage { case input, response }
   private struct Guidance {
-    let flight: CursorFlight
+    let motion: GuidancePointerMotion
     let began: TimeInterval
     let expires: TimeInterval
     let evidence: ScreenEvidenceIdentity
     let capturedAt: TimeInterval
     let labelFrame: CGRect
     let fullyVisibleLabel: String?
-    let isManualExplanation: Bool
-    let prefixWidths: [CGFloat]
-    let ellipse: CGRect?
+
   }
 
   private let panel: CursorCompanionPanel
@@ -750,41 +748,28 @@ struct CursorCompanionSnapshot: Codable {
       clearGuidanceExplanation()
     }
     let display = evidence.screenRect
-    let targetFrame = CGRect(
-      x: display.minX + target.x * display.width,
-      y: display.maxY - (target.y + target.height) * display.height,
+    let rect = annotationLayout?.target ?? CGRect(
+      x: target.x * display.width, y: target.y * display.height,
       width: target.width * display.width, height: target.height * display.height)
     let labelFrame =
       annotationLayout.map {
         GuidanceAnnotationLayout.globalLabelFrame($0, display: display)
       } ?? GuidanceAnnotationLayout.labelFrame(target: target, display: display)
     let label = GuidanceAnnotationLayout.labelText(target: target)
-    let widths = GuidanceAnnotationLayout.labelPrefixWidths(text: label)
-    let ellipse = target.shape == "ellipse" ? targetFrame : nil
-    let destination =
-      ellipse.map { Self.ellipsePoint($0, progress: 0) }
-      ?? (labelFrame.isEmpty
-        ? CGPoint(x: targetFrame.minX - 14, y: targetFrame.midY)
-        : CGPoint(x: labelFrame.minX + 10, y: labelFrame.minY - 5))
     let now = ProcessInfo.processInfo.systemUptime
-    let flight = CursorFlight(
-      start: lastBodyCenter, end: destination,
-      initialVelocity: reduceMotion || lastBodyVelocity == .zero ? nil : lastBodyVelocity)
-    let writing =
-      ellipse != nil
-      ? 0.35
-      : GuidanceAnnotationLayout.labelFadeDuration + Double(max(0, widths.count - 1))
-        * GuidanceAnnotationLayout.glyphInterval
+    let offset = CursorCompanionGlyph.tipOffset.applying(CGAffineTransform(rotationAngle: heading.radians))
+    let motion = GuidancePointerMotion(
+      display: display, rect: rect, shape: target.shape, label: labelFrame,
+      start: CGPoint(x: lastBodyCenter.x + offset.x, y: lastBodyCenter.y - offset.y),
+      velocity: reduceMotion || lastBodyVelocity == .zero ? nil : lastBodyVelocity)
     let labelFits = !labelFrame.isEmpty
       && GuidanceAnnotationLayout.labelSize(text: label).width <= labelFrame.width
     guidance = Guidance(
-      flight: flight, began: now,
-      expires: now + (reduceMotion ? 0 : flight.duration + writing) + 0.35,
+      motion: motion, began: now,
+      expires: now + (reduceMotion ? 0 : motion.duration) + 0.65,
       evidence: ScreenEvidenceIdentity(evidence), capturedAt: evidence.capturedAt,
       labelFrame: labelFrame,
-      fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-      isManualExplanation: target.advanceOn == "manual" && target.awaitUser != true,
-      prefixWidths: widths, ellipse: ellipse)
+      fullyVisibleLabel: labelFits ? label.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
     // A short attached label is not a substitute for the full screen answer.
     // Reveal the explanation beside the follower after its pointing animation.
     if target.advanceOn == "manual",
@@ -803,7 +788,7 @@ struct CursorCompanionSnapshot: Codable {
     view.cancelCaptionDismissal()
     model?.record("cursor.guidance.flightStarted")
     wake()
-    return reduceMotion ? 0 : flight.duration
+    return reduceMotion ? 0 : motion.approach.duration
   }
 
   func pointerMoved(to point: CGPoint) {
@@ -961,7 +946,8 @@ struct CursorCompanionSnapshot: Codable {
     guard let guidance else { return }
     guard guidance.evidence.matches(model?.evidence),
       guidanceForegroundPID() == guidance.evidence.foregroundPID,
-      now >= guidance.capturedAt, now - guidance.capturedAt < 15, now < guidance.expires
+      now >= guidance.capturedAt, now - guidance.capturedAt < 15,
+      now < guidance.expires || (guidanceCaptionActive && narration != nil)
     else {
       self.guidance = nil
       resumeFollower()
@@ -999,7 +985,7 @@ struct CursorCompanionSnapshot: Codable {
     }
     // Native ranges follow speech. Silent captions advance the same pointing
     // sequence from the words actually revealed by the local clock.
-    if guidance == nil || (narration != nil && guidance?.isManualExplanation == false) {
+    if guidance == nil || reduceMotion || guidance.map({ now >= $0.began + $0.motion.approach.duration }) == true {
       if var owned = narration {
         let previous = owned.visibleText
         let advanced = owned.advance(by: min(elapsed, 0.1), reduceMotion: reduceMotion)
@@ -1067,39 +1053,11 @@ struct CursorCompanionSnapshot: Codable {
       emphasis = visit.emphasis(at: now, reduceMotion: reduceMotion)
       rotation = emphasis?.tilt ?? atan2(-pose.tangent.y, pose.tangent.x)
     }
-    if let guidance {
-      let progress = reduceMotion ? 1 : min(1, (now - guidance.began) / guidance.flight.duration)
-      center = guidance.flight.point(at: progress)
-      if progress < 1 {
-        let tangent = guidance.flight.tangent(at: progress)
-        rotation = atan2(-tangent.y, tangent.x)
-      } else if let ellipse = guidance.ellipse {
-        let trace =
-          reduceMotion
-          ? 1 : min(1, max(0, (now - guidance.began - guidance.flight.duration) / 0.35))
-        center = Self.ellipsePoint(ellipse, progress: trace)
-        if trace < 1 {
-          let angle = CGFloat(trace) * 2 * .pi - .pi * 0.72
-          rotation = atan2(ellipse.height * cos(angle), -ellipse.width * sin(angle))
-        }
-      } else if !guidance.labelFrame.isEmpty {
-        let elapsed =
-          now - guidance.began - guidance.flight.duration
-          - GuidanceAnnotationLayout.labelFadeDuration
-        let glyphProgress =
-          reduceMotion
-          ? Double(max(0, guidance.prefixWidths.count - 1))
-          : max(0, elapsed) / GuidanceAnnotationLayout.glyphInterval
-        let index = min(guidance.prefixWidths.count - 1, Int(glyphProgress))
-        let next = min(guidance.prefixWidths.count - 1, index + 1)
-        let fraction = CGFloat(min(1, glyphProgress - Double(index)))
-        let width =
-          guidance.prefixWidths[index]
-          + (guidance.prefixWidths[next] - guidance.prefixWidths[index]) * fraction
-        center = CGPoint(
-          x: guidance.labelFrame.minX + 10 + min(guidance.labelFrame.width - 20, width),
-          y: guidance.labelFrame.minY - 5)
-      }
+    let pointing = guidance.map { $0.motion.pose(elapsed: now - $0.began, reduced: reduceMotion) }
+    if let pointing {
+      center = pointing.tip
+      rotation = pointing.angle
+      emphasis = pointing.contact
       if !guidanceCaptionActive { text = "" }
     }
     // Angle the nib up and left. The body sits in the blank space after
@@ -1110,7 +1068,12 @@ struct CursorCompanionSnapshot: Codable {
       let offset = heading.sceneCenterOffset
       center = CGPoint(x: center.x + offset.x, y: center.y + offset.y)
     }
-    let drawnRotation = reduceMotion && pen?.tip != nil ? rotation : heading.radians
+    let drawnRotation = reduceMotion && (pen?.tip != nil || pointing != nil) ? rotation : heading.radians
+    if pointing != nil {
+      let offset = CursorCompanionGlyph.tipOffset.applying(CGAffineTransform(rotationAngle: drawnRotation))
+      center.x -= offset.x
+      center.y += offset.y
+    }
     if var pen {
       let t = pen.progress(at: now, reduced: reduceMotion)
       if let tip = pen.sample(elapsed: headingElapsed, reduced: reduceMotion) {
@@ -1162,10 +1125,14 @@ struct CursorCompanionSnapshot: Codable {
       anchor: center, bubbleSize: view.measure(text: visibleText, maxWidth: 300),
       display: display, visible: visibleFrame, previous: lastPlacement,
       sceneTarget: sceneVisit?.target, sceneBounds: sceneBounds)
-    if sceneVisit != nil || pen != nil {
+    if sceneVisit != nil || pen != nil || guidance != nil {
       placement = SceneCursorVisit.anchoring(placement, bodyCenter: center)
     }
-    if !visibleText.isEmpty, !isGuidance {
+    if let guidance, !visibleText.isEmpty {
+      placement = SceneCursorVisit.avoidingScene(
+        placement, bounds: guidance.motion.target, display: display, visible: visibleFrame,
+        boards: [guidance.motion.target, guidance.labelFrame].filter { !$0.isEmpty })
+    } else if !visibleText.isEmpty, !isGuidance {
       placement = SceneCursorVisit.avoidingScene(
         placement, bounds: sceneBounds ?? .zero, display: display, visible: visibleFrame,
         boards: lessonBoardFrames(), writing: pen != nil)
@@ -1247,35 +1214,7 @@ struct CursorCompanionSnapshot: Codable {
       return CGPoint(x: pose.velocity.x + angular.x, y: pose.velocity.y + angular.y)
     }
     guard let guidance else { return CGPoint(x: x.velocity, y: y.velocity) }
-    let progress = (now - guidance.began) / guidance.flight.duration
-    if progress < 1 { return guidance.flight.velocity(at: progress) }
-    if let ellipse = guidance.ellipse {
-      let trace = (now - guidance.began - guidance.flight.duration) / 0.35
-      guard trace > 0, trace < 1 else { return .zero }
-      let angle = CGFloat(trace) * 2 * .pi - .pi * 0.72
-      let rx = max(0.25, ellipse.width / 2 - 2)
-      let ry = max(0.25, ellipse.height / 2 - 2)
-      let amplitude = min(0.7, rx * 0.06, ry * 0.06)
-      let wobble = amplitude * sin(angle * 3 + 0.4)
-      let derivative = 3 * amplitude * cos(angle * 3 + 0.4)
-      let rate = 2 * CGFloat.pi / 0.35
-      return CGPoint(
-        x: (derivative * cos(angle) - (rx + wobble) * sin(angle)) * rate,
-        y: -(derivative * sin(angle) + (ry + wobble) * cos(angle)) * rate)
-    }
-    guard !guidance.labelFrame.isEmpty, !guidance.prefixWidths.isEmpty else { return .zero }
-    let glyphProgress =
-      (now - guidance.began - guidance.flight.duration
-        - GuidanceAnnotationLayout.labelFadeDuration) / GuidanceAnnotationLayout.glyphInterval
-    guard glyphProgress >= 0, glyphProgress < Double(guidance.prefixWidths.count - 1) else {
-      return .zero
-    }
-    let index = Int(glyphProgress)
-    let width = guidance.prefixWidths[index]
-    guard width < guidance.labelFrame.width - 20 else { return .zero }
-    return CGPoint(
-      x: (guidance.prefixWidths[index + 1] - width)
-        / GuidanceAnnotationLayout.glyphInterval, y: 0)
+    return guidance.motion.velocity(elapsed: now - guidance.began)
   }
 
   static func captionWindow(_ text: String) -> String {
@@ -1337,16 +1276,6 @@ struct CursorCompanionSnapshot: Codable {
     guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     else { throw CocoaError(.fileWriteUnknown) }
     try data.write(to: url, options: .atomic)
-  }
-
-  private static func ellipsePoint(_ rect: CGRect, progress: Double) -> CGPoint {
-    let angle = CGFloat(min(1, max(0, progress))) * 2 * .pi - .pi * 0.72
-    let rx = max(0.25, rect.width / 2 - 2)
-    let ry = max(0.25, rect.height / 2 - 2)
-    let wobble = min(0.7, rx * 0.06, ry * 0.06) * sin(angle * 3 + 0.4)
-    return CGPoint(
-      x: rect.midX + (rx + wobble) * cos(angle),
-      y: rect.midY - (ry + wobble) * sin(angle))
   }
 
   private func stopClock() {

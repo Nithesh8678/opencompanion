@@ -63,7 +63,7 @@ struct GuidanceScrollAnchor: Sendable {
       x: target.minX * CGFloat(width), y: target.minY * CGFloat(height),
       width: target.width * CGFloat(width), height: target.height * CGFloat(height))
     // A typical toolbar icon occupies just three or four detector pixels.
-    // Sample pixels whose centers belong to the target, never a neighboring pane.
+    // Begin inside the target. Sparse strokes need a second sampling pass.
     let left = max(0, Int(ceil(targetPixels.minX - 0.5)))
     let top = max(0, Int(ceil(targetPixels.minY - 0.5)))
     let right = min(width - 1, Int(ceil(targetPixels.maxX - 0.5)) - 1)
@@ -89,40 +89,69 @@ struct GuidanceScrollAnchor: Sendable {
       }
     }
     intensities.sort()
-    guard intensities[intensities.count * 4 / 5] - intensities[intensities.count / 5] >= 26 else {
-      return nil
+    if intensities[intensities.count * 4 / 5] - intensities[intensities.count / 5] < 26 {
+      // A regular grid often lands entirely on the background of a text field.
+      // Pick one high-contrast ink pixel per tile, then include its background
+      // neighbor. Never borrow texture from a different control outside the box.
+      selected = pixels.withUnsafeBytes { bytes in
+        let rgb = bytes.bindMemory(to: UInt8.self)
+        func sample(_ x: Int, _ y: Int) -> Sample {
+          let i = (y * width + x) * 4
+          return Sample(x: x, y: y, blue: Int(rgb[i]), green: Int(rgb[i + 1]), red: Int(rgb[i + 2]))
+        }
+        var edges: [(Int, Sample, Sample)] = []
+        for row in 0..<rows {
+          let y0 = top + row * (bottom - top + 1) / rows
+          let y1 = top + (row + 1) * (bottom - top + 1) / rows
+          for column in 0..<columns {
+            let x0 = left + column * (right - left + 1) / columns
+            let x1 = left + (column + 1) * (right - left + 1) / columns
+            var strongest: (Int, Sample, Sample)?
+            for y in y0..<y1 {
+              for x in x0..<x1 {
+                let a = sample(x, y)
+                for (nx, ny) in [(x + 1, y), (x, y + 1)] where nx <= right && ny <= bottom {
+                  let b = sample(nx, ny)
+                  let contrast = max(abs(a.red - b.red), abs(a.green - b.green), abs(a.blue - b.blue))
+                  if contrast >= 32 && contrast > (strongest?.0 ?? 0) {
+                    strongest = (contrast, a, b)
+                  }
+                }
+              }
+            }
+            if let strongest { edges.append(strongest) }
+          }
+        }
+        guard edges.count >= 3 else { return [] }
+        return edges.sorted { $0.0 > $1.0 }.prefix(24).flatMap { [$0.1, $0.2] }
+      }
+      guard !selected.isEmpty else { return nil }
     }
     samples = selected
     // A second copy anywhere in the original scope makes a later local match
     // unsafe even when only one copy happens to remain near the old position.
-    guard locate(in: pixels, near: .zero, wholeScope: true) == .zero else { return nil }
+    guard locate(in: pixels) == .zero else { return nil }
   }
 
   /// Offsets are integer detector pixels measured from the grounded frame.
   func offset(in frame: GuidanceObservationFrame, near previous: CGPoint) -> CGPoint? {
     guard frame.width == width, frame.height == height else { return nil }
-    // Small templates are easier to confuse with repeated toolbar glyphs.
-    // Require uniqueness across the whole new frame as well as bounded travel.
-    let compact = min(targetPixels.width, targetPixels.height) < 5
-    guard let match = locate(in: frame.pixels, near: previous, wholeScope: compact),
+    // Check uniqueness across the whole frame. A duplicate can enter from
+    // another pane while the original is moving out of view.
+    guard previous.x.isFinite, previous.y.isFinite,
+      abs(previous.x) <= CGFloat(width), abs(previous.y) <= CGFloat(height),
+      let match = locate(in: frame.pixels),
       abs(match.x - previous.x) <= CGFloat(Self.searchRadius),
       abs(match.y - previous.y) <= CGFloat(Self.searchRadius)
     else { return nil }
     return match
   }
 
-  private func locate(in pixels: Data, near previous: CGPoint, wholeScope: Bool) -> CGPoint? {
-    guard previous.x.isFinite, previous.y.isFinite,
-      abs(previous.x) <= CGFloat(width), abs(previous.y) <= CGFloat(height)
-    else { return nil }
-    let radius = Self.searchRadius
-    let x0 = max(Int(ceil(-targetPixels.minX)), wholeScope ? -width : Int(previous.x) - radius)
-    let x1 = min(
-      Int(floor(CGFloat(width) - targetPixels.maxX)), wholeScope ? width : Int(previous.x) + radius)
-    let y0 = max(Int(ceil(-targetPixels.minY)), wholeScope ? -height : Int(previous.y) - radius)
-    let y1 = min(
-      Int(floor(CGFloat(height) - targetPixels.maxY)),
-      wholeScope ? height : Int(previous.y) + radius)
+  private func locate(in pixels: Data) -> CGPoint? {
+    let x0 = Int(ceil(-targetPixels.minX))
+    let x1 = Int(floor(CGFloat(width) - targetPixels.maxX))
+    let y0 = Int(ceil(-targetPixels.minY))
+    let y1 = Int(floor(CGFloat(height) - targetPixels.maxY))
     guard x0 <= x1, y0 <= y1 else { return nil }
     let threshold = Self.maximumMeanError * samples.count
     return pixels.withUnsafeBytes { bytes -> CGPoint? in

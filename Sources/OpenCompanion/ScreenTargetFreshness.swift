@@ -97,6 +97,76 @@ enum ScreenTargetFreshness {
     return try refreshed.resolvingTarget(currentTarget)
   }
 
+  /// Presentation only. A moved control must be unique in both native tables
+  /// and retain its surrounding pixels. An exact whole-window translation may
+  /// instead retain its local coordinates if the entire image is unchanged.
+  /// Never use this result to admit a click, advance a step or claim completion.
+  static func motionPreview(
+    target: ProviderTarget, original: ScreenEvidence, refreshed: ScreenEvidence
+  ) throws -> ProviderTarget? {
+    guard original.frameID != refreshed.frameID, original.capturedAt < refreshed.capturedAt,
+      original.foregroundPID == refreshed.foregroundPID, original.displayID == refreshed.displayID,
+      original.windowID == refreshed.windowID, original.screenRect.size == refreshed.screenRect.size,
+      validSourceRect(original.screenRect), validSourceRect(refreshed.screenRect),
+      target.pixelBounds == nil
+    else { return nil }
+    let movedWindow = original.screenRect != refreshed.screenRect
+    if movedWindow {
+      guard original.windowID != nil, original.capturedWindowBounds == original.screenRect,
+        refreshed.capturedWindowBounds == refreshed.screenRect
+      else { return nil }
+    } else if original.capturedWindowBounds != refreshed.capturedWindowBounds { return nil }
+
+    var next = target
+    if let id = target.candidateID {
+      guard original.groundingCandidates.count <= ScreenGrounding.maximumCandidates,
+        refreshed.groundingCandidates.count <= ScreenGrounding.maximumCandidates,
+        let source = original.groundingCandidates.first(where: { $0.id == id }),
+        source.source == .accessibility, !source.label.isEmpty, !source.role.isEmpty,
+        source.x == target.x, source.y == target.y,
+        source.width == target.width, source.height == target.height
+      else { return nil }
+      func counterpart(_ candidate: ScreenGroundingCandidate) -> Bool {
+        candidate.source == .accessibility && candidate.role == source.role
+          && candidate.label == source.label
+      }
+      let matches = refreshed.groundingCandidates.filter(counterpart)
+      guard original.groundingCandidates.filter(counterpart).count == 1,
+        matches.count == 1, let match = matches.first,
+        match.enabled == source.enabled, match.actionable == source.actionable,
+        match.width == source.width, match.height == source.height
+      else { return nil }
+      _ = try original.resolvingTarget(target)
+      next.candidateID = match.id
+      next = try refreshed.resolvingTarget(next)
+    } else if !movedWindow { return nil }
+
+    let before = try decode(original)
+    let after = try decode(refreshed)
+    guard before.width == after.width, before.height == after.height else { return nil }
+    if target.candidateID == nil {
+      guard try similarImages(before, after, width: 256, height: 160, maximumChangedFraction: 0)
+      else { return nil }
+    }
+    func crop(_ target: ProviderTarget, image: CGImage) -> CGImage? {
+      let rect = CGRect(x: target.x, y: target.y, width: target.width, height: target.height)
+      guard validSourceRect(rect), CGRect(x: 0, y: 0, width: 1, height: 1).contains(rect)
+      else { return nil }
+      let padded = rect.insetBy(
+        dx: -12 / original.screenRect.width, dy: -12 / original.screenRect.height)
+      let pixels = padded.applying(
+        CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height)))
+      return image.cropping(to: pixels.integral)
+    }
+    guard let old = crop(target, image: before), let new = crop(next, image: after),
+      try similarImages(old, new, width: 96, height: 96, maximumChangedFraction: 0.005)
+    else { return nil }
+    next.candidateID = nil
+    next.advanceOn = nil
+    next.awaitUser = nil
+    return next
+  }
+
   private static func check(
     target: ProviderTarget, original: ScreenEvidence, refreshed: ScreenEvidence,
     requiresFullScene: Bool = true

@@ -102,6 +102,10 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
     /// The action being checked, not an assertion that it succeeded. Nil for
     /// the initial screen. Resume and loading checks retain this association.
     public let actionID: UUID?
+    /// Only the host can initiate a fresh check after an observed scene change.
+    /// Older records omit this flag and retain the ordinary retry budget.
+    public let sceneChange: Bool?
+    fileprivate var spendsRetry: Bool { sceneChange != true || outcome == .loading }
     public fileprivate(set) var disposition: Disposition
     public fileprivate(set) var proposedActionID: UUID?
     public fileprivate(set) var outcome: AssessmentOutcome?
@@ -109,17 +113,19 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
     public fileprivate(set) var verification: IndependentVerification?
 
     private enum CodingKeys: String, CodingKey {
-      case id, actionID, disposition, proposedActionID, outcome, summary, verification
+      case id, actionID, sceneChange, disposition, proposedActionID, outcome, summary, verification
     }
     public init(from decoder: any Decoder) throws {
       try WorkflowCoding.keys(
         decoder,
         allowing: [
-          "id", "actionID", "disposition", "proposedActionID", "outcome", "summary", "verification",
+          "id", "actionID", "sceneChange", "disposition", "proposedActionID", "outcome", "summary",
+          "verification",
         ])
       let c = try decoder.container(keyedBy: CodingKeys.self)
       id = try c.decode(UUID.self, forKey: .id)
       actionID = try c.decodeIfPresent(UUID.self, forKey: .actionID)
+      sceneChange = try c.decodeIfPresent(Bool.self, forKey: .sceneChange)
       disposition = try c.decode(Disposition.self, forKey: .disposition)
       proposedActionID = try c.decodeIfPresent(UUID.self, forKey: .proposedActionID)
       outcome = try c.decodeIfPresent(AssessmentOutcome.self, forKey: .outcome)
@@ -127,9 +133,10 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
       verification = try c.decodeIfPresent(IndependentVerification.self, forKey: .verification)
     }
 
-    fileprivate init(id: UUID, actionID: UUID?) {
+    fileprivate init(id: UUID, actionID: UUID?, sceneChange: Bool) {
       self.id = id
       self.actionID = actionID
+      self.sceneChange = sceneChange ? true : nil
       disposition = .pending
     }
   }
@@ -166,21 +173,22 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
 
   public var currentAction: ActionRecord? { actions.last }
 
-  /// Checks, including interrupted checks, consume their budget. Pausing or
-  /// restoring cannot reset the two additional checks available to an action.
+  /// All checks spend the total budget. A genuinely changed scene can be
+  /// inspected again without consuming retries for an unchanged screen.
   public var canBeginCheck: Bool {
     guard [.ready, .loading, .paused, .needsAttention, .modelReportedComplete].contains(phase),
       pendingCheckID == nil, checks.count < Self.maximumChecks
     else { return false }
-    return checks.filter { $0.actionID == actions.last?.id }.count < 3
+    return checks.filter { $0.actionID == actions.last?.id && $0.spendsRetry }.count < 3
   }
 
   @discardableResult
-  public mutating func beginCheck() throws -> UUID {
+  public mutating func beginCheck(sceneChange: Bool = false) throws -> UUID {
     guard canBeginCheck else { throw Failure.invalidTransition("cannot begin another check") }
     let checkID = UUID()
     try commit { next in
-      next.checks.append(.init(id: checkID, actionID: next.actions.last?.id))
+      next.checks.append(
+        .init(id: checkID, actionID: next.actions.last?.id, sceneChange: sceneChange))
       next.pendingCheckID = checkID
       next.phase = .checking
     }
@@ -251,7 +259,9 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
         switch outcome {
         case .goalComplete: next.phase = .modelReportedComplete
         case .loading:
-          let count = next.checks.filter { $0.actionID == next.checks[index].actionID }.count
+          let count = next.checks.filter {
+            $0.actionID == next.checks[index].actionID && $0.spendsRetry
+          }.count
           next.phase =
             count < 3 && next.checks.count < Self.maximumChecks ? .loading : .needsAttention
         case .progress, .unchanged, .uncertain: next.phase = .needsAttention
@@ -363,12 +373,12 @@ public struct GuidanceWorkflow: Codable, Equatable, Sendable {
       guard allIDs.insert(check.id).inserted, check.actionID == latestActionID else {
         throw Failure.invalidValue("check identity or action order")
       }
-      if let actionID = check.actionID {
+      if check.spendsRetry, let actionID = check.actionID {
         checkCounts[actionID, default: 0] += 1
         guard checkCounts[actionID, default: 0] <= 3 else {
           throw Failure.limitExceeded("action checks")
         }
-      } else {
+      } else if check.spendsRetry {
         initialChecks += 1
         guard initialChecks <= 3 else { throw Failure.limitExceeded("initial checks") }
       }

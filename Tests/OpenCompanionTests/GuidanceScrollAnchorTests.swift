@@ -12,6 +12,61 @@ struct GuidanceScrollAnchorTests {
     CGRect(x: 32.0 / 128, y: 12.0 / 64, width: 16.0 / 128, height: 12.0 / 64)
   }
 
+  @Test func sparseTextStrokesTrackWithoutBorrowingAnAdjacentControl() throws {
+    func strokes(_ offsets: [Int]) -> Data {
+      var data = pixels([])
+      for offset in offsets {
+        for (x, y) in [(1, 1), (1, 2), (1, 3), (6, 4), (7, 4), (11, 7), (14, 8)] {
+          let index = ((12 + y) * width + 32 + x + offset) * 4
+          for channel in 0..<3 { data[index + channel] = 210 }
+        }
+      }
+      return data
+    }
+    let anchor = try #require(makeAnchor(strokes([0])))
+    func match(_ offsets: [Int]) throws -> CGPoint? {
+      let frame = try #require(GuidanceObservationFrame(
+        width: width, height: height, contentTime: 10, receivedAt: 10, pixels: strokes(offsets)))
+      return anchor.offset(in: frame, near: .zero)
+    }
+    #expect(try match([7]) == CGPoint(x: 7, y: 0))
+    #expect(try match([7, 64]) == nil)
+    #expect(makeAnchor(strokes([20])) == nil)
+  }
+
+  @Test func settledPreviewRequiresUniqueAccessibilityAndMatchingPixels() throws {
+    let movement = CGPoint(x: 16, y: 16)
+    var source = makeEvidence(image: try jpeg(pixels([.zero])))
+    var fresh = makeEvidence(image: try jpeg(pixels([movement])))
+    fresh.revision += 1
+    func candidate(_ frame: ScreenEvidence, _ delta: CGPoint, index: Int = 0) -> ScreenGroundingCandidate {
+      .init(id: ScreenGrounding.candidateID(frameID: frame.frameID, index: index),
+        source: .accessibility, role: "AXButton", label: "Public control", enabled: true,
+        actionable: true, x: target.minX + delta.x / CGFloat(width),
+        y: target.minY + delta.y / CGFloat(height), width: target.width, height: target.height)
+    }
+    source.groundingCandidates = [candidate(source, .zero)]
+    fresh.groundingCandidates = [candidate(fresh, movement)]
+    let mark = ProviderTarget(
+      x: target.minX, y: target.minY, width: target.width, height: target.height,
+      instruction: "Inspect", advanceOn: "click", candidateID: source.groundingCandidates[0].id)
+    let verified = try ScreenTargetFreshness.motionPreview(
+      target: mark, original: source, refreshed: fresh)
+    let preview = try #require(verified)
+    #expect(preview.x == fresh.groundingCandidates[0].x)
+    #expect(preview.y == fresh.groundingCandidates[0].y)
+    #expect(preview.candidateID == nil && preview.advanceOn == nil && preview.awaitUser == nil)
+    fresh.groundingCandidates.append(candidate(fresh, .zero, index: 1))
+    let ambiguous = try ScreenTargetFreshness.motionPreview(
+      target: mark, original: source, refreshed: fresh)
+    #expect(ambiguous == nil)
+    fresh.groundingCandidates.removeLast()
+    fresh.image = try jpeg(pixels([]))
+    let missing = try ScreenTargetFreshness.motionPreview(
+      target: mark, original: source, refreshed: fresh)
+    #expect(missing == nil)
+  }
+
   @Test func targetTracksBothAxesWithoutAccumulatingIncrementalImageDrift() throws {
     let anchor = try #require(makeAnchor(pixels([.zero])))
     let first = CGPoint(x: 12, y: 7)
@@ -42,6 +97,8 @@ struct GuidanceScrollAnchorTests {
     let anchor = try #require(makeAnchor(pixels([.zero])))
     let duplicate = try frame([CGPoint(x: -10, y: 0), CGPoint(x: 10, y: 0)])
     #expect(anchor.offset(in: duplicate, near: .zero) == nil)
+    let distantTwin = try frame([CGPoint(x: 5, y: 0), CGPoint(x: 60, y: 0)])
+    #expect(anchor.offset(in: distantTwin, near: .zero) == nil)
   }
 
   @Test func disappearingPartialAndDistantControlsAreHidden() throws {
@@ -82,8 +139,13 @@ struct GuidanceScrollAnchorTests {
   /// The native observer and AppModel use their production reducers. Only
   /// capture, model output, sample clock, foreground PID and panel ordering are
   /// supplied by this test. No external app, input or permission is needed.
-  @MainActor @Test func nativeScrollSourceKeepsOnlyAPassivePreviewAcrossAutomaticRecheck()
-    async throws
+  @MainActor
+  @Test(arguments: [
+    GuidanceObservationEvent.Reason.scroll, .geometryChanged, .layoutChanged, .visualChange,
+  ])
+  func nativeMotionKeepsOnlyAPassivePreviewAcrossAutomaticRecheck(
+    _ reason: GuidanceObservationEvent.Reason
+  ) async throws
   {
     let probe = ScrollProbe()
     let delta = CGPoint(x: 6, y: 4)
@@ -94,6 +156,7 @@ struct GuidanceScrollAnchorTests {
       presentGuidancePanel: { panel in
         if !probe.panels.contains(where: { $0 === panel }) { probe.panels.append(panel) }
       }, guidanceObservationClock: { probe.sampleTime }, screenGuidanceEnabled: { true },
+      scopedGuidanceRefresh: { _ in makeEvidence(image: moved) },
       automaticGuidanceCapture: { _, _, _, _ in
         probe.captures += 1
         var value = makeEvidence(image: probe.captures == 1 ? original : moved)
@@ -135,10 +198,20 @@ struct GuidanceScrollAnchorTests {
     let oldGeneration = model.taskGeneration
     model.liveObserver.receiveFrame(
       try frame([.zero], time: probe.sampleTime), scope: scope)
-    model.liveObserver.receiveScroll(
-      point: CGPoint(x: 39, y: 46), deltaX: 0, deltaY: -8,
-      foregroundPID: 73, ownWindow: false, scope: scope,
-      timestamp: probe.sampleTime)
+    switch reason {
+    case .scroll:
+      model.liveObserver.receiveScroll(
+        point: CGPoint(x: 39, y: 46), deltaX: 0, deltaY: -8,
+        foregroundPID: 73, ownWindow: false, scope: scope,
+        timestamp: probe.sampleTime)
+    case .visualChange:
+      // A keyboard-initiated change can deliver one frame without wheel or AX events.
+      probe.sampleTime += 0.025
+      model.liveObserver.receiveFrame(try frame([delta], time: probe.sampleTime), scope: scope)
+      try await waitFor { model.guidanceRuntime.hasHardChange && probe.panels.count >= 2 }
+    default:
+      model.liveObserver.receive(reason: reason, scope: scope, timestamp: probe.sampleTime)
+    }
     #expect(model.guidanceRuntime.hasHardChange)
     #expect(model.taskGeneration != oldGeneration && model.overlay.presentationDiagnostics.isEmpty)
     clicks.continueManualStep(id: oldLease)
@@ -152,7 +225,12 @@ struct GuidanceScrollAnchorTests {
     }
     let passive = probe.panels[1]
     #expect(passive.ignoresMouseEvents && !passive.canBecomeKey)
-    #expect(passive.contentView?.subviews.first?.frame.origin == CGPoint(x: 6, y: -4))
+    let view = try #require(passive.contentView?.subviews.first as? GuidanceAnnotationView)
+    #expect(view.frame.origin == CGPoint(x: 6, y: -4))
+    let localTarget = view.annotationLayout.target
+    let screenTarget = passive.convertToScreen(view.convert(localTarget, to: nil))
+    #expect(abs(screenTarget.midX - 46) < 1)
+    #expect(abs(screenTarget.midY - 42) < 1)
     #expect(probe.admissions == [oldGeneration] && clicks.manualStep == nil)
     #expect(model.guidanceRuntime.id == session && model.activeGuidanceObservationScope == scope)
     #expect(model.busy && model.overlay.presentationDiagnostics.isEmpty)

@@ -106,6 +106,32 @@ struct GuidanceWorkflowTests {
     #expect(try workflow.validated() == workflow)
   }
 
+  @Test func motionChecksSurviveRestoreWithoutSpendingStationaryRetries() throws {
+    var workflow = try GuidanceWorkflow(goal: "Find the moved control")
+    for _ in 0..<7 {
+      let id = try workflow.beginCheck(sceneChange: true)
+      try workflow.assess(checkID: id, outcome: .uncertain, summary: "The viewport changed.")
+    }
+    workflow = try GuidanceWorkflow.decode(JSONEncoder().encode(workflow)).restoredForResume()
+    #expect(workflow.checks.allSatisfy { $0.sceneChange == true })
+    for index in 0..<3 {
+      let id = try workflow.beginCheck(sceneChange: index == 0)
+      try workflow.assess(checkID: id, outcome: .loading, summary: "Still loading")
+      #expect(workflow.phase == (index < 2 ? .loading : .needsAttention))
+    }
+    #expect(!workflow.canBeginCheck)
+  }
+
+  @Test func motionCannotBypassTotalCheckBudget() throws {
+    var workflow = try GuidanceWorkflow(goal: "Find the moved control")
+    for _ in 0..<GuidanceWorkflow.maximumChecks {
+      _ = try workflow.beginCheck(sceneChange: true)
+      try workflow.pause()
+    }
+    #expect(!workflow.canBeginCheck)
+    try rejectsWithoutMutation(&workflow) { _ = try $0.beginCheck(sceneChange: true) }
+  }
+
   @Test func loadingConsumesAtMostTwoExtraChecksWithoutRepeatingAnAction() throws {
     var workflow = try observedAction()
     let actionID = try #require(workflow.currentAction?.id)

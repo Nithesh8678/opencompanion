@@ -9,6 +9,60 @@ import Testing
 /// Exercises the real send task and admission callbacks with authored frames
 /// and an injected responder. No capture service, provider, window or audio runs.
 @Suite @MainActor struct AppModelSelectedGuidanceContinuationTests {
+  @Test func translatedWholeWindowRebindsAfterRevokingItsInteractionLease() async throws {
+    let probe = SelectedGuidanceTurnProbe()
+    var original = try evidence()
+    original.capturedWindowBounds = original.screenRect
+    let translated = original.screenRect.offsetBy(dx: 70, dy: 90)
+    let model = AppModel(
+      acceptanceMode: true, observeGuidanceSceneChanges: false,
+      guidanceForegroundPID: { 424_242 }, presentGuidancePanel: { _ in },
+      screenGuidanceEnabled: { true },
+      scopedGuidanceRefresh: { source in
+        var frame = try freshEvidence(source, index: probe.frames.count + 1)
+        if !probe.frames.isEmpty {
+          frame.screenRect = translated
+          frame.capturedWindowBounds = translated
+        }
+        probe.frames.append(frame)
+        return frame
+      },
+      responseStream: { input, emit, _ in
+        probe.inputs.append(input)
+        let target = ProviderTarget(
+          x: 0.2, y: 0.2, width: 0.1, height: 0.1,
+          instruction: "Inspect the public control", advanceOn: "manual", awaitUser: true)
+        try await emit(.init(type: "target", target: target))
+      }, selectedWindowVisibility: { _, _ in true })
+    defer { model.stop() }
+    model.configuration.speechEnabled = false
+    model.onPrepareScreenGuidance = { _, _ in }
+    model.selectedWindowLocation = { _ in
+      (CGRect(x: -1000, y: -400, width: 1000, height: 800), translated)
+    }
+    let initial = try select(original, on: model)
+    model.setGuidanceModeArmed(true)
+    model.input = goal
+    model.send()
+    try await until { probe.inputs.count == 1 && !model.busy }
+    let session = try #require(model.guidanceRuntime.id)
+    let scope = try #require(model.activeGuidanceObservationScope)
+    let prior = model.taskGeneration
+    model.liveObserver.receive(
+      reason: .geometryChanged, scope: scope, timestamp: ProcessInfo.processInfo.systemUptime)
+    #expect(model.taskGeneration != prior)
+    #expect(model.overlay.presentationDiagnostics.isEmpty)
+    try await until { probe.inputs.count == 2 && !model.busy }
+    #expect(model.guidanceRuntime.id == session)
+    #expect(model.activeGuidanceObservationScope?.sourceRect == translated)
+    #expect(model.activeGuidanceObservationScope?.leaseID != scope.leaseID)
+    #expect(model.activeGuidanceRequest?.selectedScope?.selectionID == initial.selectionID)
+    #expect(model.activeGuidanceRequest?.selectedScope?.windowID == initial.windowID)
+    #expect(probe.frames.count == 3)
+    #expect(probe.inputs.last?.image == probe.frames.last?.image)
+    #expect(model.error == nil)
+  }
+
   @Test func typedSelectedGuidanceDeclaresARequestAndWorkflowBeforeTheTaskStarts() throws {
     let probe = SelectedGuidanceTurnProbe()
     let model = makeModel(probe: probe)

@@ -166,6 +166,7 @@ struct ResponseInputPlan: Sendable {
   private var liveRuntimeSerial: UInt64 = 0
   private var liveVisualRechecks = 0
   private var liveVisualProofTask: Task<Void, Never>?
+  private var motionSource: (target: ProviderTarget, evidence: ScreenEvidence, expires: TimeInterval)?
   private let scrollPreview: GuidanceScrollPreview
   private var displayedGuidanceMark:
     (
@@ -186,6 +187,8 @@ struct ResponseInputPlan: Sendable {
   private var guidanceSpeechTask: Task<Void, Never>?
   private var currentGuidanceSpeech: GuidanceSpeechBeatContext?
   private var pendingGuidanceLayout: GuidanceAnnotationLayout?
+  private var markArrival: TimeInterval = 0
+  private var explanationStop: (context: GuidanceSpeechBeatContext, earliest: TimeInterval)?
   private var pendingGuidanceMark:
     (
       context: GuidanceSpeechBeatContext, target: ProviderTarget,
@@ -627,7 +630,8 @@ struct ResponseInputPlan: Sendable {
     guidanceRequest: ScreenGuidanceRequest? = nil,
     expectedGuidanceForegroundPID: pid_t? = nil,
     transcriptText: String? = nil, continuingWorkflow: Bool = false,
-    automaticSceneRecheck: Bool = false
+    automaticSceneRecheck: Bool = false, recoveringMissingTarget: Bool = false,
+    retainedFrameScope: ScreenEvidenceIdentity? = nil
   ) {
     let text = (textOverride ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
@@ -663,6 +667,13 @@ struct ResponseInputPlan: Sendable {
         text: text, screenGuidanceEnabled: true, explicitGuidance: true)
     } else {
       policy = ordinaryPolicy
+    }
+    // Internal refreshes are scoped perception requests. If routing declines
+    // screen access, pause instead of answering from unrelated chat history.
+    if retainedFrameScope != nil && policy.route != .screenGuidance {
+      stop()
+      notice = "Resume guidance to check the screen again."
+      return
     }
     let liveFollowup =
       guidanceRuntime.isActive && guidanceRequest == nil
@@ -709,7 +720,7 @@ struct ResponseInputPlan: Sendable {
       return
     }
     let previousGuidanceInstruction =
-      (declaredGuidance?.step ?? 0) > 0
+      !recoveringMissingTarget && (declaredGuidance?.step ?? 0) > 0
       ? messages.last(where: { $0.role == "assistant" }).map { String($0.text.prefix(800)) } : nil
     let sourceGeneration = generation
     if declaredGuidance == nil { guidanceSession.pause() }
@@ -739,7 +750,7 @@ struct ResponseInputPlan: Sendable {
         if !continuingWorkflow || guidanceSession.workflow == nil {
           try guidanceSession.start(goal: request.prompt, speakAloud: request.speakAloud)
         }
-        workflowToken = try guidanceSession.beginCheck()
+        workflowToken = try guidanceSession.beginCheck(sceneChange: automaticSceneRecheck)
         if let workflowToken {
           guidanceWorkflowCapture = (workflowToken.workflowID, request.selectedScope)
         }
@@ -777,7 +788,7 @@ struct ResponseInputPlan: Sendable {
     // Provider control instructions never become visible or persisted messages.
     // Guidance history below still receives the full private continuation text.
     let question = ChatLine(role: "user", text: transcriptText ?? text)
-    messages.append(question)
+    if !recoveringMissingTarget { messages.append(question) }
     if policy.allowsNotebook { drawingRecording = .init(questionID: question.id) }
     // Guidance needs the current goal and preceding step, rather than unrelated
     // lesson/chat history that increases both latency and evidence ambiguity.
@@ -852,7 +863,15 @@ struct ResponseInputPlan: Sendable {
           } else {
             frame = try await self.prepareAutomaticGuidanceEvidence(
               request: request, generation: current, captureToken: captureToken,
-              expectedForegroundPID: expectedGuidanceForegroundPID)
+              expectedForegroundPID: expectedGuidanceForegroundPID, retainedScope: retainedFrameScope)
+          }
+          if let scope = retainedFrameScope {
+            guard frame.frameID != scope.frameID, frame.foregroundPID == scope.foregroundPID,
+              frame.displayID == scope.displayID, frame.windowID == scope.windowID,
+              frame.screenRect == scope.screenRect
+            else {
+              throw ProviderError.message("The guidance area changed. Resume on the intended screen.")
+            }
           }
           turnContext =
             frame.semanticText + (savedGuidanceContext.isEmpty ? "" : "\n\n" + savedGuidanceContext)
@@ -870,6 +889,7 @@ struct ResponseInputPlan: Sendable {
             foregroundPID: frame.foregroundPID, sourceRect: frame.screenRect,
             displayID: frame.displayID)
           try await self.awaitLiveGuidanceObservation(generation: current)
+          if automaticSceneRecheck { self.bridgeGuidanceMotion(with: frame) }
         }
         let guidanceBinding: ScreenGuidanceTurnBinding?
         if policy.route == .screenGuidance, let frame = self.evidence,
@@ -960,6 +980,11 @@ struct ResponseInputPlan: Sendable {
           guard current == self.generation else { return }
         }
         if liveTurn {
+          if !self.acceptedGuidanceTarget, let workflowToken,
+            try self.resolveLiveGuidanceReply(
+              token: workflowToken, previousPrompt: history.last?.text ?? text,
+              alreadyRetried: recoveringMissingTarget, expectedEvidence: turnEvidence)
+          { return }
           if !self.acceptedGuidanceTarget { self.scrollPreview.stop() }
           if self.guidanceSession.workflow?.phase == .modelReportedComplete {
             self.endActiveGuidanceRuntime()
@@ -1032,6 +1057,22 @@ struct ResponseInputPlan: Sendable {
   ) async throws {
     try Task.checkCancellation()
     guard generation == self.generation else { throw CancellationError() }
+    // Backpressure only another pointer destination. Keep status, input and
+    // cancellation live. Recheck the original evidence below after any wait.
+    if unit.type == "target", let stop = explanationStop, stop.context.generation == generation {
+      let deadline = stop.earliest + 18
+      while explanationStop?.context == stop.context {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard generation == self.generation, stop.context.evidence.matches(evidence),
+          !guidanceRuntime.hasHardChange else { throw CancellationError() }
+        if now >= stop.earliest && currentGuidanceSpeech != stop.context { break }
+        guard now < deadline else {
+          throw ProviderError.message("The previous explanation is still playing. Recheck the screen to continue.")
+        }
+        try await Task.sleep(for: .milliseconds(40))
+      }
+      guard generation == self.generation else { throw CancellationError() }
+    }
     let visualRefresh =
       guidanceRuntime.isActive && guidanceRuntime.isDirty
       && !guidanceRuntime.hasHardChange
@@ -1345,12 +1386,12 @@ struct ResponseInputPlan: Sendable {
   /// Selected file/memory context stays in the UI and is never part of this payload.
   private func prepareAutomaticGuidanceEvidence(
     request: ScreenGuidanceRequest, generation: UInt64, captureToken: UInt64,
-    expectedForegroundPID: pid_t?
+    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?
   ) async throws -> ScreenEvidence {
     guard let acquire = automaticGuidanceCapture else {
       return try await captureGuidanceEvidence(
         request: request, generation: generation, captureToken: captureToken,
-        expectedForegroundPID: expectedForegroundPID)
+        expectedForegroundPID: expectedForegroundPID, retainedScope: retainedScope)
     }
     // A supplied acquisition transaction cannot publish after Stop, a replaced
     // turn, a removed context, or a disabled guidance preference.
@@ -1409,7 +1450,7 @@ struct ResponseInputPlan: Sendable {
 
   private func captureGuidanceEvidence(
     request: ScreenGuidanceRequest, generation: UInt64, captureToken: UInt64,
-    expectedForegroundPID: pid_t?
+    expectedForegroundPID: pid_t?, retainedScope: ScreenEvidenceIdentity?
   ) async throws -> ScreenEvidence {
     try Task.checkCancellation()
     guard request.selectedScope == nil, generation == self.generation,
@@ -1436,9 +1477,10 @@ struct ResponseInputPlan: Sendable {
       })
     let pointer = NSEvent.mouseLocation
     guard
-      let displayID = screens.first(where: { $0.value.contains(pointer) })?.key
+      let displayID = retainedScope?.displayID ?? screens.first(where: { $0.value.contains(pointer) })?.key
         ?? selectedDisplay.flatMap({ screens[$0] == nil ? nil : $0 }),
-      let sourceRect = screens[displayID]
+      let sourceRect = screens[displayID],
+      retainedScope.map({ $0.screenRect == sourceRect && $0.windowID == nil }) ?? true
     else { throw ProviderError.message("No active display is available for screen guidance.") }
     try monitorGuidanceScene(
       generation: generation, foregroundPID: intendedPID, sourceRect: sourceRect,
@@ -1539,7 +1581,12 @@ struct ResponseInputPlan: Sendable {
       responsePolicy.route == .screenGuidance
     else { return }
     if guidanceRuntime.isActive {
-      receiveLiveGuidanceDirty(reason: reason.rawValue)
+      if reason == .expired {
+        stop()
+        notice = "Guidance screen tracking expired. Resume for a fresh screen check."
+      } else {
+        receiveLiveGuidanceDirty(reason: reason.rawValue)
+      }
       return
     }
     let selectedCaptureChanged = explicitManualEvidence != nil
@@ -1631,6 +1678,7 @@ struct ResponseInputPlan: Sendable {
     let oldID = guidanceRuntime.id ?? (preservingPrewarm ? nil : preparedGuidanceID)
     // Revoke synchronously before any actor/process cleanup can suspend.
     guidanceRuntime.stop()
+    motionSource = nil
     scrollPreview.stop()
     liveVisualProofTask?.cancel()
     liveVisualProofTask = nil
@@ -1713,14 +1761,20 @@ struct ResponseInputPlan: Sendable {
       event.sequence > liveObservationSequence
     else { return }
     liveObservationSequence = event.sequence
-    if event.reason == .scroll, scrollPreview.scope == nil,
+    // A drag, keyboard scroll or reflow can move the same control without
+    // sending a wheel event. The detector already owns the triggering frame.
+    if event.reason.tracksMotion, scrollPreview.scope == nil,
       let session = guidanceRuntime.id, let mark = displayedGuidanceMark,
       let request = mark.request, mark.generation == generation,
       ScreenEvidenceIdentity(mark.evidence).matches(evidence),
       hasGuidanceInteractionHandoff?() != true, !guidanceRuntime.hasHardChange
     {
+      motionSource = (mark.target, mark.evidence,
+        min(request.expires, mark.evidence.capturedAt + ScreenGuidancePolicy.markedTargetLifetime))
       scrollPreview.begin(
-        scope: scope, target: mark.target, evidence: mark.evidence, after: event.timestamp,
+        scope: scope, target: mark.target, evidence: mark.evidence,
+        after: event.reason == .visualChange
+          ? liveObserver.latestFrame?.contentTime ?? event.timestamp : event.timestamp,
         expires: min(request.expires, mark.evidence.capturedAt + ScreenGuidancePolicy.markedTargetLifetime)
       ) { [weak self] in
         guard let self else { return false }
@@ -1742,6 +1796,13 @@ struct ResponseInputPlan: Sendable {
       return
     default: break
     }
+    // An independent-window stream ends on motion. Retire its old marks
+    // before trying to bind a new capture of that exact whole window.
+    if event.reason == .geometryChanged, scope.windowID != nil,
+      hasGuidanceInteractionHandoff?() != true, followSelectedWindowTranslation()
+    {
+      return
+    }
     // Explicitly selected bounds never widen or follow another app/window.
     if guidanceRuntime.selectedScope != nil,
       [.foregroundChanged, .windowChanged, .geometryChanged].contains(event.reason),
@@ -1755,16 +1816,163 @@ struct ResponseInputPlan: Sendable {
     receiveLiveGuidanceDirty(reason: event.reason.rawValue)
   }
 
+  /// The next normal capture can corroborate a passive marker while the model
+  /// reasons. Never delay inference or transfer an interaction lease.
+  private func bridgeGuidanceMotion(with fresh: ScreenEvidence) {
+    guard let source = motionSource, let scope = liveObservationScope,
+      let session = guidanceRuntime.id, !guidanceRuntime.isDirty,
+      ProcessInfo.processInfo.systemUptime < source.expires
+    else { return }
+    motionSource = nil
+    let owner = generation
+    let epoch = guidanceRuntime.sceneEpoch
+    Task { [weak self] in
+      let preview = await Task.detached(priority: .userInitiated) {
+        try? ScreenTargetFreshness.motionPreview(
+          target: source.target, original: source.evidence, refreshed: fresh)
+      }.value
+      guard let self, let preview, self.generation == owner, self.busy,
+        self.guidanceRuntime.id == session, self.guidanceRuntime.sceneEpoch == epoch,
+        self.liveObservationScope == scope, self.guidanceModeArmed, self.screenGuidanceEnabled(),
+        self.guidanceForegroundPID() == fresh.foregroundPID, !self.acceptedGuidanceTarget,
+        ScreenEvidenceIdentity(fresh).matches(self.evidence),
+        ProcessInfo.processInfo.systemUptime < min(source.expires, fresh.capturedAt + 6)
+      else { return }
+      self.scrollPreview.showCorroborated(
+        preview, in: fresh, expires: min(source.expires, fresh.capturedAt + 6))
+    }
+  }
+
+  var selectedWindowLocation: @MainActor (ScreenEvidence) -> (display: CGRect, bounds: CGRect)? = {
+    frame in
+    guard let display = NSScreen.screens.first(where: {
+      ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        == frame.displayID
+    })?.frame, let bounds = GuidanceWindowVisibility.translatedBounds(original: frame, display: display)
+    else { return nil }
+    return (display, bounds)
+  }
+
+  private func followSelectedWindowTranslation() -> Bool {
+    guard !listening, let session = guidanceRuntime.id,
+      let scope = guidanceRuntime.selectedScope, let window = scope.windowID,
+      ownsSelectedGuidanceScope(scope), let original = evidence,
+      guidanceForegroundPID() == scope.foregroundPID,
+      let initial = selectedWindowLocation(original), initial.bounds != original.screenRect,
+      original.capturedWindowBounds == original.screenRect
+    else { return false }
+    let display = initial.display
+    let moved = initial.bounds
+
+    guidanceRefreshTask?.cancel()
+    cancelActiveTurn(preservingLiveGuidance: true)
+    guidanceSession.pause()
+    let owner = generation
+    let token = captureGate.generation
+    let deadline = ContinuousClock.now + .seconds(12)
+    guidanceRefreshTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      @MainActor func current() -> Bool {
+        !Task.isCancelled && self.generation == owner && self.guidanceRuntime.id == session
+          && self.guidanceRuntime.selectedScope == scope
+      }
+      @MainActor func location() -> CGRect? {
+        guard current(), self.guidanceModeArmed, self.screenGuidanceEnabled(),
+          self.captureGate.permits(token, cancelled: Task.isCancelled),
+          self.ownsSelectedGuidanceScope(scope),
+          self.guidanceForegroundPID() == scope.foregroundPID,
+          self.validateGuidanceRefreshScope?(original) ?? true
+        else { return nil }
+        guard let current = self.selectedWindowLocation(original), current.display == display,
+          display.contains(current.bounds), current.bounds.size == original.screenRect.size
+        else { return nil }
+        return current.bounds
+      }
+      var previous = moved
+      while current(), ContinuousClock.now < deadline {
+        do {
+          try await Task.sleep(for: .milliseconds(140))
+          guard let bounds = location() else { break }
+          if previous != bounds {
+            previous = bounds
+            continue
+          }
+          // No display fallback, no crop expansion, no reuse of old pixels.
+          let fresh: ScreenEvidence
+          if let refresh = self.scopedGuidanceRefresh {
+            fresh = try await refresh(original)
+          } else {
+            fresh = try await self.capture.capture(
+              displayID: scope.displayID, foregroundPID: scope.foregroundPID,
+              foregroundName: original.foregroundName, windowID: window,
+              screens: [scope.displayID: display], fastGuidance: true)
+          }
+          guard let verified = location() else { break }
+          if verified != bounds {
+            previous = verified
+            continue
+          }
+          guard self.validateGuidanceRefreshScope?(fresh) ?? true,
+            self.guidanceRuntime.followTranslation(
+              from: original, to: fresh, verifiedBounds: verified)
+          else { break }
+          self.explicitManualEvidence = ScreenEvidenceIdentity(fresh)
+          self.evidence = fresh
+          self.guidanceRefreshTask = nil
+          self.record("guidance.live.windowTranslated")
+          self.receiveLiveGuidanceDirty(reason: "windowTranslated")
+          return
+        } catch { break }
+      }
+      guard current() else { return }
+      self.stop()
+      self.invalidatedManualGuidanceScope = true
+      self.notice = "The selected window could not be verified. Choose it again to resume guidance."
+    }
+    return true
+  }
+
   func guidanceMarkExpired(generation: UInt64) {
     guard generation == self.generation, guidanceRuntime.isActive else { return }
-    receiveLiveGuidanceDirty(reason: "targetExpired")
+    // Expiry is neither user progress nor a changed scene. Refresh the mark
+    // only inside its existing request deadline and capture scope. In particular
+    // a moved mouse must never redirect an idle renewal to another display.
+    // A hard change already owns a replacement check. An in-flight visual
+    // proof could only restore the expired lease, so supersede it here.
+    guard !guidanceRuntime.hasHardChange, !listening else { return }
+    guard guidanceModeArmed, screenGuidanceEnabled(), let request = activeGuidanceRequest,
+      let frame = evidence, guidanceForegroundPID() == frame.foregroundPID,
+      request.selectedScope.map(ownsSelectedGuidanceScope) ?? true,
+      ProcessInfo.processInfo.systemUptime < request.expires,
+      ScreenGuidancePolicy.permitsContinuation(step: request.step),
+      let workflow = guidanceSession.workflow, workflow.actions.count < GuidanceWorkflow.maximumActions,
+      workflow.checks.count < GuidanceWorkflow.maximumChecks
+    else {
+      stop()
+      notice = "The guidance mark expired. Resume on the intended screen for a fresh check."
+      return
+    }
+    let next = ScreenGuidanceRequest(
+      id: request.id, prompt: request.prompt, step: request.step + 1, expires: request.expires,
+      speakAloud: request.speakAloud, selectedScope: request.selectedScope)
+    record("guidance.mark.freshCheck")
+    send(
+      textOverride: """
+        Inspect the fresh capture. The previous mark expired. User progress is unknown.
+        If the same step is still needed, mark it again. Otherwise continue from what is visible.
+        Original goal: \(request.prompt)
+        """,
+      voiceOnly: true, speakAloud: request.speakAloud, guidanceRequest: next,
+      expectedGuidanceForegroundPID: frame.foregroundPID, transcriptText: "Refresh guide",
+      continuingWorkflow: true, retainedFrameScope: ScreenEvidenceIdentity(frame))
   }
 
   private func receiveLiveGuidanceDirty(reason: String) {
     guard let id = guidanceRuntime.id else { return }
-    let keepScrollPreview = scrollPreview.scope != nil
-      && (reason == GuidanceObservationEvent.Reason.scroll.rawValue
-        || reason == GuidanceObservationEvent.Reason.visualChange.rawValue)
+    let moving = GuidanceObservationEvent.Reason(rawValue: reason)?.tracksMotion == true
+      || reason == "visualTargetChanged" || reason == "windowTranslated"
+    if !moving { motionSource = nil }
+    let keepScrollPreview = scrollPreview.scope != nil && moving
     if !keepScrollPreview { scrollPreview.stop() }
     liveEventSequence &+= 1
     guard
@@ -1914,6 +2122,8 @@ struct ResponseInputPlan: Sendable {
           self.schedulePresentedTargetVisualProof(sessionID: sessionID)
           return
         }
+        self.motionSource = nil
+        self.scrollPreview.stop()
         self.overlay.setGuidanceVisibilitySuspended(false)
         self.onGuidanceVisibilitySuspended?(false)
         self.guidanceRuntime.wait()
@@ -2091,6 +2301,63 @@ struct ResponseInputPlan: Sendable {
     }
   }
 
+  /// A task can stall when a provider describes the next click in prose or
+  /// reports intermediate progress without a mark. Replan once from new pixels.
+  /// Keep the original request, foreground, selection, expiry and check budget.
+  /// A clarification, loading page or completed task follows its usual path.
+  private func resolveLiveGuidanceReply(
+    token: GuidanceTurnToken, previousPrompt: String, alreadyRetried: Bool,
+    expectedEvidence: ScreenEvidenceIdentity?
+  ) throws -> Bool {
+    guard guidanceSession.owns(token), let workflow = guidanceSession.workflow,
+      let request = activeGuidanceRequest, guidanceRuntime.isActive,
+      !guidanceRuntime.isDirty, !Task.isCancelled
+    else { throw CancellationError() }
+    let assessment = workflow.checks.last
+    let goalNeedsMark = !workflow.actions.isEmpty
+      || GuidanceIntent.expectsMark(text: request.prompt)
+    let missing = assessment?.outcome == .progress || assessment?.outcome == .unchanged
+      || (assessment?.outcome == nil && goalNeedsMark)
+    if missing {
+      let unresolved = "I can’t verify the next step yet. Show the relevant control or result, then recheck the guide."
+      try guidanceSession.finishTurn(token: token, fallbackSummary: unresolved)
+      if !alreadyRetried, guidanceSession.workflow?.canBeginCheck == true,
+        guidanceModeArmed, screenGuidanceEnabled(), let frame = evidence,
+        expectedEvidence?.matches(frame) == true, guidanceForegroundPID() == frame.foregroundPID,
+        request.selectedScope.map(ownsSelectedGuidanceScope) ?? true,
+        ProcessInfo.processInfo.systemUptime < request.expires,
+        ScreenGuidancePolicy.permitsContinuation(step: request.step)
+      {
+        let next = ScreenGuidanceRequest(
+          id: request.id, prompt: request.prompt, step: request.step + 1,
+          expires: request.expires, speakAloud: request.speakAloud,
+          selectedScope: request.selectedScope)
+        record("guidance.missingTarget.freshCheck")
+        send(
+          textOverride: """
+            The last check supplied no usable mark. Inspect this fresh capture. Mark the next
+            visible action or the control that reveals it. For a screen explanation mark the
+            relevant content. Only report complete with visible evidence of the entire result.
+            If blocked, emit uncertain and ask one specific question.
+            Request to continue: \(previousPrompt)
+            """,
+          voiceOnly: true, speakAloud: request.speakAloud, guidanceRequest: next,
+          expectedGuidanceForegroundPID: frame.foregroundPID, continuingWorkflow: true,
+          recoveringMissingTarget: true, retainedFrameScope: expectedEvidence)
+        return true
+      }
+      guidanceNarration = unresolved
+    } else if assessment?.outcome == .goalComplete,
+      guidanceNarration?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+    {
+      guidanceNarration = assessment?.summary
+    }
+    if let guidanceNarration, !guidanceNarration.isEmpty {
+      messages.append(ChatLine(role: "assistant", text: guidanceNarration))
+    }
+    return false
+  }
+
   /// An observed user click requests fresh perception, never an automatic click
   /// or an assumption that the previous instruction succeeded.
   func beginScreenGuidance(_ prompt: String, speakAloud: Bool = true) {
@@ -2224,6 +2491,17 @@ struct ResponseInputPlan: Sendable {
         try explanationPlayback.checkCapacity(document: nil, narration: text)
       }
       if followUpRow != nil { clearFollowUps() }
+      if responsePolicy.route == .screenGuidance, guidanceRuntime.isActive {
+        // Wait for the structured status or target before showing or speaking a
+        // live draft. Otherwise a failed attempt can announce success too early.
+        let draft = guidanceNarration.map { $0 + "\n" + text } ?? text
+        guard draft.utf8.count <= 32_000 else {
+          throw ProviderError.message("The guidance explanation is too long.")
+        }
+        guidanceNarration = draft
+        record("semantic.text.accepted")
+        return
+      }
       let line = ChatLine(role: "assistant", text: text)
       messages.append(line)
       drawingRecording?.appendText(line)
@@ -2370,6 +2648,7 @@ struct ResponseInputPlan: Sendable {
         record("guidance.window.admission.accepted")
       }
       try overlay.validate(target: target, evidence: evidence)
+      motionSource = nil
       scrollPreview.stop()
       let layout = overlay.makeLayout(target: target, evidence: evidence, showInstruction: true)
       let introDelay =
@@ -2390,6 +2669,16 @@ struct ResponseInputPlan: Sendable {
       currentGuidanceSpeech = context
       pendingGuidanceMark = (context, target, evidence, activeGuidanceRequest)
       pendingGuidanceLayout = layout
+      markArrival = ProcessInfo.processInfo.systemUptime + min(2, max(0, introDelay))
+      explanationStop = nil
+      if !primaryAction {
+        let trace = GuidanceMarkTrace(target: layout.target, shape: target.shape)
+        let count = GuidanceAnnotationLayout.labelText(target: target).count
+        let writing = GuidanceAnnotationLayout.revealDuration(count: count)
+        let dwell = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+          ? 0.75 : trace.duration + max(0.85, writing + GuidanceMarkTrace.labelDelay + GuidanceAnnotationLayout.labelFadeDuration)
+        explanationStop = (context, markArrival + dwell)
+      }
       presentingGuidance = useSpeech
       acceptedGuidanceTarget = true
       messages.append(ChatLine(role: "assistant", text: target.instruction))
@@ -2476,7 +2765,9 @@ struct ResponseInputPlan: Sendable {
       }
       try overlay.show(
         target: pending.target, evidence: pending.evidence, showInstruction: true,
-        append: !guidanceRuntime.isActive, introDelay: 0, ownerGeneration: generation,
+        append: !guidanceRuntime.isActive,
+        introDelay: min(2, max(0, markArrival - ProcessInfo.processInfo.systemUptime)),
+        ownerGeneration: generation,
         layout: pendingGuidanceLayout)
       displayedGuidanceMark = (pending.target, pending.evidence, generation, pending.request)
       pendingGuidanceMark = nil

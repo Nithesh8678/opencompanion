@@ -253,9 +253,8 @@ enum CursorCompanionAcceptance {
       generation: model.taskGeneration)
     try require(!cursor.snapshot.following, "Narration interrupted independent guidance ownership.")
     try await cursor.exportSnapshot(to: output.appendingPathComponent("cursor-guidance-flight.png"))
-    // Maximum .65s flight + .16s fade +17*.06s glyph steps, with enough
-    // scheduling margin for the actual annotation layer to finish its mask.
-    try await Task.sleep(for: .milliseconds(2_100))
+    // Include the approach, shared outline trace and paced label reveal.
+    try await Task.sleep(for: .milliseconds(3_100))
     try require(
       cursor.snapshot.text.isEmpty, "Guidance duplicated its attached label in a cursor caption.")
     let annotation: AnnotationPanel
@@ -302,9 +301,9 @@ enum CursorCompanionAcceptance {
       try await Task.sleep(for: .milliseconds(30))
     }
     try require(
-      cursor.snapshot.following && cursor.snapshot.text.hasPrefix("This")
+      !cursor.snapshot.following && cursor.snapshot.text.hasPrefix("This")
         && cursor.snapshot.text != answer,
-      "A manual screen answer did not reveal a paced follower explanation after pointing.")
+      "A manual screen answer did not explain the marked control while pointing.")
     try await cursor.exportSnapshot(
       to: output.appendingPathComponent("cursor-screen-explanation.png"))
     let completeExplanationDeadline = ProcessInfo.processInfo.systemUptime + 4

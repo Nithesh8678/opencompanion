@@ -1,11 +1,92 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
 
 @testable import OpenCompanion
 
+/// The opt-in native check queries only its own disposable window.
+@MainActor struct GuidanceSelectedWindowMotionTests {
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_NATIVE_MOTION"] == "1"))
+  func readsTranslatedBoundsOfTheExactFixtureWindow() throws {
+    _ = NSApplication.shared
+    let screen = try #require(NSScreen.main)
+    let start = CGRect(
+      x: screen.visibleFrame.midX.rounded() - 200, y: screen.visibleFrame.midY.rounded() - 100,
+      width: 300, height: 180)
+    let panel = AnnotationPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    panel.orderFrontRegardless()
+    defer { panel.close() }
+    let original = ScreenEvidence(
+      frameID: UUID(), revision: 1, capturedAt: 10, displayID: 1,
+      foregroundPID: ProcessInfo.processInfo.processIdentifier, foregroundName: "Fixture",
+      screenRect: panel.frame, windowID: CGWindowID(panel.windowNumber),
+      capturedWindowBounds: panel.frame, image: Data(), semanticText: "")
+    let destination = start.offsetBy(dx: 64, dy: 32)
+    panel.setFrameOrigin(destination.origin)
+    let actual = GuidanceWindowVisibility.translatedBounds(original: original, display: screen.frame)
+    #expect(actual == destination)
+    panel.orderOut(nil)
+    #expect(GuidanceWindowVisibility.translatedBounds(original: original, display: screen.frame) == nil)
+  }
+}
+
 /// Authored metadata only. Never queries the WindowServer or constructs UI.
 struct GuidanceWindowVisibilityTests {
+  @Test func onlyTheSameWholeWindowCanTranslateWithinItsDisplay() throws {
+    let display = CGRect(x: -1200, y: 40, width: 1200, height: 800)
+    let before = CGRect(x: -900, y: 200, width: 450, height: 300)
+    let after = before.offsetBy(dx: 125, dy: -60)
+    var original = ScreenEvidence(
+      frameID: UUID(), revision: 1, capturedAt: 10, displayID: 8,
+      foregroundPID: 43, foregroundName: "Fixture", screenRect: before,
+      windowID: 72, capturedWindowBounds: before, image: Data(), semanticText: "")
+    func permitsMove(
+      _ source: ScreenEvidence, id: CGWindowID = 72, pid: pid_t = 43, bounds: CGRect,
+      visible: Bool = true
+    ) -> Bool {
+      GuidanceWindowVisibility.permitsTranslation(
+        original: source,
+        window: .init(id: id, ownerPID: pid, bounds: bounds, alpha: 1, isOnScreen: visible),
+        display: display)
+    }
+    #expect(permitsMove(original, bounds: after))
+    #expect(!permitsMove(original, id: 73, bounds: after))
+    #expect(!permitsMove(original, pid: 44, bounds: after))
+    #expect(!permitsMove(original, bounds: after, visible: false))
+    #expect(!permitsMove(original, bounds: after.insetBy(dx: 1, dy: 1)))
+    #expect(!permitsMove(original, bounds: after.offsetBy(dx: 900, dy: 0)))
+
+    let scope = try ScreenGuidanceCaptureScope(evidence: original, selectionID: UUID())
+    var runtime = ActiveGuidanceRuntime()
+    runtime.start(goal: "Finish the form", speakAloud: false, selectedScope: scope)
+    let session = runtime.id
+    var fresh = original
+    fresh.screenRect = after
+    fresh.capturedWindowBounds = after
+    let stale = runtime.followTranslation(from: original, to: fresh, verifiedBounds: after)
+    #expect(!stale)
+    fresh.frameID = UUID()
+    fresh.revision += 1
+    fresh.capturedAt += 1
+    let racing = runtime.followTranslation(from: original, to: fresh, verifiedBounds: before)
+    #expect(!racing)
+    var foreign = fresh
+    foreign.windowID = 73
+    let unrelated = runtime.followTranslation(from: original, to: foreign, verifiedBounds: after)
+    #expect(!unrelated)
+    let accepted = runtime.followTranslation(from: original, to: fresh, verifiedBounds: after)
+    #expect(accepted)
+    #expect(runtime.id == session)
+    #expect(runtime.selectedScope?.selectionID == scope.selectionID)
+    #expect(runtime.selectedScope?.matches(fresh) == true)
+    #expect(runtime.selectedScope?.matches(original) == false)
+    original.screenRect = before.insetBy(dx: 4, dy: 4)
+    #expect(!permitsMove(original, bounds: after))
+  }
+
   @Test func anExactVisibleWindowAllowsItsContainedNegativeOriginCrop() {
     #expect(permits([selected]))
     // The pure policy permits an authored own-process source too; external

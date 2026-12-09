@@ -31,6 +31,25 @@ struct ActiveGuidanceRuntime: Sendable, Equatable {
     phase = .checking
   }
 
+  /// Rebind only after the host has captured the very same whole window again.
+  /// No coordinates or interaction lease survive this transition.
+  mutating func followTranslation(
+    from original: ScreenEvidence, to fresh: ScreenEvidence, verifiedBounds: CGRect
+  ) -> Bool {
+    guard isActive, let scope = selectedScope, scope.windowID != nil, scope.matches(original),
+      original.screenRect == original.capturedWindowBounds,
+      fresh.frameID != original.frameID, fresh.revision > original.revision,
+      fresh.capturedAt > original.capturedAt,
+      fresh.foregroundPID == scope.foregroundPID, fresh.displayID == scope.displayID,
+      fresh.windowID == scope.windowID, fresh.screenRect == verifiedBounds,
+      fresh.capturedWindowBounds == verifiedBounds, verifiedBounds.size == original.screenRect.size,
+      let replacement = try? ScreenGuidanceCaptureScope(
+        evidence: fresh, selectionID: scope.selectionID)
+    else { return false }
+    selectedScope = replacement
+    return true
+  }
+
   mutating func listen() { if isActive { phase = .listening } }
   mutating func check() {
     guard isActive else { return }

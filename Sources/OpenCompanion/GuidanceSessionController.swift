@@ -66,9 +66,9 @@ struct GuidanceTurnToken: Equatable, Sendable {
   }
 
   @discardableResult
-  func beginCheck() throws -> GuidanceTurnToken {
+  func beginCheck(sceneChange: Bool = false) throws -> GuidanceTurnToken {
     var next = try requireWorkflow()
-    let checkID = try next.beginCheck()
+    let checkID = try next.beginCheck(sceneChange: sceneChange)
     let token = GuidanceTurnToken(workflowID: next.id, checkID: checkID, runID: UUID())
     publish(next)
     turn = token

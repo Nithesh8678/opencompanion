@@ -309,8 +309,8 @@ enum ManualGuidanceLiveAcceptance {
         throw ProviderError.message("The exact native target mark was missing or ambiguous.")
       }
       let now = ProcessInfo.processInfo.systemUptime
-      let expectedPath = mark.shape == "ellipse" ? targetRect.insetBy(dx: 2, dy: 2) : targetRect
-      let tolerance: CGFloat = mark.shape == "ellipse" ? 1.5 : 0.25
+      let expectedPath = targetRect
+      let tolerance: CGFloat = 0.25
       let pathMatches = zip(
         [
           mark.outlinePathBounds.minX, mark.outlinePathBounds.minY,
@@ -326,7 +326,7 @@ enum ManualGuidanceLiveAcceptance {
         mark.viewMounted, !mark.viewHidden, !mark.rootHidden, mark.rootOpacity >= 0.99,
         !mark.outlineHidden, mark.outlineOpacity >= 0.99, mark.outlineStrokeEnd >= 0.99,
         mark.outlineLineWidth > 0, mark.outlineLineWidth <= 6, pathMatches,
-        mark.outlineDashed == (mark.shape == "roundedRectangle"), !mark.labelHidden
+        !mark.outlineDashed, !mark.labelHidden
       else {
         throw ProviderError.message("The retained native mark was hidden, expired or malformed.")
       }
@@ -899,6 +899,13 @@ enum ManualGuidanceLiveAcceptance {
     else {
       throw ProviderError.message("The own-mark raster format or target geometry was invalid.")
     }
+    // Independently derive the expected contour from the fixture geometry.
+    // The wire hint alone cannot distinguish a compact halo from a wide field.
+    let short = min(target.width, target.height)
+    let long = max(target.width, target.height)
+    let halo = shape == "ellipse" && long <= 68 && long <= short * 1.28
+    let framed = target.height >= 76 || target.width >= 440
+    let radius = min(short / 2, framed ? 12 : target.width >= target.height * 3.8 ? 6 : 9)
     let scope = target.insetBy(dx: -7, dy: -7)
     var onContour = 0
     var offContour = 0
@@ -920,12 +927,11 @@ enum ManualGuidanceLiveAcceptance {
         let dx = abs(p.x - target.midX)
         let dy = abs(p.y - target.midY)
         let distance: Double
-        if shape == "ellipse" {
-          let rx = max(0.25, target.width / 2 - 2)
-          let ry = max(0.25, target.height / 2 - 2)
+        if halo {
+          let rx = target.width / 2
+          let ry = target.height / 2
           distance = abs(hypot(dx / rx, dy / ry) - 1) * min(rx, ry)
         } else {
-          let radius = min(8, target.width / 2, target.height / 2)
           let qx = dx - (target.width / 2 - radius)
           let qy = dy - (target.height / 2 - radius)
           distance = abs(hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius)

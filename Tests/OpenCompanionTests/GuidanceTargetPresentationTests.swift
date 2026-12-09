@@ -1,14 +1,15 @@
+import CoreGraphics
 import Testing
 
 @testable import OpenCompanion
 
 struct GuidanceTargetPresentationTests {
   @Test(arguments: [nil, "ellipse", "roundedRectangle"] as [String?])
-  func advancingControlsUseTheHostEllipseWithoutChangingTheirTarget(_ shape: String?) {
+  func advancingControlsKeepShapeHintsWithoutChangingTheirTarget(_ shape: String?) {
     let original = target(shape: shape, advanceOn: "click")
     let styled = GuidanceTargetPresentation.styled(original)
 
-    #expect(styled.shape == "ellipse")
+    #expect(styled.shape == (shape ?? "roundedRectangle"))
     expectUnchangedTarget(styled, original)
     #expect(original.shape == shape)
   }
@@ -38,10 +39,38 @@ struct GuidanceTargetPresentationTests {
       label: String(repeating: "👨‍👩‍👧‍👦", count: 81), shape: "roundedRectangle", advanceOn: "click")
     let styled = GuidanceTargetPresentation.styled(invalid)
 
-    #expect(styled.shape == "ellipse")
+    #expect(styled.shape == "roundedRectangle")
     expectUnchangedTarget(styled, invalid)
     #expect(styled.instruction.utf8.count > 32_000)
     #expect(styled.label?.count == 81)
+  }
+
+  @Test func routeAndInkShareBoundsAcrossStylesAndNegativeOrigins() {
+    for (size, expected) in [
+      (CGSize(width: 30, height: 30), GuidanceMarkTrace.Style.halo),
+      (CGSize(width: 90, height: 32), .control),
+      (CGSize(width: 270, height: 32), .underline),
+      (CGSize(width: 240, height: 150), .frame),
+    ] {
+      let rect = CGRect(origin: CGPoint(x: -70, y: 22), size: size)
+      let trace = GuidanceMarkTrace(target: rect, shape: "ellipse")
+      #expect(trace.style == expected)
+      #expect(trace.path.boundingBoxOfPath == rect)
+      #expect((trace.accentPath != nil) == (expected == .underline || expected == .frame))
+      let first = trace.point(at: 0)
+      let end = trace.point(at: 1)
+      #expect(hypot(end.x - first.x, end.y - first.y) < 0.0001)
+      var previous: Double = 0
+      for index in 0...240 {
+        let t = Double(index) / 240
+        let fraction = GuidanceMarkTrace.strokeFraction(t)
+        #expect(fraction >= previous && fraction <= 1)
+        previous = fraction
+        #expect(rect.insetBy(dx: -0.01, dy: -0.01).contains(trace.point(at: t)))
+        let tangent = trace.tangent(at: t)
+        #expect(abs(hypot(tangent.x, tangent.y) - 1) < 0.0001)
+      }
+    }
   }
 
   private func target(shape: String?, advanceOn: String?) -> ProviderTarget {

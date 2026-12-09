@@ -307,10 +307,8 @@ enum GuidanceRoutingOracle {
       x: presented.x * fixture.pixelSize.width, y: presented.y * fixture.pixelSize.height,
       width: presented.width * fixture.pixelSize.width,
       height: presented.height * fixture.pixelSize.height)
-    let supportedShape =
-      fixture.expectation == .click
-      ? presented.shape == "ellipse"
-      : [nil, "ellipse", "roundedRectangle"].contains(presented.shape)
+    let supportedShape = [nil, "ellipse", "roundedRectangle"].contains(presented.shape)
+      && (fixture.expectation != .click || presented.shape != nil)
     guard supportedShape, presented.instruction.utf8.count <= 32_000,
       fixture.expectation != .manual
         || !presented.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

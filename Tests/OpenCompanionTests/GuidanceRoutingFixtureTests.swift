@@ -45,7 +45,7 @@ struct GuidanceRoutingFixtureTests {
     #expect(selection.raw.x == 0.8)
     #expect(selection.resolved.x == candidate.x)
     #expect(selection.resolved.y == candidate.y)
-    #expect(selection.presentation.shape == "ellipse")
+    #expect(selection.presentation.shape == "roundedRectangle")
     #expect(selection.presentation.width == candidate.width)
   }
 

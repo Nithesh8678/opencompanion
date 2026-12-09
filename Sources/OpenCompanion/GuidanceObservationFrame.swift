@@ -56,6 +56,13 @@ struct GuidanceObservationEvent: Equatable, Sendable {
   enum Reason: String, Codable, Sendable {
     case foregroundChanged, windowChanged, focusChanged, geometryChanged, menuChanged
     case layoutChanged, scroll, typing, visualChange, suspended, unavailable
+
+    var tracksMotion: Bool {
+      switch self {
+      case .geometryChanged, .layoutChanged, .scroll, .visualChange: true
+      default: false
+      }
+    }
   }
   let reason: Reason
   let timestamp: TimeInterval

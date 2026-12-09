@@ -6,6 +6,9 @@ import QuartzCore
 struct GuidanceAnnotationLayout: Sendable, Equatable {
   static let glyphInterval: TimeInterval = 0.06
   static let labelFadeDuration: TimeInterval = 0.16
+  static func revealDuration(count: Int) -> TimeInterval {
+    min(1.15, glyphInterval * Double(max(0, count)))
+  }
   let target: CGRect
   let label: CGRect
 
@@ -53,11 +56,18 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
       width: layout.label.width, height: layout.label.height)
   }
 
+  @MainActor static var labelFont: NSFont {
+    let base = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    return base.fontDescriptor.withDesign(.rounded).flatMap {
+      NSFont(descriptor: $0, size: base.pointSize)
+    } ?? base
+  }
+
   @MainActor static func labelSize(text: String) -> CGSize {
     let text = boundedLabel(text)
     guard !text.isEmpty else { return .zero }
     let measured = NSAttributedString(
-      string: text, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
+      string: text, attributes: [.font: labelFont]
     ).size()
     return CGSize(width: ceil(measured.width) + 20, height: ceil(measured.height) + 8)
   }
@@ -66,7 +76,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
   /// width can be clipped to the capsule's text viewport by the caller.
   @MainActor static func labelPrefixWidths(text: String) -> [CGFloat] {
     let attributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 13, weight: .semibold)
+      .font: labelFont
     ]
     var widths: [CGFloat] = [0]
     var prefix = ""
@@ -177,6 +187,9 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
   enum Shape: String, Sendable { case roundedRectangle, ellipse }
 
   private let fillLayer = CAShapeLayer()
+  private var trace: GuidanceMarkTrace?
+  private let contrastLayer = CAShapeLayer()
+  private let accentLayer = CAShapeLayer()
   private let glowLayer = CAShapeLayer()
   private let outlineLayer = CAShapeLayer()
   private let labelLayer = CAGradientLayer()
@@ -216,15 +229,29 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     guard !reduceMotion else { return }
     let delay = introDelay.isFinite ? min(2, max(0, introDelay)) : 0
     let start = CACurrentMediaTime()
-    let draw = CABasicAnimation(keyPath: "strokeEnd")
-    draw.fromValue = 0
-    draw.toValue = 1
-    draw.duration = 0.35
+    guard let trace else { return }
+    let draw = CAKeyframeAnimation(keyPath: "strokeEnd")
+    draw.values = (0...GuidanceMarkTrace.samples).map {
+      NSNumber(
+        value: GuidanceMarkTrace.strokeFraction(Double($0) / Double(GuidanceMarkTrace.samples)))
+    }
+    draw.calculationMode = .linear
+    draw.duration = trace.duration
     draw.beginTime = outlineLayer.convertTime(start, from: nil) + delay
     draw.fillMode = .backwards
-    draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    outlineLayer.add(draw, forKey: "guidance.draw")
-    glowLayer.add(draw, forKey: "guidance.draw")
+    for layer in [contrastLayer, glowLayer, outlineLayer] {
+      layer.add(draw, forKey: "guidance.draw")
+    }
+    if accentLayer.path != nil {
+      let settle = CABasicAnimation(keyPath: "opacity")
+      settle.fromValue = 0
+      settle.toValue = 1
+      settle.duration = 0.16
+      settle.beginTime = draw.beginTime + trace.duration
+      settle.fillMode = .backwards
+      settle.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      accentLayer.add(settle, forKey: "guidance.accent")
+    }
     let fillFade = CABasicAnimation(keyPath: "opacity")
     fillFade.fromValue = 0
     fillFade.toValue = 1
@@ -233,26 +260,43 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     fillFade.fillMode = .backwards
     fillLayer.add(fillFade, forKey: "guidance.fillFade")
     guard !labelLayer.isHidden else { return }
+    let labelStart = delay + trace.duration + GuidanceMarkTrace.labelDelay
     let fade = CABasicAnimation(keyPath: "opacity")
     fade.fromValue = 0
     fade.toValue = 1
     fade.duration = GuidanceAnnotationLayout.labelFadeDuration
-    fade.beginTime = labelLayer.convertTime(start, from: nil) + delay
+    fade.beginTime = labelLayer.convertTime(start, from: nil) + labelStart
     fade.fillMode = .backwards
     labelLayer.add(fade, forKey: "guidance.labelFade")
+    let settle = CAKeyframeAnimation(keyPath: "transform.scale")
+    settle.values = [0.93, 1.014, 1]
+    settle.keyTimes = [0, 0.63, 1]
+    settle.timingFunctions = [
+      CAMediaTimingFunction(controlPoints: 0.18, 0.68, 0.24, 1),
+      CAMediaTimingFunction(name: .easeInEaseOut),
+    ]
+    settle.duration = 0.28
+    settle.beginTime = fade.beginTime
+    settle.fillMode = .backwards
+    labelLayer.add(settle, forKey: "guidance.settle")
     guard revealWidths.count > 1 else { return }
     // A single native animation uses Character boundaries, including joined
     // emoji/combining marks. Chat's word-by-word clock is deliberately separate.
     let reveal = CAKeyframeAnimation(keyPath: "bounds.size.width")
-    reveal.values = revealWidths.map { NSNumber(value: Double($0)) }
-    reveal.keyTimes = revealWidths.indices.map {
-      NSNumber(value: Double($0) / Double(revealWidths.count - 1))
+    reveal.calculationMode = .linear
+    // Long fallback instructions must become readable before a quick next step.
+    // Stop spending time on characters already clipped by the native ellipsis.
+    let visibleCount =
+      revealWidths.firstIndex(of: textLayer.bounds.width) ?? (revealWidths.count - 1)
+    guard visibleCount > 0 else { return }
+    reveal.values = Array(revealWidths.prefix(visibleCount + 1)).map { NSNumber(value: Double($0)) }
+    reveal.keyTimes = (0...visibleCount).map {
+      NSNumber(value: Double($0) / Double(visibleCount))
     }
-    reveal.calculationMode = .discrete
-    reveal.duration = GuidanceAnnotationLayout.glyphInterval * Double(revealWidths.count - 1)
+    reveal.duration = GuidanceAnnotationLayout.revealDuration(count: visibleCount)
     reveal.beginTime =
       textMask.convertTime(start, from: nil)
-      + delay + GuidanceAnnotationLayout.labelFadeDuration
+      + labelStart + GuidanceAnnotationLayout.labelFadeDuration
     reveal.fillMode = .backwards
     textMask.add(reveal, forKey: "guidance.labelReveal")
   }
@@ -261,8 +305,8 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     wantsLayer = true
     guard let layer else { return }
     layer.isGeometryFlipped = true
-    let red = NSColor(srgbRed: 0.98, green: 0.23, blue: 0.28, alpha: 1)
-    let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    let red = NSColor(srgbRed: 1, green: 0.25, blue: 0.32, alpha: 1)
+    let font = GuidanceAnnotationLayout.labelFont
     let attributes: [NSAttributedString.Key: Any] = [
       .font: font, .foregroundColor: NSColor(srgbRed: 0.23, green: 0.10, blue: 0.12, alpha: 1),
     ]
@@ -284,17 +328,12 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
       layout = fallback
     }
     annotationLayout = layout
-    let path: CGPath
-    if shape == .ellipse {
-      path = Self.handDrawnEllipse(in: layout.target)
-    } else {
-      let radius = min(8, layout.target.width / 2, layout.target.height / 2)
-      path = CGPath(
-        roundedRect: layout.target, cornerWidth: radius, cornerHeight: radius, transform: nil)
-    }
+    let route = GuidanceMarkTrace(target: layout.target, shape: shape.rawValue)
+    trace = route
+    let path = route.path
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    for item in [fillLayer, glowLayer, outlineLayer] {
+    for item in [fillLayer, glowLayer, contrastLayer, outlineLayer, accentLayer] {
       item.frame = bounds
       item.path = path
       item.strokeEnd = 1
@@ -303,7 +342,7 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
       layer.addSublayer(item)
     }
     fillLayer.name = "guidance.fill"
-    fillLayer.fillColor = red.withAlphaComponent(shape == .ellipse ? 0.025 : 0.045).cgColor
+    fillLayer.fillColor = red.withAlphaComponent(0.032).cgColor
     fillLayer.strokeColor = nil
     glowLayer.name = "guidance.glow"
     glowLayer.fillColor = nil
@@ -313,33 +352,42 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     glowLayer.shadowOpacity = 0.42
     glowLayer.shadowRadius = 5
     glowLayer.shadowOffset = .zero
+    // A hairline dark keyline keeps the coral pen visible on pale and
+    // saturated controls. The interior stays transparent enough to read.
+    let width: CGFloat = route.accentPath == nil ? 2.3 : 1.35
+    contrastLayer.name = "guidance.contrast"
+    contrastLayer.fillColor = nil
+    contrastLayer.strokeColor = NSColor.black.withAlphaComponent(0.38).cgColor
+    contrastLayer.lineWidth = width + 1.2
     outlineLayer.name = "guidance.outline"
     outlineLayer.fillColor = nil
-    outlineLayer.strokeColor = red.withAlphaComponent(0.91).cgColor
-    outlineLayer.lineWidth = shape == .ellipse ? 2.5 : 2
-    if shape == .roundedRectangle {
-      outlineLayer.lineDashPattern = [6, 4]
-      glowLayer.lineDashPattern = [6, 4]
-    }
+    outlineLayer.strokeColor = red.cgColor
+    outlineLayer.lineWidth = width
+    accentLayer.name = "guidance.accent"
+    accentLayer.path = route.accentPath
+    accentLayer.fillColor = nil
+    accentLayer.strokeColor = red.cgColor
+    accentLayer.lineWidth = route.style == .underline ? 3.1 : 3.5
     labelLayer.name = "guidance.label"
     labelLayer.frame = layout.label
     labelLayer.isHidden = text.isEmpty || layout.label.isEmpty
-    labelLayer.cornerRadius = layout.label.height / 2
+    labelLayer.cornerRadius = min(9, layout.label.height / 2)
+    labelLayer.cornerCurve = .continuous
     labelLayer.colors = [
-      NSColor(srgbRed: 1, green: 0.91, blue: 0.93, alpha: 0.99).cgColor,
-      NSColor(srgbRed: 1, green: 0.79, blue: 0.82, alpha: 0.99).cgColor,
+      NSColor(srgbRed: 1, green: 0.96, blue: 0.96, alpha: 1).cgColor,
+      NSColor(srgbRed: 1, green: 0.76, blue: 0.79, alpha: 1).cgColor,
     ]
     labelLayer.startPoint = CGPoint(x: 0.5, y: 0)
     labelLayer.endPoint = CGPoint(x: 0.5, y: 1)
-    labelLayer.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
+    labelLayer.borderColor = red.withAlphaComponent(0.35).cgColor
     labelLayer.borderWidth = 0.5
-    labelLayer.shadowColor = red.cgColor
-    labelLayer.shadowOpacity = 0.22
+    labelLayer.shadowColor = NSColor.black.cgColor
+    labelLayer.shadowOpacity = 0.27
     labelLayer.shadowRadius = 7
     labelLayer.shadowOffset = CGSize(width: 0, height: 1)
     labelLayer.shadowPath = CGPath(
-      roundedRect: labelLayer.bounds, cornerWidth: layout.label.height / 2,
-      cornerHeight: layout.label.height / 2, transform: nil)
+      roundedRect: labelLayer.bounds, cornerWidth: labelLayer.cornerRadius,
+      cornerHeight: labelLayer.cornerRadius, transform: nil)
     layer.addSublayer(labelLayer)
     textLayer.name = "guidance.label.text"
     textLayer.frame = CGRect(
@@ -369,31 +417,4 @@ struct GuidanceAnnotationLayout: Sendable, Equatable {
     CATransaction.commit()
   }
 
-  private static func handDrawnEllipse(in rect: CGRect) -> CGPath {
-    guard !rect.isEmpty else { return CGPath(rect: .zero, transform: nil) }
-    let center = CGPoint(x: rect.midX, y: rect.midY)
-    let rx = max(0.25, rect.width / 2 - 2)
-    let ry = max(0.25, rect.height / 2 - 2)
-    let points = (0..<32).map { index -> CGPoint in
-      let angle = CGFloat(index) * 2 * .pi / 32 - .pi * 0.72
-      let wobble = min(0.7, rx * 0.06, ry * 0.06) * sin(angle * 3 + 0.4)
-      return CGPoint(
-        x: center.x + (rx + wobble) * cos(angle),
-        y: center.y + (ry + wobble) * sin(angle))
-    }
-    let path = CGMutablePath()
-    path.move(to: points[0])
-    for index in points.indices {
-      let p0 = points[(index + points.count - 1) % points.count]
-      let p1 = points[index]
-      let p2 = points[(index + 1) % points.count]
-      let p3 = points[(index + 2) % points.count]
-      path.addCurve(
-        to: p2,
-        control1: CGPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6),
-        control2: CGPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6))
-    }
-    path.closeSubpath()
-    return path
-  }
 }

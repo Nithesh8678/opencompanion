@@ -60,6 +60,38 @@ enum GuidanceWindowVisibility {
     return true
   }
 
+  /// A whole selected window may translate inside its original display.
+  /// A crop is fixed in screen space and must never follow a different area.
+  static func permitsTranslation(
+    original: ScreenEvidence, window: GuidanceWindowRecord, display: CGRect
+  ) -> Bool {
+    original.windowID == window.id && original.foregroundPID == window.ownerPID
+      && original.capturedWindowBounds == original.screenRect
+      && window.isOnScreen && window.alpha.isFinite && window.alpha > 0 && window.alpha <= 1
+      && valid(display) && valid(window.bounds) && valid(original.screenRect)
+      && window.bounds.size == original.screenRect.size
+      && display.contains(original.screenRect) && display.contains(window.bounds)
+  }
+
+  @MainActor static func translatedBounds(
+    original: ScreenEvidence, display: CGRect
+  ) -> CGRect? {
+    guard let id = original.windowID, let top = NSScreen.screens.first?.frame.maxY,
+      let raw = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+      raw.count == 1, let item = raw.first,
+      unsignedID(item[kCGWindowNumber as String]) == id,
+      let owner = positiveInteger(item[kCGWindowOwnerPID as String], maximum: Int32.max),
+      let alpha = number(item[kCGWindowAlpha as String]),
+      number(item[kCGWindowIsOnscreen as String], allowBoolean: true) == 1,
+      let dictionary = item[kCGWindowBounds as String] as? [String: Any],
+      let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary)
+    else { return nil }
+    let bounds = CGRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
+    let window = GuidanceWindowRecord(
+      id: id, ownerPID: pid_t(owner), bounds: bounds, alpha: alpha, isOnScreen: true)
+    return permitsTranslation(original: original, window: window, display: display) ? bounds : nil
+  }
+
   /// Reads IDs, owners, bounds and visibility only. The public AppKit point
   /// query asks which window would receive a mouse-down at the target center;
   /// it does not activate, capture, or send an event to that window.

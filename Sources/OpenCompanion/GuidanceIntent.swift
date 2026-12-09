@@ -31,6 +31,32 @@ enum SpokenDimensions {
 enum GuidanceIntent {
   static let maximumTextBytes = 32_000
 
+  private static let actions: Set<String> = [
+    "open", "find", "create", "add", "insert", "delete", "remove", "change", "edit", "save",
+    "export", "import", "upload", "download", "connect", "configure", "enable", "disable",
+    "select", "choose", "navigate", "click", "press", "tap", "duplicate", "rename", "resize",
+    "copy", "cut", "paste", "move", "zoom", "undo", "redo", "search", "sort", "filter",
+    "print", "scroll", "share", "expand", "collapse", "pin", "unpin", "manage", "switch",
+    "close", "install", "launch", "attach", "detach", "hide", "show", "format", "render",
+    "rotate", "focus", "reset", "submit", "type", "drag", "drop", "check", "uncheck",
+    "view", "access", "see", "visit", "start", "begin", "make", "record",
+    "go", "proceed", "point", "highlight", "identify",
+    "recolor", "recolour", "color", "colour", "update", "adjust", "replace", "reverse", "flip",
+  ]
+
+  /// Live mode also accepts ordinary screen-reading questions. A useful prose
+  /// answer to those must not be discarded just because it lacks a mark.
+  static func expectsMark(text: String) -> Bool {
+    guard text.utf8.count <= maximumTextBytes else { return false }
+    let words = Set(
+      outsideQuotedContent(text).lowercased().split {
+        !$0.isLetter && !$0.isNumber
+      }.map(String.init))
+    return !words.isDisjoint(with: actions)
+      || !words.isDisjoint(with: ["guide", "where", "tour", "walkthrough", "mark"])
+      || words.contains("how") && requestsScreenGuidance(text: text)
+  }
+
   static func requestsScreenGuidance(text: String) -> Bool {
     // Never classify a truncated prefix that could omit a later privacy choice.
     guard text.utf8.prefix(maximumTextBytes + 1).count <= maximumTextBytes else { return false }
@@ -202,18 +228,6 @@ enum GuidanceIntent {
       return true
     }
 
-    let actions: Set<String> = [
-      "open", "find", "create", "add", "insert", "delete", "remove", "change", "edit", "save",
-      "export", "import", "upload", "download", "connect", "configure", "enable", "disable",
-      "select", "choose", "navigate", "click", "press", "tap", "duplicate", "rename", "resize",
-      "copy", "cut", "paste", "move", "zoom", "undo", "redo", "search", "sort", "filter",
-      "print", "scroll", "share", "expand", "collapse", "pin", "unpin", "manage", "switch",
-      "close", "install", "launch", "attach", "detach", "hide", "show", "format", "render",
-      "rotate", "focus", "reset", "submit", "type", "drag", "drop", "check", "uncheck",
-      "view", "access", "see", "visit", "start", "begin", "make", "record",
-      "go", "proceed", "point", "highlight", "identify",
-      "recolor", "recolour", "color", "colour", "update", "adjust", "replace", "reverse", "flip",
-    ]
     func actionRoot(_ word: String) -> String? {
       if actions.contains(word) { return word }
       for suffix in ["ing", "ed", "es", "s"]

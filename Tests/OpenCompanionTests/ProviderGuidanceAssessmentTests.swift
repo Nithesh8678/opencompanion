@@ -71,6 +71,10 @@ struct ProviderGuidanceAssessmentTests {
     #expect(guidance.contains("loading plus short text, no target"))
     #expect(guidance.contains("complete plus short text, no target"))
     #expect(guidance.contains("not independent verification"))
+    #expect(guidance.contains("Only when the full result is visible"))
+    #expect(guidance.contains("Name the visible proof"))
+    #expect(guidance.contains("Never mix a tour and an action"))
+    #expect(guidance.contains("Replan from the actual page"))
     #expect(guidance.contains(#""awaitUser":true"#))
     #expect(guidance.contains("emit its target FIRST, before any text or assessment"))
     let conversation = ReasoningProvider.baseInstructions(

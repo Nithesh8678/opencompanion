@@ -10,31 +10,40 @@ struct GuidanceAnnotationViewTests {
     let display = CGSize(width: 1512, height: 982)
     let clipped = CGRect(
       x: expected.minX, y: expected.minY, width: 422.00000000000011, height: 36)
-    #expect(ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      clipped, expected: expected, displaySize: display))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      clipped.offsetBy(dx: 0.000001, dy: 0), expected: expected, displaySize: display))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      clipped.insetBy(dx: 0.000001, dy: 0), expected: expected, displaySize: display))
+    #expect(
+      ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        clipped, expected: expected, displaySize: display))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        clipped.offsetBy(dx: 0.000001, dy: 0), expected: expected, displaySize: display))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        clipped.insetBy(dx: 0.000001, dy: 0), expected: expected, displaySize: display))
   }
 
   @Test func retainedRectangleRejectsInvalidGeometry() {
     let expected = CGRect(x: 10, y: 20, width: 100, height: 30)
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      expected, expected: expected, displaySize: CGSize(width: CGFloat.infinity, height: 982)))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      .zero, expected: expected, displaySize: CGSize(width: 1512, height: 982)))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      CGRect(x: 10, y: 20, width: -100, height: 30), expected: expected,
-      displaySize: CGSize(width: 1512, height: 982)))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      CGRect(x: 10, y: 20, width: 100, height: -30), expected: expected,
-      displaySize: CGSize(width: 1512, height: 982)))
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      expected, expected: expected, displaySize: CGSize(width: 1_000_000, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        expected, expected: expected, displaySize: CGSize(width: CGFloat.infinity, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        .zero, expected: expected, displaySize: CGSize(width: 1512, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        CGRect(x: 10, y: 20, width: -100, height: 30), expected: expected,
+        displaySize: CGSize(width: 1512, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        CGRect(x: 10, y: 20, width: 100, height: -30), expected: expected,
+        displaySize: CGSize(width: 1512, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        expected, expected: expected, displaySize: CGSize(width: 1_000_000, height: 982)))
     let oversized = CGRect(x: 1_000_000, y: 20, width: 100, height: 30)
-    #expect(!ManualGuidanceLiveAcceptance.retainedTargetMatches(
-      oversized, expected: oversized, displaySize: CGSize(width: 1512, height: 982)))
+    #expect(
+      !ManualGuidanceLiveAcceptance.retainedTargetMatches(
+        oversized, expected: oversized, displaySize: CGSize(width: 1512, height: 982)))
   }
 
   @Test func annotationOracleUsesTopBitmapRowsWithoutMirroringItsCrop() throws {
@@ -189,21 +198,40 @@ struct GuidanceAnnotationViewTests {
     view.animateAppearance()
     let layers = try #require(view.layer?.sublayers)
     let outline = try #require(layers.first { $0.name == "guidance.outline" } as? CAShapeLayer)
-    #expect(outline.lineDashPattern == [6, 4])
+    #expect(outline.lineDashPattern == nil)
     #expect(outline.strokeEnd == 1)
-    #expect(outline.animation(forKey: "guidance.draw")?.duration == 0.35)
+    let route = GuidanceMarkTrace(target: view.annotationLayout.target, shape: "roundedRectangle")
+    let draw = try #require(outline.animation(forKey: "guidance.draw") as? CAKeyframeAnimation)
+    #expect(draw.duration == route.duration)
+    #expect(draw.values?.count == GuidanceMarkTrace.samples + 1)
     let pill = try #require(layers.first { $0.name == "guidance.label" })
     let label = try #require(pill.sublayers?.first as? CATextLayer)
     let mask = try #require(label.mask)
     let reveal = try #require(
       mask.animation(forKey: "guidance.labelReveal") as? CAKeyframeAnimation)
-    #expect(reveal.calculationMode == .discrete)
+    #expect(reveal.calculationMode == .linear)
+    #expect(reveal.beginTime >= draw.beginTime + draw.duration + GuidanceMarkTrace.labelDelay)
     #expect(reveal.values?.count == text.count + 1)
     #expect(abs(reveal.duration - 0.06 * Double(text.count)) < 0.000_001)
     #expect(reveal.fillMode == .backwards)
     #expect(mask.bounds.width == label.bounds.width)
     #expect((label.string as? NSAttributedString)?.string == text)
     #expect(view.hitTest(CGPoint(x: 130, y: 130)) == nil)
+  }
+
+  @MainActor @Test func clippedInstructionsDoNotSpendTimeWritingInvisibleCharacters() throws {
+    let view = GuidanceAnnotationView(
+      frame: CGRect(x: 0, y: 0, width: 420, height: 200),
+      target: CGRect(x: 40, y: 80, width: 160, height: 32),
+      shape: .roundedRectangle, text: String(repeating: "W", count: 80), reduceMotion: false)
+    view.animateAppearance()
+    let pill = try #require(view.layer?.sublayers?.first { $0.name == "guidance.label" })
+    let label = try #require(pill.sublayers?.first as? CATextLayer)
+    let reveal = try #require(
+      label.mask?.animation(forKey: "guidance.labelReveal") as? CAKeyframeAnimation)
+    #expect(reveal.duration <= 1.15)
+    #expect((reveal.values?.count ?? 81) < 81)
+    #expect((reveal.values?.last as? NSNumber)?.doubleValue == Double(label.bounds.width))
   }
 
   @MainActor @Test func cursorLabelFrameUsesExactLocalNativePlacementAcrossDisplays() {
@@ -250,5 +278,82 @@ struct GuidanceAnnotationViewTests {
     #expect((label.string as? NSAttributedString)?.string.count == 80)
     #expect(label.mask?.animationKeys() == nil)
     #expect(pill.animationKeys() == nil)
+  }
+}
+
+extension GuidanceAnnotationViewTests {
+  /// Only authored controls and native annotation layers enter this preview.
+  /// No screen capture, application lookup or accessibility access is needed.
+  @MainActor
+  @Test(
+    .enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_MARK_PREVIEW"] == "1"))
+  func previewNativeMarkings() throws {
+    let size = CGSize(width: 680, height: 360)
+    let bounds = CGRect(origin: .zero, size: size)
+    let root = CALayer()
+    root.frame = bounds
+    root.isGeometryFlipped = true
+    root.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
+    let light = CALayer()
+    light.frame = CGRect(x: 340, y: 0, width: 340, height: 360)
+    light.backgroundColor = NSColor(white: 0.96, alpha: 1).cgColor
+    root.addSublayer(light)
+    var views: [GuidanceAnnotationView] = []
+    for (rect, title, control) in [
+      (CGRect(x: 56, y: 80, width: 36, height: 36), "Open profile", "A"),
+      (CGRect(x: 56, y: 240, width: 113, height: 34), "Save changes", "Save"),
+      (CGRect(x: 392, y: 80, width: 232, height: 34), "Name the table", "Quarterly totals"),
+      (CGRect(x: 392, y: 201, width: 232, height: 104), "Review the preview", "Preview"),
+    ] {
+      let dark = rect.minX < 340
+      let button = CATextLayer()
+      button.frame = rect
+      button.backgroundColor = NSColor(white: dark ? 0.22 : 1, alpha: 1).cgColor
+      button.cornerRadius = rect.width == rect.height ? 18 : 7
+      let text = CATextLayer()
+      text.frame = CGRect(x: 0, y: (rect.height - 18) / 2, width: rect.width, height: 18)
+      text.alignmentMode = .center
+      text.contentsScale = 2
+      text.string = NSAttributedString(
+        string: control,
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+          .foregroundColor: dark ? NSColor.white : NSColor.black,
+        ])
+      button.addSublayer(text)
+      root.addSublayer(button)
+      let view = GuidanceAnnotationView(
+        frame: bounds, target: rect, shape: .ellipse, text: title, reduceMotion: true)
+      let raster = try GuidanceMarkRaster.render(view: view)
+      let metrics = try ManualGuidanceLiveAcceptance.annotationRasterMetrics(
+        raster, expectedTarget: rect, shape: "ellipse")
+      #expect(metrics.verified)
+      views.append(view)
+    }
+    let context = try #require(
+      CGContext(
+        data: nil, width: Int(size.width * 2), height: Int(size.height * 2), bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.translateBy(x: 0, y: size.height * 2)
+    context.scaleBy(x: 2, y: -2)
+    root.displayIfNeeded()
+    root.render(in: context)
+    // Render the actual vector layers at 2×. The independent pixel oracle
+    // above deliberately uses its own bounded, single-scale crop.
+    for view in views {
+      let layer = try #require(view.layer)
+      context.saveGState()
+      layer.render(in: context)
+      context.restoreGState()
+    }
+    let image = try #require(context.makeImage())
+    let png = try #require(
+      NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+    let folder = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent(".build")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try png.write(to: folder.appendingPathComponent("guidance-mark-preview.png"), options: .atomic)
   }
 }

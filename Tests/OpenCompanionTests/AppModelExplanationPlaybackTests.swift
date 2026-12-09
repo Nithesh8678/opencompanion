@@ -41,6 +41,46 @@ import Testing
     #expect(!model.explanationFocusIsCurrent(authority) && visits.count == 2)
   }
 
+  @Test func teachingFlightCoalescesFastWordsAndDropsCancelledCues() async throws {
+    let fixture = Fixture()
+    let model = fixture.model
+    defer { model.stop() }
+    var visits: [String] = []
+    model.onExplanationFocusStarted = { _, presentation in
+      if let id = presentation.focusID { visits.append(id) }
+    }
+    let nodes = ["source", "channel", "sink"].map { SceneNode(id: $0, kind: .text, text: $0) }
+    let line = "Source, channel, sink, then source."
+    try model.accept(
+      ProviderUnit(type: "scene", nodes: nodes, narration: line, focusID: "source"),
+      generation: model.taskGeneration, expectedEvidence: nil)
+    let visible = try #require(model.explanationPresentation)
+    model.acknowledgeExplanationRenderSubmitted(visible)
+    let context = try #require(fixture.updates.first?.context)
+    func protect(_ id: String) throws {
+      let authority = try SceneFocusAuthority.make(
+        presentationLease: UUID(), generation: context.generation, beatID: context.narrationID,
+        document: visible.document, focusID: id)
+      model.protectTeachingLanding(authority, until: ProcessInfo.processInfo.systemUptime + 0.07)
+    }
+    try protect("source")
+    for name in ["channel", "sink", "channel"] {
+      let range = (line as NSString).range(of: name)
+      model.advanceExplanationFocus(context, revealedUTF16End: NSMaxRange(range))
+    }
+    #expect(visits == ["source"])
+    let deadline = ContinuousClock.now + .seconds(2)
+    while visits.count < 2 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(visits == ["source", "sink"])
+    try protect("sink")
+    model.advanceExplanationFocus(context, revealedUTF16End: line.utf16.count)
+    model.stop()
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(visits == ["source", "sink"])
+  }
+
   @Test func captionCuesRespectBoundariesAmbiguityAndUTF16Offsets() throws {
     let document = try SceneDocument(nodes: [
       SceneNode(id: "left", kind: .text, text: "Valve"),

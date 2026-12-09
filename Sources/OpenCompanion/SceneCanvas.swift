@@ -189,6 +189,8 @@ struct SceneCanvas: NSViewRepresentable {
   }
   private var lastVisibilityKey: VisibilityKey?
   private var focusAppearanceRetryUntil: TimeInterval?
+  private static let partAppearanceDuration = 0.28
+  private var meshReadinessCheck: Task<Void, Never>?
   private(set) var renderSubmissionSerial: UInt64 = 0
   var onSceneFocusProjectionChanged: ((SceneFocusProjection?) -> Void)?
   private var attachmentWorkEnabled = true
@@ -491,6 +493,8 @@ struct SceneCanvas: NSViewRepresentable {
     nativeDisplayLink?.isPaused = false
   }
   func stopDisplayLink() {
+    meshReadinessCheck?.cancel()
+    meshReadinessCheck = nil
     clearSceneFocus()
     overlayCameraArmed = false
     cancelOverlayCameraInteraction()
@@ -847,16 +851,18 @@ struct SceneCanvas: NSViewRepresentable {
     }
     // Create every body before attaching hierarchy; provider order may put a
     // child before its group. Typed transforms are local native 3D transforms.
+    var addedMesh = false
     for source in nodes {
       if meshNodes[source.id] == nil {
         let node = SCNNode()
         node.name = source.id
         meshNodes[source.id] = node
+        if source.kind == .mesh { addedMesh = true }
         if source.kind == .mesh, !shouldReduceMotion {
           let fade = CABasicAnimation(keyPath: "opacity")
           fade.fromValue = 0
           fade.toValue = source.opacity
-          fade.duration = 0.28
+          fade.duration = Self.partAppearanceDuration
           node.addAnimation(fade, forKey: "partAppear")
         }
       }
@@ -930,6 +936,34 @@ struct SceneCanvas: NSViewRepresentable {
       fitCameraToGeometry()
       cameraFitDocumentID = document.id
       cameraFitKeys = fitKeys
+    }
+    if addedMesh && presentation == .passiveOverlay { checkNewMeshReadiness() }
+  }
+
+  /// A streamed revision can add meshes without a window visibility change.
+  /// SceneKit can miss all triangles before its first frame, even with motion
+  /// reduced. Recheck negative results once after entry, keeping verified hits
+  /// and the usual shared ray budget. Reading a projection never schedules work.
+  private func checkNewMeshReadiness() {
+    meshReadinessCheck?.cancel()
+    let id = document.id
+    let revision = document.revision
+    let generation = labelGeneration
+    meshReadinessCheck = Task { @MainActor [weak self, weak stage] in
+      do { try await Task.sleep(for: .seconds(Self.partAppearanceDuration + 0.07)) }
+      catch { return }
+      guard !Task.isCancelled, let self, let stage, self.stage === stage,
+        self.presentation == .passiveOverlay, self.focusSurfaceMounted,
+        self.document.id == id, self.document.revision == revision,
+        self.labelGeneration == generation
+      else { return }
+      let missingFocus = self.sceneFocusTargetID != nil && self.currentSceneFocusProjection == nil
+      guard missingFocus || self.projectedLabelAttachments.values.contains(where: { !$0.isResolved })
+      else { return }
+      self.focusResolver.invalidateTransientMisses()
+      self.attachmentResolver.invalidateTransientMisses()
+      self.updateProjectedLabels()
+      self.updateDisplayLink()
     }
   }
 

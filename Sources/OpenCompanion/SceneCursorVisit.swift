@@ -31,6 +31,7 @@ struct SceneCursorVisit: Sendable {
   private var flight: CursorFlight
   private var began: TimeInterval
   private var contactAt: TimeInterval
+  var firstLandingDeadline: TimeInterval { contactAt + 0.14 }
 
   init?(
     authority: SceneFocusAuthority, from: CGPoint, point: CGPoint, bounds: CGRect,

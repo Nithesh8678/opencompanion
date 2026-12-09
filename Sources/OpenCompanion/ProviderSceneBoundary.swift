@@ -4,6 +4,29 @@ import Foundation
 /// Canonicalizes proposed provider geometry and compiles explicit connectors.
 /// Stored documents, user edits and final transactions retain strict validation.
 enum ProviderSceneBoundary {
+  /// Some providers repeat a polygon’s bounding origin alongside absolute
+  /// vertices. The renderer translates local points by that origin, which
+  /// can move an entire figure off the tray. Limit recovery to fresh, flat,
+  /// untransformed shapes with matching bounds. Retained edits stay exact.
+  static func newIllustration(_ unit: ProviderUnit) -> ProviderUnit {
+    guard let nodes = unit.nodes else { return unit }
+    var result = unit
+    result.nodes = nodes.map { node in
+      guard [.path, .line, .arrow].contains(node.kind), node.parentID == nil,
+        node.spatial3D == nil, node.rotation == 0, node.scaleX == 1, node.scaleY == 1,
+        node.bindings.isEmpty, node.subpaths.isEmpty, node.points.count >= 2,
+        max(abs(node.x), abs(node.y)) > 12,
+        let left = node.points.lazy.map(\.x).min(), let top = node.points.lazy.map(\.y).min(),
+        abs(left - node.x) <= 6, abs(top - node.y) <= 6
+      else { return node }
+      var absolute = node
+      absolute.x = 0
+      absolute.y = 0
+      return absolute
+    }
+    return result
+  }
+
   static func applying(
     _ unit: ProviderUnit, to document: SceneDocument, baseRevision: Int,
     limits: SceneLimits = .init()

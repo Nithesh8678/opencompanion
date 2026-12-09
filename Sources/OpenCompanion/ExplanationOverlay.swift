@@ -71,6 +71,7 @@ enum ExplanationOverlayLayout {
     let authority: SceneFocusAuthority
   }
   private var narratedFocus: NarratedFocus?
+  private var offeredScenePoint = false
   private var focusReconciliationTask: Task<Void, Never>?
   private var focusReconciliationID: UUID?
   var onSceneFocusPoint: ((SceneFocusAuthority, CGPoint) -> Void)?
@@ -277,6 +278,7 @@ enum ExplanationOverlayLayout {
     // Revoke before callbacks or resolver cleanup, both of which may reenter.
     cancelFocusReconciliation()
     narratedFocus = nil
+    offeredScenePoint = false
     canvas?.clearSceneFocus()
     onSceneFocusEnded?(owned.authority)
   }
@@ -345,9 +347,16 @@ enum ExplanationOverlayLayout {
       projection.documentRevision == owned.authority.documentRevision,
       projection.generation == owned.authority.generation
     else {
+      // A presentation-layer read can briefly fail after the canvas has
+      // already cached its first successful point. Reoffer on the next frame
+      // once per loss edge, even when the recovered coordinates are identical.
+      let lostPoint = offeredScenePoint
+      offeredScenePoint = false
       onSceneFocusEnded?(owned.authority)
+      if lostPoint { reconcileSceneFocus(authority: owned.authority) }
       return
     }
+    offeredScenePoint = true
     onSceneFocusPoint?(owned.authority, projection.globalPoint)
   }
 
@@ -425,6 +434,13 @@ enum ExplanationOverlayLayout {
       return
     }
     titleLabel?.stringValue = String(document.title.prefix(100))
+    let spatial = document.nodes.contains { $0.kind == .mesh && $0.spatial3D != nil }
+    if orbitHint?.isHidden == spatial {
+      orbitHint?.isHidden = !spatial
+      canvas.setAccessibilityHelp(spatial
+        ? "Swipe with two fingers over this card to rotate the 3D model. Option and drag is also available. Control and Option starts voice."
+        : "Illustrated explanation. Control and Option starts voice.")
+    }
     if replayGeneration != nil {
       // The fresh overlay owns this clock. Seeking an old answer must never
       // move the editor's playhead or inherit a later notebook's paused state.

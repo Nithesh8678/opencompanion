@@ -272,7 +272,15 @@ struct ResponseInputPlan: Sendable {
   private var explanationPlaybackEnabled = false
   private var explanationCanonicalTip: SceneDocument?
   private var committingExplanationScene = false
-  private var narratedPointing: NarratedPointing?
+  private var narratedPointing: NarratedPointing? {
+    didSet {
+      if narratedPointing == nil {
+        teachingLanding?.task.cancel()
+        teachingLanding = nil
+      }
+    }
+  }
+  private var teachingLanding: (task: Task<Void, Never>, latestEnd: Int)?
   private var unspokenPresentationID: UUID?
   private var currentExplanationNarration: (context: VoiceNarrationContext, text: String)?
   private var explanationRenderWait: Task<Void, Never>?
@@ -2212,7 +2220,7 @@ struct ResponseInputPlan: Sendable {
         throw ProviderError.message("A new notebook must start at document revision zero.")
       }
       let accepted = try ProviderSceneBoundary.admit(
-        unit,
+        responsePolicy.includesExistingNotebook ? unit : ProviderSceneBoundary.newIllustration(unit),
         to: outputSceneIncludesExistingNotebook
           ? scene ?? SceneDocument(title: unit.title ?? "Explanation", width: 900, height: 560)
           : SceneDocument(title: unit.title ?? "Explanation", width: 900, height: 560),
@@ -2599,12 +2607,37 @@ struct ResponseInputPlan: Sendable {
       document: presentation.document, focusID: focusID))
   }
 
+  /// Reserve just the actual flight plus a short moment of contact. Speech
+  /// and captions keep running. Multiple mentions during flight coalesce to
+  /// the newest spoken part, and a finished or cancelled beat drops them all.
+  func protectTeachingLanding(_ authority: SceneFocusAuthority, until deadline: TimeInterval) {
+    guard teachingLanding == nil, explanationFocusIsCurrent(authority),
+      let context = currentExplanationNarration?.context
+    else { return }
+    let delay = deadline - ProcessInfo.processInfo.systemUptime
+    guard delay.isFinite, delay > 0 else { return }
+    let task = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .seconds(min(delay, 0.8))) } catch { return }
+      guard !Task.isCancelled, let self, let pending = self.teachingLanding else { return }
+      self.teachingLanding = nil
+      guard pending.latestEnd > 0, self.explanationFocusIsCurrent(authority) else { return }
+      self.advanceExplanationFocus(context, revealedUTF16End: pending.latestEnd)
+    }
+    teachingLanding = (task, 0)
+  }
+
   func advanceExplanationFocus(_ context: VoiceNarrationContext, revealedUTF16End: Int) {
     guard explanationPlaybackEnabled, currentExplanationNarration?.context == context,
       context.generation == generation, let visible = explanationPresentation,
-      visible.generation == generation, scene == explanationCanonicalTip,
-      narratedPointing?.advance(to: revealedUTF16End, in: visible.document) == true
+      visible.generation == generation, scene == explanationCanonicalTip
     else { return }
+    if let landing = teachingLanding {
+      teachingLanding?.latestEnd = max(landing.latestEnd, revealedUTF16End)
+      return
+    }
+    guard narratedPointing?.advance(to: revealedUTF16End, in: visible.document) == true else {
+      return
+    }
     beginExplanationFocus(context: context)
   }
 

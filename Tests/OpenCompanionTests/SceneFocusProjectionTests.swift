@@ -236,6 +236,51 @@ import Testing
     #expect(fixture.view.sceneFocusRayTests == rays)
   }
 
+  @Test func streamedMeshRechecksAnEarlyMissOnceWithinTheSharedRayBudget() async throws {
+    var document = try bodyDocument().validated()
+    let fixture = try Mounted(document)
+    defer { fixture.close() }
+    try await waitForNativeWork { !fixture.view.needsDisplayClock }
+    let stage = try #require(fixture.view.spatialStage)
+    // Simulate an early native miss without mutating the retained document,
+    // camera or target between attempts. Removing this test-only blocker does
+    // not change the resolver's cache key or send a window visibility event.
+    let blocker = SCNNode(geometry: SCNBox(width: 10, height: 10, length: 0.1, chamferRadius: 0))
+    blocker.position = SCNVector3(0, 0, 2)
+    stage.scene?.rootNode.addChildNode(blocker)
+    document.nodes.append(.init(
+      id: "next", kind: .mesh, fill: "#44BB88",
+      spatial3D: .init(
+        transform: .init(position: .init(x: 2, y: 0, z: 0)), geometry: .sphere(radius: 0.4))))
+    document.nodes.append(.init(
+      id: "label", kind: .text, text: "Next",
+      spatial3D: .init(labelAnchor: .init(targetID: "next"))))
+    document.revision += 1
+    fixture.view.render(try document.validated(), time: 0, selectedID: nil, presentationGeneration: 7)
+    let camera = try #require(stage.pointOfView)
+    camera.position = SCNVector3(1, 0, 8)
+    camera.look(at: SCNVector3(1, 0, 0))
+    SCNTransaction.flush()
+    fixture.view.updateCameraProjection()
+    #expect(fixture.view.focusPoint(for: "next") == nil)
+    let before = fixture.view.sceneFocusRayTests
+    #expect(before > 0 && before <= 33)
+    blocker.removeFromParentNode()
+    SCNTransaction.flush()
+    fixture.view.updateCameraProjection()
+    #expect(fixture.view.currentSceneFocusProjection == nil)
+    #expect(fixture.view.sceneFocusRayTests == before)
+    try await waitForNativeWork { fixture.view.currentSceneFocusProjection?.targetID == "next" }
+    let projection = try #require(fixture.view.currentSceneFocusProjection)
+    try assertSurface(projection, in: fixture)
+    #expect(fixture.view.projectedLabelAttachments["label"]?.isResolved == true)
+    let after = fixture.view.sceneFocusRayTests
+    let labelRays = fixture.view.labelAttachmentDiagnostics.rayTestsThisLayout
+    #expect(after > before && after - before <= 33 && after - before + labelRays <= 512)
+    try await Task.sleep(for: .milliseconds(420))
+    #expect(fixture.view.sceneFocusRayTests == after)
+  }
+
   @Test func reconciliationReoffersIdenticalRestoredNativePointWithoutNewRays() async throws {
     let fixture = try Mounted(try bodyDocument(withLabel: true).validated())
     defer { fixture.close() }
@@ -263,6 +308,27 @@ import Testing
     let count = changes.count
     fixture.view.requestSceneFocusReconciliation()
     #expect(changes.count == count && fixture.view.currentSceneFocusProjection == nil)
+  }
+
+  @Test func transientPublicationLossReoffersSameCachedPointOnlyOnce() async throws {
+    let fixture = try FocusHost()
+    defer { fixture.close() }
+    try await waitForNativeWork(diagnostics: { fixture.diagnostics }) {
+      fixture.cursor.sceneNodeVisitAuthority == fixture.authority && !fixture.canvas.needsDisplayClock
+    }
+    let original = try #require(fixture.canvas.currentSceneFocusProjection)
+    let rays = fixture.canvas.sceneFocusRayTests
+    fixture.driver.points.removeAll()
+    // Presentation opacity can flicker between the canvas cache update and
+    // the overlay's final read. Repeated losses must revoke synchronously.
+    for _ in 0..<8 { fixture.canvas.onSceneFocusProjectionChanged?(nil) }
+    #expect(fixture.cursor.sceneNodeVisitAuthority == nil)
+    try await waitForNativeWork(diagnostics: { fixture.diagnostics }) {
+      fixture.cursor.sceneNodeVisitAuthority == fixture.authority && !fixture.canvas.needsDisplayClock
+    }
+    #expect(fixture.driver.points.count == 1)
+    #expect(fixture.driver.points.first?.1 == original.globalPoint)
+    #expect(fixture.canvas.sceneFocusRayTests == rays)
   }
 
   @Test func hostCancellationCoalescesAndRecoversTheSameOwnedNativeProjection() async throws {

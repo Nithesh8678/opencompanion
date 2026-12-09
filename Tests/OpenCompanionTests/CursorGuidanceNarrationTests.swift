@@ -118,6 +118,48 @@ import Testing
     #expect(cursor.sceneNodeVisitAuthority == nil && cursor.snapshot.following)
   }
 
+  @Test func streamingGapKeepsOnlyThePaintedPositionUntilPointerMoves() async throws {
+    let model = AppModel(acceptanceMode: true, guidanceForegroundPID: { 42 })
+    let display = CGRect(x: 0, y: 0, width: 1_200, height: 800)
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), fixture: (display, 42))
+    defer {
+      cursor.shutdown()
+      model.stop()
+    }
+    let document = SceneDocument(id: "lesson", nodes: [
+      SceneNode(id: "part", kind: .rectangle, width: 80, height: 40, fill: "#55BBEE")
+    ])
+    model.scene = document
+    model.busy = true
+    let context = VoiceNarrationContext(generation: model.taskGeneration, narrationID: UUID())
+    let authority = try SceneFocusAuthority.make(
+      presentationLease: UUID(), generation: context.generation, beatID: context.narrationID,
+      document: document, focusID: "part")
+    cursor.sceneNodeVisitBounds = { _ in display }
+    cursor.pointerMoved(to: CGPoint(x: 920, y: 450))
+    cursor.beginResponse(generation: context.generation)
+    let started = cursor.beginNarration(text: "A component.", context: context, nativeSpeech: true)
+    let accepted = cursor.visitSceneNode(authority: authority, point: CGPoint(x: 210, y: 240))
+    #expect(started && accepted)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while abs(cursor.snapshot.bodyCenter.x - 210) > 20 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(abs(cursor.snapshot.bodyCenter.x - 210) < 20)
+    cursor.finishNarration(context: context)
+    #expect(cursor.sceneNodeVisitAuthority == nil)
+    let held = cursor.snapshot.bodyCenter
+    try await Task.sleep(for: .milliseconds(500))
+    #expect(abs(cursor.snapshot.bodyCenter.x - held.x) < 1)
+    cursor.pointerMoved(to: CGPoint(x: 970, y: 450))
+    let resumed = ContinuousClock.now + .seconds(2)
+    while cursor.snapshot.bodyCenter.x < 850 && ContinuousClock.now < resumed {
+      try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(cursor.snapshot.bodyCenter.x > 850)
+  }
+
   @Test func contactRingTracksTheRotatedTipAndClearsOnCancellation() throws {
     let view = CursorCompanionView(frame: CGRect(x: 0, y: 0, width: 120, height: 100))
     view.update(

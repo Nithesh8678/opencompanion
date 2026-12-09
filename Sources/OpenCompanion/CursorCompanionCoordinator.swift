@@ -96,10 +96,17 @@ struct CursorCompanionSnapshot: Codable {
   private var highestAcceptedPreviewID: Int?
   private var guidance: Guidance?
   private var sceneVisit: SceneCursorVisit?
-  // A completed beat releases every scene lease immediately. Briefly keep
-  // only the painted position while the next part is submitted. Otherwise
-  // the follower races back to the mouse between consecutive teaching beats.
-  private var resumeAfterBeat: TimeInterval = 0
+  // A completed beat releases every scene lease immediately. Keep only the
+  // painted position while waiting for streamed geometry. A real mouse move,
+  // turn completion or cancellation always releases the stationary pose.
+  private var resumeAfterBeat: TimeInterval = 0 {
+    didSet { if resumeAfterBeat == 0 { awaitingTeachingStep = false } }
+  }
+  private var awaitingTeachingStep = false
+  private var holdingBetweenSteps: Bool {
+    awaitingTeachingStep && !reduceMotion && generation == model?.taskGeneration
+      && (model?.busy == true || model?.presentingExplanation == true)
+  }
   private struct Handoff {
     let context: VoiceNarrationContext
     let focusID: String
@@ -538,6 +545,7 @@ struct CursorCompanionSnapshot: Codable {
     let replaced = sceneVisit?.authority
     resumeAfterBeat = 0
     sceneVisit = next
+    if !reduceMotion { model?.protectTeachingLanding(authority, until: next.firstLandingDeadline) }
     if let replaced { reportSceneNodeVisitEnded(replaced, reason: .replacedByNewVisit) }
     guard sceneVisit?.authority == authority else { return false }
     cancelDismissal()
@@ -647,6 +655,7 @@ struct CursorCompanionSnapshot: Codable {
       resumeAfterBeat = handoff.began + 0.12
     } else if !reduceMotion && (reason == .nativeNarrationFinished || reason == .localCaptionCompleted) {
       resumeAfterBeat = ProcessInfo.processInfo.systemUptime + 0.32
+      awaitingTeachingStep = true
     }
     reportSceneNodeVisitEnded(previous.authority, reason: reason)
   }
@@ -904,7 +913,10 @@ struct CursorCompanionSnapshot: Codable {
     validateGuidanceExplanation()
     validateGuidanceFlight(at: now)
     validateSceneNodeVisit()
-    if guidance == nil && sceneVisit == nil && (reduceMotion || now >= resumeAfterBeat) {
+    if guidance == nil && sceneVisit == nil && !holdingBetweenSteps
+      && (reduceMotion || now >= resumeAfterBeat)
+    {
+      resumeAfterBeat = 0
       let target = followTarget
       if reduceMotion {
         x = NotchSpring(target.x, frequency: 38)
@@ -942,7 +954,8 @@ struct CursorCompanionSnapshot: Codable {
     finishIfReady()
     renderNow(headingElapsed: min(elapsed, 0.1))
     completeLocalNarrationAfterSubmission(at: ProcessInfo.processInfo.systemUptime)
-    if guidance == nil && sceneVisit == nil && x.isSettled && y.isSettled && heading.isSettled
+    if guidance == nil && sceneVisit == nil && (holdingBetweenSteps || (x.isSettled && y.isSettled))
+      && heading.isSettled
       && !(narration?.hasRevealableText ?? reveal.hasRevealableText)
       && narration?.needsLocalCompletionTick != true
     {

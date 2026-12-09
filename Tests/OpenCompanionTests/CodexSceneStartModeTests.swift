@@ -12,8 +12,8 @@ struct CodexSceneStartModeTests {
     // Guidance includes
     // bounded workflow assessments and visible checkbox hit-area grounding. Notebook
     // snapshots intentionally include the richer native geometry vocabulary and
-    // spoken label cues and shared organic-form/process guidance. New NDJSON lessons also use the compact
-    // first-mesh contract; retained edits and implicit intro-first stay distinct.
+    // spoken label cues, sweep geometry and physical 2D accessibility labels.
+    // IllustrationCompilerTests separately covers the production compact format.
     let cases: [(ResponsePolicy, String)] = [
       (
         .init(route: .conversation, includesExistingNotebook: false),
@@ -25,11 +25,11 @@ struct CodexSceneStartModeTests {
       ),
       (
         .init(route: .notebook, includesExistingNotebook: false),
-        "04be7691d927e680b128a31ab0ae7805378ee25d32f4fafd29f238de413a684f"
+        "daf3a4a05d692f60c418f31962a3730396dfbdbe8aa1b6c7ba981187d19d3cbf"
       ),
       (
         .init(route: .notebook, includesExistingNotebook: true),
-        "93b0ab213e0e9c76033684090f6b2b5f549c2911346dab40f6076798eb2d5cfb"
+        "3368bfbb0de8627ba7704af50707b9bfc58b5035f4f56e79d438ed3b3f7984a4"
       ),
     ]
     for (policy, expected) in cases {

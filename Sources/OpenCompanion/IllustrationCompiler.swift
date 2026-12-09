@@ -12,6 +12,8 @@ struct IllustrationPart: Decodable, Sendable {
   let label: String?
   let mirrorX: Double?
   let opacity: Double?
+  let radial, spin: [Double]?
+  let border: String?
 }
 
 enum IllustrationCompiler {
@@ -38,6 +40,7 @@ enum IllustrationCompiler {
             .init(rotationDegrees: V(x: -14.73, y: 28.81, z: 0))))
     ]
     var named: [String] = []
+    var animations = unit.animations ?? []
     for part in parts {
       let origin = try vector(part.at ?? [0, 0, 0])
       let turn = try vector(part.turn ?? [0, 0, 0])
@@ -46,19 +49,55 @@ enum IllustrationCompiler {
       guard copies.count <= 24, part.id.utf8.count <= 80, part.color.utf8.count <= 9,
         (part.points?.count ?? 0) <= 32
       else { throw invalid }
-      for (index, position) in ([origin] + (try copies.map(vector))).enumerated() {
+      let placements = try placements(origin: origin, copies: copies, radial: part.radial)
+      var pivot = V.zero
+      var parent = root
+      if let spin = part.spin {
+        guard spin.count == 3, abs(spin[2]) <= 120 else { throw invalid }
+        pivot = V(x: spin[0], y: spin[1], z: 0)
+        parent = part.id + "-pivot"
+        nodes.append(
+          SceneNode(
+            id: parent, kind: .group, parentID: root,
+            spatial3D: .init(transform: .init(position: pivot))))
+        animations.append(
+          SceneAnimation(id: part.id + "-spin", targetID: parent, speed: spin[2], axis3D: .z))
+      }
+      for (index, placement) in placements.enumerated() {
+        let position = placement.position
         for mirrored in (part.mirrorX == nil ? [false] : [false, true]) {
           let id = part.id + (index == 0 ? "" : "-copy\(index)") + (mirrored ? "-mirror" : "")
           let sign = mirrored ? -1.0 : 1.0
           let x = mirrored ? 2 * (part.mirrorX ?? 0) - position.x : position.x
           let transform = Transform3D(
-            position: V(x: x, y: position.y, z: position.z),
-            rotationDegrees: V(x: turn.x, y: turn.y * sign, z: turn.z * sign), scale: scale)
+            position: V(x: x - pivot.x, y: position.y - pivot.y, z: position.z),
+            rotationDegrees: V(x: turn.x, y: turn.y * sign, z: (turn.z + placement.angle) * sign),
+            scale: scale)
           let geometry = try geometry(part, reflection: sign)
           nodes.append(
             SceneNode(
               id: id, kind: .mesh, fill: part.color, opacity: part.opacity ?? 1,
-              parentID: root, spatial3D: .init(transform: transform, geometry: geometry)))
+              parentID: parent, spatial3D: .init(transform: transform, geometry: geometry)))
+          if let border = part.border {
+            guard border.utf8.count <= 9, part.shape == "outline",
+              case .extrusion(let path, let depth, let rounding) = geometry
+            else { throw invalid }
+            // Expand around the contour itself, including off-centre profiles.
+            // The backing sits behind the coloured face, leaving it available for hit testing.
+            let cx = path.map(\.x).reduce(0, +) / Double(path.count)
+            let cy = path.map(\.y).reduce(0, +) / Double(path.count)
+            let rim = path.map { Point2D(x: cx + ($0.x - cx) * 1.11, y: cy + ($0.y - cy) * 1.11) }
+            var backing = transform
+            backing.position = transform.matrix.applying(to: V(x: 0, y: 0, z: -depth * 0.22))
+            nodes.append(
+              SceneNode(
+                id: id + "-border", kind: .mesh, fill: border, opacity: part.opacity ?? 1,
+                parentID: parent,
+                spatial3D: .init(
+                  transform: backing,
+                  geometry:
+                    .extrusion(profile: rim, depth: depth * 0.96, cornerRounding: rounding))))
+          }
           guard nodes.count <= 128 else { throw invalid }
         }
       }
@@ -78,9 +117,30 @@ enum IllustrationCompiler {
     guard Set(nodes.map(\.id)).count == nodes.count else { throw invalid }
     var result = unit
     result.parts = nil
+    if !animations.isEmpty { result.animations = animations }
     result.nodes = nodes
     if result.focusID == nil && named.count == 1 { result.focusID = named.first }
     return result
+  }
+
+  /// Repeat a feature around any pivot in the illustration plane. Rotate the
+  /// feature as well as its position, preserving the alignment of radial parts.
+  private static func placements(origin: V, copies: [[Double]], radial: [Double]?) throws
+    -> [(position: V, angle: Double)]
+  {
+    guard let radial else { return ([origin] + (try copies.map(vector))).map { ($0, 0) } }
+    guard copies.isEmpty, radial.count == 3, let count = Int(exactly: radial[2]),
+      (2...32).contains(count)
+    else { throw invalid }
+    let dx = origin.x - radial[0]
+    let dy = origin.y - radial[1]
+    return (0..<count).map { index in
+      let degrees = 360 * Double(index) / Double(count)
+      let t = degrees * .pi / 180
+      let x = radial[0] + dx * cos(t) - dy * sin(t)
+      let y = radial[1] + dx * sin(t) + dy * cos(t)
+      return (V(x: x, y: y, z: origin.z), degrees)
+    }
   }
 
   private static func geometry(_ p: IllustrationPart, reflection sign: Double) throws -> Geometry3D
@@ -92,6 +152,13 @@ enum IllustrationCompiler {
       return rows
     }
     switch (p.shape, d.count) {
+    case ("dot", 1):
+      guard d[0] >= 0.004 else { throw invalid }
+      let circle = (0..<16).map { index -> Point2D in
+        let angle = Double(index) * .pi / 8
+        return Point2D(x: d[0] * cos(angle), y: d[0] * sin(angle))
+      }
+      return .extrusion(profile: circle, depth: max(0.003, d[0] * 0.08))
     case ("sphere", 1): return .sphere(radius: d[0])
     case ("box", 3), ("box", 4):
       return .box(width: d[0], height: d[1], depth: d[2], chamferRadius: d.count == 4 ? d[3] : 0)
@@ -143,19 +210,23 @@ enum IllustrationCompiler {
 extension IllustrationCompiler {
   static let instructions = """
     Design a new interactive illustration from the actual question and relevant conversation. All artwork, part names, placement and spoken teaching are yours to generate. The host builds native rotatable solid meshes and projects a teaching cursor. Never ask for a viewer, return code, use tools or request external assets.
-    Output only valid NDJSON, one complete scene per line. Start drawing immediately. The first line shows a small recognizable feature with a label and a short explanation. Continue building the SAME picture in 3–7 narrated steps, adding only new parts with unique short IDs. Previous parts remain visible. Finish the whole subject in this response. No introduction, markdown, closing summary or repeated scene. Use the user's language.
+    Output only valid NDJSON, one complete scene per line. Start drawing immediately. Send the first line quickly with just one or two small parts, a label and an explanation. Add fine details on later lines. Continue building the SAME picture in 3–7 narrated steps, adding only new parts with unique short IDs. Previous parts remain visible. Finish the whole subject in this response. No introduction, markdown, closing summary or repeated scene. Use the user's language.
     Wire example for syntax only:
     {"type":"scene","title":"Short title","parts":[{"id":"rim","shape":"ring","size":[0.7,0.08],"turn":[90,0,0],"color":"#F8B755","label":"Rim"}],"focusID":"rim","narration":"The rim supports the outer edge."}
     Each part needs id, shape, color (#RRGGBB). Optional at:[x,y,z] center, turn:[x,y,z] degrees around local axes, scale:[sx,sy,sz] positive factors, opacity:0.1–1. Default origin, zero rotation, unit scale. Facing viewer, X right, Y up, Z toward viewer. Plan the whole picture in roughly x=-3..3 y=-2..2. Keep a coherent scale. Allow depth and a slight tilt for solids. Keep joins connected. Use small positive Z separation for inlaid details. No base, frame, title text or background.
     Shapes with size arrays:
     sphere [radius] (use scale for ellipsoids), box [width,height,depth,optional bevel], cylinder [radius,height], cone [topRadius,bottomRadius,height], capsule [radius,totalHeight>=diameter], ring [majorRadius,wireRadius], tube [innerRadius,outerRadius,height,optional startDegrees,sweepDegrees]. Axes are +Y. A ring faces the viewer with turn [90,0,0].
     Rich shapes use local points arrays, then at/turn/scale apply:
-    outline size [depth,rounding from 0 to 0.25] points [[x,y],...] simple polygon of 3–24 vertices around a distinctive silhouette. Closes automatically. No crossings or repeated first point. Layer inset contrasting outlines to show surface detail.
+    outline size [depth,rounding from 0 to 0.25] points [[x,y],...] simple polygon of 3–24 vertices around a distinctive silhouette. Closes automatically. No crossings or repeated first point. Use border:"#352B45" or another contrasting hex color for a raised perimeter. Layer smaller inset outlines, veins and markings to show surface detail. Use 8–16 contour points for organic forms.
     lathe points [[radius,y],...] turned contour around Y, ordered bottom to top, no size.
     sweep points [[x,y,z,radius],...] smooth tapered strand along 2–12 distinct knots, positive radii, no size. Use for branching, flexible or bent parts.
+    dot size [radius] thin XY disc for small surface spots, highlights, studs or markings. Put just in front of the surface and repeat with copies.
     arrow size [shaftHalfWidth] points [[startX,startY],[endX,endY]] draws a directional solid arrow.
-    To repeat an identical feature cheaply add copies:[[x,y,z],...] for additional absolute positions. For symmetric detail mirrorX:number duplicates across that vertical plane including the outline and tilt. Use these for repetition and paired anatomy. Keep under 55 total meshes including copies and under 12 labels.
-    Teach like a person pointing. On each line set focusID to a visible physical part id, and give that part a short unique label using its label field. Optional offset:[dx,dy] places the label in screen points, Y down. Begin narration with the exact label and explain a consequence or relationship in one or two natural sentences. Name other visible labels in sequence to move the pointer. No references to unseen parts or cursor mechanics.
+    To repeat an identical feature cheaply add copies:[[x,y,z],...] for additional absolute positions. For symmetric detail mirrorX:number duplicates across that vertical plane including the outline and tilt. For circular repetition use radial:[centerX,centerY,count] instead of copies. This rotates at and turn around Z for an evenly spaced full circle including the original. Use for spokes, teeth, petals or divisions. Align mating parts and phase offsets. Use repetitions for detail. Keep under 80 meshes including copies, under 30 spheres, and under 12 labels.
+    When continuous rotation explains a real relationship, add spin:[pivotX,pivotY,signedDegreesPerSecond] to EACH moving part. It rotates that part and all copies together around Z. Use the same pivot and speed for all parts rigidly attached together. Positive is counterclockwise, negative clockwise. Use gentle rates of 10–30, respect ratios, keep fixed supports still and label a central visible part. Otherwise omit spin.
+    For living subjects, make the anatomy identifiable at each age. Include a distinct head, body divisions, attached limbs or other characteristic appendages wherever present. A single tube or ball with spots cannot stand in for an animal. Give broad surfaces their characteristic internal branching, panel pattern or texture. For machines show interfaces and material changes. For physical phenomena show the actual paths and boundaries, with arrows indicating cause and effect. Label subjects instead of generic transition arrows.
+    Aim for a finished scientific illustration. After blocking each form, add at least two kinds of distinctive surface or structural detail to each major subject. Use contrasting borders on organic outlines, inset panels, fine branched sweep lines, alternating bands, glints and clusters of dots where they actually occur. Draw attachment points, supports and characteristic small features. Spend detail on the subject. Keep arrows slender and secondary. Check the completed picture against the actual requested relationships before ending.
+    Teach like a person pointing. On each line set focusID to a visible physical part id, and give that part a short unique label using its label field. Optional offset:[dx,dy] places the label in screen points, Y down. Use the exact label naturally near the start and spend a full clause explaining its form and role before naming another part. Speak conversationally, with normal articles and capitalization. Name other visible labels in sequence to move the pointer. No references to unseen parts or cursor mechanics.
     Design for recognition even with labels hidden. For organic forms use contoured silhouettes, segmentation, characteristic appendages and patterned markings. For mechanisms preserve joints, proportions and clearances, expose hidden parts and illustrate motion direction. For cycles or processes arrange distinct detailed stages in a balanced loop or grid, connect with arrows including the return for a cycle. Show every stage, with real differences in shape. Use a harmonious palette, strong contrast against charcoal, highlights and darker inset detail. Avoid generic blobs, disconnected primitives and large empty spaces. State important simplifications naturally.
     """
 }

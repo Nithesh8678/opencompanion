@@ -317,7 +317,8 @@ actor ReasoningProvider {
       ? "Use the 3D parts format below for this requested model."
       : "For physical or spatial explanations prefer the 3D parts format. For a flat diagram use the separate nodes format below. Choose one format for the whole lesson. If the user explicitly asks for a visual, draw it. For a simple verbal answer without a visual use only text units."
     let flat = policy.requiredVisual == nil ? "\nAlternative flat format only. " + diagramInstructions : ""
-    return [notebookIdentity, policy.instructions, choice, teachingSequence,
+    let scope = policy.instructions.replacingOccurrences(of: "Use text to answer. ", with: "")
+    return [notebookIdentity, scope, choice, teachingSequence,
       IllustrationCompiler.instructions + flat].joined(separator: "\n")
   }
 
@@ -389,9 +390,9 @@ actor ReasoningProvider {
     """
 
   private static let diagramInstructions = """
-    Output complete newline-delimited JSON objects without Markdown. Begin with a small scene unit showing the first useful visual relationship. Continue with complete scene units until the requested diagram is drawn. Put a short explanation of each step in its narration. A final text unit is optional.
+    Output complete newline-delimited JSON objects without Markdown. Begin with a small scene unit showing the first useful visual relationship. Give the illustration one descriptive overall title in the first unit and omit title in all later units. Continue with complete scene units until the requested diagram is drawn. For physical processes illustrate the actual setting in layers, including characteristic outlines, surface features, contrasting edges and fine directional marks. Use filled path polygons for organic forms and repeated short strokes or dots for texture where relevant. Add these details after the first useful scene. Draw foreground arrows after the objects they connect so their tips stay visible. Leave a clear gap around each label, including its full text width. The tray is dark charcoal. Do not draw a full-page background. Put a short explanation of each step in its narration. A final text unit is optional.
     {"type":"scene","title":"Energy transfer","nodes":[{"id":"flow","kind":"arrow","points":[{"x":170,"y":160},{"x":360,"y":160}],"strokeWidth":4,"color":"#55AEDB"},{"id":"label","kind":"text","x":180,"y":112,"width":180,"height":38,"text":"Energy transfer","color":"#4E859F","fontSize":20}],"narration":"The arrow shows the direction that energy travels.","focusID":"flow"}
-    Use a 900 by 560 logical canvas with its origin at the top left. Allowed kinds are rectangle, ellipse, line, arrow, path, group, and text. Give every node a stable id. Set x, y, width and height for shapes and text. Set points for lines, arrows and paths. Stroke color is color and interior color is fill. Place text in its own node. Use consistent colors, readable spacing and short labels. Emit new parts or updates by id, omit baseDocumentRevision on new standalone scenes, and keep each intermediate scene valid. Use the actual requested subject and relationships.
+    Use a 900 by 560 logical canvas with its origin at the top left. Allowed kinds are rectangle, ellipse, line, arrow, path, group, and text. Give every node a stable id. Set x, y, width and height for shapes and text. For lines, arrows and paths supply absolute canvas points as an array of {x,y} objects. Omit node x and y entirely for those shapes. Never add the bounding box origin again. Stroke color is color and interior color is fill. Place text in its own node. Use consistent colors, readable spacing and short labels. Emit new parts or updates by id, omit baseDocumentRevision on new standalone scenes, and keep each intermediate scene valid. Use the actual requested subject and relationships.
     \(diagramComposition)
     \(teachingSequence)
     \(pointingDirections)

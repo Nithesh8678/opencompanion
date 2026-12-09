@@ -38,6 +38,52 @@ struct IllustrationCompilerTests {
     #expect(try JSONDecoder().decode(SceneDocument.self, from: JSONEncoder().encode(next)) == next)
   }
 
+  @Test func radialInstancesAndRaisedBordersUseTheLocalPivot() throws {
+    let unit = try compile(
+      """
+      {"id":"blade","shape":"outline","color":"#80C4DA","at":[3,2,0],
+       "points":[[0,0],[0.5,0],[0.2,1]],"size":[0.12],"radial":[2,2,4],"border":"#324158"},
+      {"id":"pin","shape":"dot","size":[0.12],"at":[2,2,0.1],"color":"#FFCC77"}
+      """)
+    let doc = try ProviderSceneBoundary.applying(unit, to: SceneDocument(), baseRevision: 0)
+    let quarter = try #require(doc.nodes.first { $0.id == "blade-copy1" }?.spatial3D)
+    #expect(abs(quarter.transform.position.x - 2) < 0.0001)
+    #expect(abs(quarter.transform.position.y - 3) < 0.0001)
+    #expect(quarter.transform.rotationDegrees.z == 90)
+    #expect(doc.nodes.filter { $0.id.hasSuffix("-border") }.count == 4)
+    let backing = try #require(doc.nodes.first { $0.id == "blade-border" }?.spatial3D)
+    #expect(backing.transform.position.z < 0)
+  }
+
+  @Test func rotationKeepsCopiesRigidAndPreservesTheAuthoredPivot() throws {
+    let unit = try compile(
+      ##"{"id":"spoke","shape":"box","size":[0.2,0.4,0.1],"at":[3,1,0],"radial":[2,1,4],"spin":[2,1,30],"color":"#AACCFF"}"##
+    )
+    let doc = try ProviderSceneBoundary.applying(unit, to: SceneDocument(), baseRevision: 0)
+    let initial = try doc.spatialWorldPoses(at: 0)
+    let rotated = try doc.spatialWorldPoses(at: 3)
+    let next = try #require(initial.first { $0.node.id == "spoke-copy1" }).transform.applying(
+      to: .zero)
+    let moved = try #require(rotated.first { $0.node.id == "spoke" }).transform.applying(to: .zero)
+    #expect(zip(next.components, moved.components).allSatisfy { abs($0 - $1) < 0.0001 })
+  }
+
+  @Test func repeatedPathOriginDoesNotMoveAnAbsoluteDrawingOffCanvas() throws {
+    let ocean = SceneNode(
+      id: "water", kind: .path, x: 55, y: 380, fill: "#247DA8",
+      points: [.init(x: 55, y: 395), .init(x: 350, y: 384), .init(x: 350, y: 500)])
+    var local = ocean
+    local.id = "local"
+    local.points = [.init(x: 0, y: 0), .init(x: 10, y: 0), .init(x: 10, y: 10)]
+    let raw = ProviderUnit(type: "scene", nodes: [ocean, local])
+    let normalized = ProviderSceneBoundary.newIllustration(raw)
+    #expect(normalized.nodes?.first?.y == 0)
+    #expect(normalized.nodes?.first?.points == ocean.points)
+    #expect(normalized.nodes?.last == local)
+    let retained = try ProviderSceneBoundary.applying(raw, to: SceneDocument(), baseRevision: 0)
+    #expect(retained.nodes.first?.y == 380)
+  }
+
   @Test func invalidOrUnboundedRecipesCannotEnterTheDocument() {
     for payload in [
       ##"{"id":"x","shape":"arrow","color":"#123456","points":[[0,0],[0,0]],"size":[1]}"##,

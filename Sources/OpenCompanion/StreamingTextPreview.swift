@@ -106,7 +106,7 @@ struct ProviderTextStreamDecoder: Sendable {
       if allowSceneBraceRecovery,
         let recovered = try SceneJSONBraceRecovery.recover(Data(value.utf8))
       {
-        unit = recovered
+        unit = try IllustrationCompiler.expand(recovered)
         recoveredSceneBraceCount += 1
       } else {
         if let onRejectedLine, let diagnosticLine { await onRejectedLine(diagnosticLine) }

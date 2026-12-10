@@ -25,6 +25,7 @@ private actor PracticeDesktop: SpokenDesktop {
     events.append("draft " + recipient + " " + body)
     return VoiceSendReview(id: UUID(), pid: pid, recipient: recipient, body: body)
   }
+  func discardReview(_ id: UUID) {}
   func send(_ review: VoiceSendReview) -> String {
     events.append("send")
     return "sent"
@@ -115,6 +116,15 @@ struct VoiceActionSessionTests {
         approve && !changeFocus ? ["draft Studio hello", "send"] : ["draft Studio hello"]
       #expect(await f.desktop.events == expected)
     }
+  }
+
+  @Test func chainedNavigationPrecedesTheFinalSearch() async throws {
+    let f = PracticeHold()
+    f.session.begin()
+    f.session.finish(
+      "Open Copper Kite and select the Library tab then search for Rain", final: true)
+    try await f.wait { !f.replies.isEmpty }
+    #expect(await f.desktop.events == ["select Library", "search Rain"])
   }
 
   @Test func correctedCurrentAppCommandCancelsPendingLaunch() async throws {

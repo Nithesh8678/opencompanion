@@ -17,6 +17,7 @@ protocol SpokenDesktop: Actor {
   func play(pid: pid_t, query: String) async throws -> String
   func select(pid: pid_t, label: String) async throws -> String
   func draft(pid: pid_t, recipient: String, body: String) async throws -> VoiceSendReview
+  func discardReview(_ id: UUID) async
   func send(_ review: VoiceSendReview) async throws -> String
 }
 
@@ -91,7 +92,7 @@ final class VoiceActionSession {
   }
 
   private func perform(_ text: String, final: Bool) async throws -> String {
-    guard let intent = VoiceActionIntent.parse(text) else {
+    guard let plan = VoiceActionIntent.plan(text), let intent = plan.last else {
       return
         "I couldn’t match that action. Try open, type, search, play or message. Use Guide for other tasks."
     }
@@ -119,6 +120,15 @@ final class VoiceActionSession {
     guard pid == foreground(), pid != ProcessInfo.processInfo.processIdentifier else {
       return "Bring the intended app forward and try again."
     }
+    for step in plan.dropLast() {
+      guard case .select(let label) = step, foreground() == pid else {
+        return "The next tab could not be verified. I stopped."
+      }
+      try Task.checkCancellation()
+      _ = try await desktop.select(pid: pid, label: label)
+    }
+    try Task.checkCancellation()
+    guard foreground() == pid else { return "The active app changed. I stopped." }
     switch intent {
     case .open: return "Opened the app."
     case .type(let text): return try await desktop.type(pid: pid, text: text)
@@ -127,8 +137,10 @@ final class VoiceActionSession {
     case .play(let query): return try await desktop.play(pid: pid, query: query)
     case .message(let recipient, let body):
       let draft = try await desktop.draft(pid: pid, recipient: recipient, body: body)
+      defer { Task { [desktop] in await desktop.discardReview(draft.id) } }
       try Task.checkCancellation()
-      guard draft.pid == pid, draft.body == body else {
+      guard draft.pid == pid, draft.recipient == recipient, draft.body.utf8.elementsEqual(body.utf8)
+      else {
         return "Draft changed. Review it in the app."
       }
       let approved: Bool

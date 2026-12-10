@@ -1,0 +1,236 @@
+import AppKit
+import ApplicationServices
+
+/// This entry point runs before the ordinary delegate, preferences, stores or hotkeys.
+/// Only a child of this executable can become a target. Its button stores a string in memory.
+@MainActor
+enum VoiceNativeFixtureAcceptance {
+  static let flag = "--owned-voice-actions-acceptance"
+  private static let childFlag = "--practice-window"
+
+  static func run() async -> Never {
+    do {
+      if Array(CommandLine.arguments.dropFirst()) == [flag, childFlag] {
+        // The child exits on EOF even if the parent dies. Bound a stalled pipe as well.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 45) { exit(2) }
+        try await host()
+        exit(0)
+      }
+      guard Array(CommandLine.arguments.dropFirst()) == [flag], AXIsProcessTrusted() else {
+        throw VoiceDesktopFailure(
+          "Run the signed app with the acceptance flag and existing Accessibility access.")
+      }
+      try await exercise()
+      print("OWNED_VOICE_ACTIONS_PASSED")
+      exit(0)
+    } catch {
+      FileHandle.standardError.write(
+        Data("OWNED_VOICE_ACTIONS_FAILED: \(error.localizedDescription)\n".utf8))
+      exit(1)
+    }
+  }
+
+  // Only a one-byte assertion result crosses back to the parent. No UI values are logged.
+  private enum Check: UInt8 {
+    case front = 1, note, search, played, draft, change, clear, sent
+  }
+
+  private static func readByte(_ file: FileHandle) async throws -> UInt8? {
+    try await Task.detached { try file.read(upToCount: 1)?.first }.value
+  }
+
+  private static func host() async throws {
+    _ = NSApp.setActivationPolicy(.regular)
+    let fixture = VoicePracticeWindow()
+    defer { fixture.window.close() }
+    fixture.window.center()
+    fixture.window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !fixture.isFront && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(30))
+    }
+    while let byte = try await readByte(.standardInput), let check = Check(rawValue: byte) {
+      try fixture.checkFocus()
+      let ok: Bool
+      switch check {
+      case .front: ok = true
+      case .note: ok = fixture.editor.string == "Public test note"
+      case .search:
+        ok = fixture.search.stringValue == "Copper Skies"
+        if ok { fixture.showResult() }
+      case .played:
+        ok = fixture.playCount == 1 && fixture.play.title == "Pause Copper Skies"
+      case .draft:
+        ok =
+          fixture.message.stringValue == "Hello from the practice window"
+          && fixture.deliveries.isEmpty
+      case .change:
+        fixture.changeDraft("Changed after review")
+        ok = fixture.deliveries.isEmpty
+      case .clear:
+        ok = fixture.deliveries.isEmpty && fixture.message.stringValue == "Changed after review"
+        if ok { fixture.changeDraft("") }
+      case .sent:
+        let end = ContinuousClock.now + .seconds(1)
+        while fixture.deliveries.isEmpty && ContinuousClock.now < end {
+          try await Task.sleep(for: .milliseconds(15))
+        }
+        ok = fixture.deliveries == ["Hello from the practice window"]
+      }
+      try fixture.checkFocus()
+      try FileHandle.standardOutput.write(contentsOf: Data([ok ? 1 : 0]))
+    }
+  }
+
+  private static func exercise() async throws {
+    guard let executable = Bundle.main.executableURL else {
+      throw VoiceDesktopFailure("The signed fixture executable is missing.")
+    }
+    let child = Process()
+    child.executableURL = executable
+    child.arguments = [flag, childFlag]
+    let commands = Pipe()
+    let results = Pipe()
+    child.standardInput = commands
+    child.standardOutput = results
+    try child.run()
+    defer {
+      try? commands.fileHandleForWriting.close()
+      child.waitUntilExit()
+    }
+    let pid = child.processIdentifier
+    func check(_ assertion: Check) async throws {
+      guard child.isRunning else { throw VoiceDesktopFailure("The practice window exited.") }
+      try commands.fileHandleForWriting.write(contentsOf: Data([assertion.rawValue]))
+      guard try await readByte(results.fileHandleForReading) == 1, child.isRunning,
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+      else { throw VoiceDesktopFailure("Owned window check failed at \(assertion).") }
+    }
+    let executor = VoiceDesktopExecutor()
+    let track = "Copper Skies"
+    let recipient = "Practice Room"
+    let body = "Hello from the practice window"
+    func report(_ name: String, _ start: TimeInterval) {
+      print("\(name) \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms")
+    }
+    try await check(.front)
+    var start = ProcessInfo.processInfo.systemUptime
+    _ = try await executor.type(pid: pid, text: "Public test note")
+    try await check(.note)
+    report("Verified editor", start)
+    do {
+      _ = try await executor.type(pid: pid, text: "Must not replace the note")
+      throw FixtureFailure.unexpectedWrite
+    } catch is VoiceDesktopFailure {}
+    try await check(.note)
+    start = ProcessInfo.processInfo.systemUptime
+    _ = try await executor.search(pid: pid, query: track)
+    try await check(.search)
+    report("Verified search", start)
+    start = ProcessInfo.processInfo.systemUptime
+    _ = try await executor.play(pid: pid, query: track)
+    try await check(.played)
+    report("Verified synthetic Play to Pause", start)
+    _ = try await executor.play(pid: pid, query: track)
+    try await check(.played)
+
+    let stale = try await executor.draft(pid: pid, recipient: recipient, body: body)
+    try await check(.draft)
+    try await check(.change)
+    do {
+      _ = try await executor.send(stale)
+      throw FixtureFailure.changedDraft
+    } catch is VoiceDesktopFailure {}
+    try await check(.clear)
+    start = ProcessInfo.processInfo.systemUptime
+    let review = try await executor.draft(pid: pid, recipient: recipient, body: body)
+    guard review.pid == pid, review.recipient == recipient, review.body == body else {
+      throw VoiceDesktopFailure("The draft review did not match the owned fixture.")
+    }
+    try await check(.draft)
+    report("Verified draft review", start)
+    // Simulate approval only for the above synthetic draft in our own child.
+    start = ProcessInfo.processInfo.systemUptime
+    _ = try await executor.send(review)
+    try await check(.sent)
+    report("Verified in-memory button press", start)
+    do {
+      _ = try await executor.send(review)
+      throw FixtureFailure.replayedApproval
+    } catch is VoiceDesktopFailure {}
+    try await check(.sent)
+    print("Rejected occupied editor, changed draft and approval replay.")
+  }
+
+  private enum FixtureFailure: LocalizedError {
+    case unexpectedWrite, changedDraft, replayedApproval
+    var errorDescription: String? { "Expected refusal for \(self)." }
+  }
+}
+
+@MainActor
+private final class VoicePracticeWindow: NSObject {
+  let window = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 420, height: 260),
+    styleMask: [.titled], backing: .buffered, defer: false)
+  let editor = NSTextView(frame: NSRect(x: 24, y: 168, width: 372, height: 60))
+  let search = NSSearchField(frame: NSRect(x: 24, y: 122, width: 220, height: 26))
+  let play = NSButton(title: "Play Copper Skies", target: nil, action: nil)
+  let message = NSTextField(frame: NSRect(x: 24, y: 72, width: 270, height: 26))
+  private let send = NSButton(title: "Send", target: nil, action: nil)
+  private(set) var playCount = 0
+  private(set) var deliveries: [String] = []
+
+  override init() {
+    super.init()
+    window.title = "Practice Room"
+    window.isRestorable = false
+    window.isReleasedWhenClosed = false
+    editor.isRichText = false
+    editor.setAccessibilityLabel("Editor")
+    search.placeholderString = "Search"
+    search.setAccessibilityLabel("Search")
+    search.recentsAutosaveName = nil
+    message.placeholderString = "Message"
+    message.setAccessibilityLabel("Message")
+    play.frame = NSRect(x: 250, y: 120, width: 150, height: 30)
+    play.target = self
+    play.action = #selector(playLocally)
+    send.frame = NSRect(x: 302, y: 70, width: 94, height: 30)
+    send.target = self
+    send.action = #selector(recordLocally)
+    let caption = NSTextField(labelWithString: "Disposable test only. No network or delivery.")
+    caption.frame = NSRect(x: 24, y: 22, width: 372, height: 22)
+    for view: NSView in [editor, search, message, send, caption] {
+      window.contentView?.addSubview(view)
+    }
+  }
+
+  var isFront: Bool {
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+      && NSApp.keyWindow === window && window.isVisible
+  }
+
+  func checkFocus() throws {
+    guard isFront else {
+      throw VoiceDesktopFailure("The disposable practice window must stay frontmost.")
+    }
+  }
+
+  func showResult() { window.contentView?.addSubview(play) }
+
+  func changeDraft(_ text: String) {
+    window.endEditing(for: nil)
+    message.stringValue = text
+  }
+
+  @objc private func playLocally() {
+    playCount += 1
+    play.title = "Pause Copper Skies"
+  }
+
+  @objc private func recordLocally() {
+    deliveries.append(message.stringValue)
+  }
+}

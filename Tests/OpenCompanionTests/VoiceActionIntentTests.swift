@@ -5,6 +5,9 @@ import Testing
 struct VoiceActionIntentTests {
   @Test func appNamesAndCommandsAreIndependentOfInstalledProducts() {
     let examples: [(String, String, VoiceActionIntent)] = [
+      ("Open Music and play Rain", "Music", .play("Rain")),
+      ("Open Notes and write Hello!", "Notes", .type("Hello!")),
+      ("Open Chat and send hello to Alex", "Chat", .message(recipient: "Alex", body: "hello")),
       ("Open Spotify and then play Yellow by Coldplay", "Spotify", .play("Yellow by Coldplay")),
       ("Launch Moon Music, play the song called “Starlight”.", "Moon Music", .play("Starlight")),
       ("Could you please open the editor app and type Hello, team!", "editor", .type("Hello, team!")),
@@ -22,6 +25,7 @@ struct VoiceActionIntentTests {
       #expect(VoiceActionIntent.applicationName(utterance) == app)
       #expect(VoiceActionIntent.partialApplicationName(utterance) == app)
       #expect(VoiceActionIntent.parse(utterance) == action)
+      #expect(VoiceActionIntent.plan(utterance) == [action])
     }
   }
 
@@ -39,6 +43,44 @@ struct VoiceActionIntentTests {
       #expect(!VoiceActionIntent.hasExplicitOpen(utterance))
       #expect(VoiceActionIntent.applicationName(utterance) == nil)
       #expect(VoiceActionIntent.parse(utterance) == action)
+      #expect(VoiceActionIntent.plan(utterance) == [action])
+    }
+  }
+
+  @Test func explicitTabPrefixesCanPrecedeOneTerminalCommand() {
+    let utterance = "Open Sound Box and select the Library tab then search for Rain"
+    #expect(VoiceActionIntent.plan(utterance) == [.select("Library"), .search("Rain")])
+    #expect(VoiceActionIntent.parse(utterance) == nil)
+    #expect(VoiceActionIntent.applicationName(utterance) == "Sound Box")
+    #expect(VoiceActionIntent.partialApplicationName(utterance) == "Sound Box")
+    #expect(VoiceActionIntent.partialApplicationName(
+      "Open Sound Box and select the Library tab then") == "Sound Box")
+    #expect(VoiceActionIntent.plan(
+      "Go to the Library tab, then show the Albums tab and play Rain")
+      == [.select("Library"), .select("Albums"), .play("Rain")])
+    #expect(VoiceActionIntent.plan("Show tab People and then send hello to Alex")
+      == [.select("People"), .message(recipient: "Alex", body: "hello")])
+  }
+
+  @Test func quotedPayloadsAreNeverInterpretedAsNavigation() {
+    let words = "Select the Library tab then search for Rain"
+    #expect(VoiceActionIntent.plan("Open Notes and write “\(words)”") == [.type(words)])
+    #expect(VoiceActionIntent.plan("Message Alex saying “\(words)”")
+      == [.message(recipient: "Alex", body: words)])
+    #expect(VoiceActionIntent.plan("Select the Drafts tab then type “\(words)”")
+      == [.select("Drafts"), .type(words)])
+  }
+
+  @Test func rejectsUnsupportedOrIncompleteChainsAsAWhole() {
+    for utterance in [
+      "Select the Library tab then", "Select the Library tab then search for",
+      "Select the Library tab then open another app",
+      "Select the Library tab then delete a playlist",
+      "Select A tab then select B tab then select C tab then play Rain",
+      "Type hello then select the Library tab then search for Rain",
+      "Search for Rain then play Sunshine",
+    ] {
+      #expect(VoiceActionIntent.plan(utterance) == nil)
     }
   }
 

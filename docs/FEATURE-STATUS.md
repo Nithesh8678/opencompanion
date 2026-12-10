@@ -1,5 +1,7 @@
 # Feature and evidence status
 
+**10 December 2026 · [Voice actions](VOICE-ACTIONS.md).** Session-only Act mode can launch installed apps from partial speech and run bounded local actions after final recognition. Tests cover parsing, launch reuse, cancellation, control matching and message review. Third-party app compatibility, hardware speech latency and real delivery remain unverified.
+
 **10 December 2026 · Voice release and delayed navigation.** The notch Home control shows whether live guidance is armed. Settings → Cursor reports the last measured release-to-visible-mark time. In isolated dashboard development runs, the first actionable mark appeared 184–198 ms after simulated release, including a 130 ms recognition tail. A delayed editor with no change notification was confirmed in 770 ms from the click. These checks used supplied WebKit images and input events. Physical speech recognition, full-display capture and arbitrary tasks can take longer. See [reproduction steps](GUIDANCE-LATENCY.md#measuring-from-release).
 
 **10 December 2026 · Cross-page guidance.** In one isolated WebKit dashboard run with the signed-in model, three intermediate controls became actionable in 230, 272 and 496 ms. The cursor reached their edges in 337, 459 and 605 ms and continued drawing. The initial model mark took 4.2 seconds. The fixture supplied input and captures. Live app latency and prediction coverage vary. See [navigation checks](GUIDANCE-LATENCY.md#measure-navigation).

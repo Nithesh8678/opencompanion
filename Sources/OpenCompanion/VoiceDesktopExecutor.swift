@@ -171,6 +171,11 @@ private struct VoiceAXFrame {
   let window: AXUIElement
   var elements: [AXUIElement] = []
   var nodes: [VoiceControl] = []
+
+  func match(_ goal: VoiceControlGoal) throws -> (VoiceAXFrame, Int)? {
+    guard let i = try goal.target(in: nodes) else { return nil }
+    return (self, i)
+  }
 }
 
 private enum VoiceAX {
@@ -261,13 +266,18 @@ private enum VoiceAX {
       if enabled && ["AXRow", "AXListItem"].contains(role) {
         AXUIElementIsAttributeSettable(item, "AXSelected" as CFString, &selectable)
       }
+      var selected = values[7] as? Bool
+      if selected == nil && (role == "AXRadioButton" || role == "AXTab" || subrole == "AXTabButton")
+      {
+        selected = (attribute(item, "AXValue") as? NSNumber)?.intValue == 1
+      }
       let names = actions as? [String] ?? []
       let index = frame.nodes.count
       frame.nodes.append(
         VoiceControl(
           role: role, subrole: subrole, label: label, parent: parent,
           press: names.contains("AXPress"), confirm: names.contains("AXConfirm"),
-          selected: values[7] as? Bool == true, selectable: selectable.boolValue, enabled: enabled))
+          selected: selected == true, selectable: selectable.boolValue, enabled: enabled))
       frame.elements.append(item)
       var count: CFIndex = 0
       let status = AXUIElementGetAttributeValueCount(item, "AXChildren" as CFString, &count)
@@ -322,20 +332,24 @@ actor VoiceDesktopExecutor {
     }
   }
 
+  private func readyFrame(_ pid: pid_t) async throws -> VoiceAXFrame {
+    let launchDeadline = ContinuousClock.now + .milliseconds(1_500)
+    repeat {
+      do {
+        return try VoiceAX.scan(pid)
+      } catch is VoiceAX.WaitingForWindow where ContinuousClock.now < launchDeadline {
+        try await Task.sleep(for: .milliseconds(65))
+      }
+    } while true
+  }
+
   private func find(_ pid: pid_t, _ goal: VoiceControlGoal, wait: Int = 0) async throws
     -> (VoiceAXFrame, Int)?
   {
     let deadline = ContinuousClock.now + .milliseconds(wait)
-    let launchDeadline = ContinuousClock.now + .milliseconds(1_500)
     repeat {
-      let frame: VoiceAXFrame
-      do {
-        frame = try VoiceAX.scan(pid)
-      } catch is VoiceAX.WaitingForWindow where ContinuousClock.now < launchDeadline {
-        try await Task.sleep(for: .milliseconds(65))
-        continue
-      }
-      if let index = try goal.target(in: frame.nodes) { return (frame, index) }
+      let frame = try await readyFrame(pid)
+      if let match = try frame.match(goal) { return match }
       if ContinuousClock.now >= deadline { return nil }
       try await Task.sleep(for: .milliseconds(65))
     } while true
@@ -380,20 +394,22 @@ actor VoiceDesktopExecutor {
     try VoiceAX.check(pid, fresh)
   }
 
-  private func enterSearch(_ pid: pid_t, _ query: String) async throws {
+  private func enterSearch(_ pid: pid_t, _ query: String, initial: VoiceAXFrame) async throws {
+    var current = initial
     try validate(query)
     var field: (VoiceAXFrame, Int)?
     let ready = ContinuousClock.now + .milliseconds(1_500)
     repeat {
-      field = try await find(pid, .searchField)
+      field = try current.match(.searchField)
       if field != nil { break }
-      if let (frame, button) = try await find(pid, .searchButton) {
+      if let (frame, button) = try current.match(.searchButton) {
         try press(pid, frame, button)
         field = try await find(pid, .searchField, wait: 1_200)
         break
       }
       if ContinuousClock.now >= ready { break }
       try await Task.sleep(for: .milliseconds(80))
+      current = try await readyFrame(pid)
     } while true
     guard let (frame, index) = field else {
       throw VoiceDesktopFailure("Open a searchable view with one accessible search field.")
@@ -415,7 +431,8 @@ actor VoiceDesktopExecutor {
     try begin()
     defer { busy = false }
     pending = nil
-    try await enterSearch(pid, query)
+    try validate(query)
+    try await enterSearch(pid, query, initial: readyFrame(pid))
     return "I verified the search text. Check the app for results."
   }
 
@@ -428,12 +445,20 @@ actor VoiceDesktopExecutor {
       throw VoiceDesktopFailure("I couldn't identify a unique matching navigation tab.")
     }
     if !frame.nodes[i].selected { try press(pid, frame, i) }
-    let fresh = try VoiceAX.scan(pid)
-    if let j = try VoiceControlGoal.navigate(label).target(in: fresh.nodes), fresh.nodes[j].selected
-    {
-      return "The requested tab is selected."
-    }
-    return "I requested the tab. Check the app to confirm it opened."
+    let deadline = ContinuousClock.now + .milliseconds(900)
+    repeat {
+      let fresh = try VoiceAX.scan(pid)
+      guard CFEqual(frame.window, fresh.window) else { break }
+      if let j = try VoiceControlGoal.navigate(label).target(in: fresh.nodes),
+        fresh.nodes[j].selected
+      {
+        return "The requested tab is selected."
+      }
+      if ContinuousClock.now >= deadline { break }
+      try await Task.sleep(for: .milliseconds(65))
+    } while true
+    throw VoiceDesktopFailure(
+      "I couldn't verify the selected tab. I stopped before the next action.")
   }
 
   func type(pid: pid_t, text: String) async throws -> String {
@@ -441,8 +466,9 @@ actor VoiceDesktopExecutor {
     defer { busy = false }
     pending = nil
     try validate(text, limit: 4_000)
-    var editor = try await find(pid, .editor)
-    if editor == nil, let (frame, button) = try await find(pid, .newDocument),
+    let initial = try await readyFrame(pid)
+    var editor = try initial.match(.editor)
+    if editor == nil, let (frame, button) = try initial.match(.newDocument),
       !frame.nodes.contains(where: { $0.role == "AXTextArea" })
     {
       try press(pid, frame, button)
@@ -462,10 +488,11 @@ actor VoiceDesktopExecutor {
     try validate(query)
     let play = VoiceControlGoal.media(query, playing: false)
     let pause = VoiceControlGoal.media(query, playing: true)
-    if try await find(pid, pause) != nil { return "The requested item already shows Pause." }
-    var match = try await find(pid, play)
+    let initial = try await readyFrame(pid)
+    if try initial.match(pause) != nil { return "The requested item already shows Pause." }
+    var match = try initial.match(play)
     if match == nil {
-      try await enterSearch(pid, query)
+      try await enterSearch(pid, query, initial: initial)
       match = try await find(pid, play, wait: 2_500)
     }
     guard let (frame, i) = match else {
@@ -486,12 +513,13 @@ actor VoiceDesktopExecutor {
     try validate(recipient)
     try validate(body, limit: 1_024)
     let composer = VoiceControlGoal.composer(recipient)
-    var field = try await find(pid, composer)
+    let initial = try await readyFrame(pid)
+    var field = try initial.match(composer)
     if field == nil {
       let contact = VoiceControlGoal.contact(recipient)
-      var match = try await find(pid, contact)
+      var match = try initial.match(contact)
       if match == nil {
-        try await enterSearch(pid, recipient)
+        try await enterSearch(pid, recipient, initial: initial)
         match = try await find(pid, contact, wait: 2_000)
       }
       guard let (frame, i) = match else {
@@ -526,12 +554,12 @@ actor VoiceDesktopExecutor {
     let id = review.id
     Task { [weak self] in
       try? await Task.sleep(for: .seconds(60))
-      await self?.expire(id)
+      await self?.discardReview(id)
     }
     return review
   }
 
-  private func expire(_ id: UUID) {
+  func discardReview(_ id: UUID) {
     if pending?.review.id == id { pending = nil }
   }
 

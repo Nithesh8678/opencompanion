@@ -7,6 +7,11 @@ import SwiftUI
 @main enum OpenCompanionApplication {
   @MainActor static func main() {
     let application = NSApplication.shared
+    if CommandLine.arguments.dropFirst().first == VoiceNativeFixtureAcceptance.flag {
+      Task { @MainActor in await VoiceNativeFixtureAcceptance.run() }
+      application.run()
+      return
+    }
     let delegate = AppDelegate()
     application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }

@@ -10,6 +10,8 @@ An independent, open-source **notch companion for macOS**. Idle blends into the 
 
 ## Try it
 
+For hands-free app control, choose **Act** in notch Home and hold **Control + Option**. An app can open while you speak. Messages pause for review. See [supported voice actions and limits](docs/VOICE-ACTIONS.md).
+
 Apple Silicon; macOS14.2+; Xcode with Swift6. Current local verification uses macOS26.6.2. Older OS releases and Intel have not been exercised.
 
 ```sh

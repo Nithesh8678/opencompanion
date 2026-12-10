@@ -80,6 +80,7 @@ final class VoiceAppLauncher {
   private let catalog: @Sendable () async -> [URL]
   private let launch: @MainActor (URL) async throws -> pid_t
   private let foreground: @MainActor (URL, pid_t) -> Bool
+  private let websites: WebsiteLauncher
   private let stability: Duration
   private var candidate: String?
   private var pending: Task<Void, Never>?
@@ -94,8 +95,10 @@ final class VoiceAppLauncher {
     stability: Duration = .milliseconds(230),
     catalog: @escaping @Sendable () async -> [URL] = VoiceAppLauncher.installed,
     launch: (@MainActor (URL) async throws -> pid_t)? = nil,
-    foreground: (@MainActor (URL, pid_t) -> Bool)? = nil
+    foreground: (@MainActor (URL, pid_t) -> Bool)? = nil,
+    websites: WebsiteLauncher? = nil
   ) {
+    self.websites = websites ?? WebsiteLauncher()
     self.stability = stability
     self.catalog = catalog
     self.launch = launch ?? { try await Self.activate($0) }
@@ -160,6 +163,20 @@ final class VoiceAppLauncher {
     let apps = await catalog()
     try Task.checkCancellation()
     return try Self.match(name, apps: apps, partial: false)
+  }
+
+  /// A web fallback is only available after a final request. A missing
+  /// installation and an ambiguous installation are deliberately distinct.
+  func openWebsite(_ destination: WebDestination) async throws -> pid_t {
+    guard launchedURL == nil else { throw VoiceLaunchError.changed }
+    guard try await installedApplication(named: destination.name) == nil else {
+      throw WebsiteFailure.installed
+    }
+    return try await websites.open(destination)
+  }
+
+  func waitForWebsite(_ destination: WebDestination, pid: pid_t) async throws {
+    try await websites.wait(destination, pid: pid)
   }
 
   func open(_ url: URL) async throws -> pid_t {

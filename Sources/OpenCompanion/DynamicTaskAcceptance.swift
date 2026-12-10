@@ -48,7 +48,11 @@ enum DynamicTaskAcceptance {
         let start = ProcessInfo.processInfo.systemUptime
         try await planner.prepare()
         report("Provider preparation", since: start)
-        try await exercise(planner)
+        if let name = environment["OPENCOMPANION_PRACTICE_WEBSITE"] {
+          try await exerciseWebsite(planner, name: name)
+        } else {
+          try await exercise(planner)
+        }
       } catch {
         await planner.close()
         throw error
@@ -61,6 +65,38 @@ enum DynamicTaskAcceptance {
         Data("OWNED_DYNAMIC_TASK_FAILED: \(error.localizedDescription)\n".utf8))
       exit(1)
     }
+  }
+
+  /// Exercise real intent inference with an empty catalog. Never open a browser,
+  /// inspect another app, or let a website-only request fall through to a screenshot.
+  private static func exerciseWebsite(_ planner: DynamicPlanner, name: String) async throws {
+    let goal = "Open " + name
+    let start = ProcessInfo.processInfo.systemUptime
+    let decision = try await planner.decide(
+      task: goal, app: "", history: [], screen: nil, controls: "")
+    guard case .open(_, let homepage) = decision else { throw DynamicPlanner.invalid }
+    let destination = try WebDestination(name: name, homepage: homepage, goal: goal)
+    guard !destination.requiresReview else { throw WebsiteFailure.invalid }
+    let browserPID: pid_t = 1_500_000
+    var opened: [URL] = []
+    let browser = WebsiteLauncher(
+      browser: { URL(fileURLWithPath: "/Practice Browser.app") },
+      front: { _ in browserPID }, document: { _ in nil },
+      dispatch: { url, _ in
+        opened.append(url)
+        return browserPID
+      })
+    let runner = DynamicTaskRunner(
+      planner: planner, capture: { _, _ in throw DynamicPlanner.invalid },
+      foreground: { browserPID },
+      launcher: VoiceAppLauncher(catalog: { [] }, websites: browser))
+    let outcome = try await runner.run(
+      goal: goal, origin: nil, initial: .open(name, homepage: homepage))
+    guard case .finished = outcome, opened == [destination.url],
+      TaskWebsite.known(name: name, goal: goal) == destination.url.absoluteString
+    else { throw DynamicPlanner.invalid }
+    print("Simulated browser dispatch " + destination.url.absoluteString)
+    report("Request through simulated dispatch", since: start)
   }
 
   private static func report(_ label: String, since start: TimeInterval) {

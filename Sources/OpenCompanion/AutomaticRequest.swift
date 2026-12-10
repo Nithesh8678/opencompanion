@@ -75,15 +75,22 @@ final class AutomaticPreparation {
     warm = Task { try? await planner.prepare() }
   }
   func ready() async { await warm.value }
-  func consider(_ text: String?) {
+  func consider(_ text: String?, missingApp: String? = nil) {
     if preview?.0 == text { return }
     preview?.1.cancel()
     preview = nil
-    guard let text, text.split(separator: " ").count >= 4, attempts < 2 else { return }
+    guard let text, missingApp != nil || text.split(separator: " ").count >= 4, attempts < 2 else {
+      return
+    }
     preview = (
       text,
       Task { [weak self, planner, warm] in
         try await Task.sleep(for: .milliseconds(260))
+        if let missingApp {
+          // Only resolve a web destination speculatively when the Mac has no matching app.
+          let installed = try await VoiceAppLauncher().installedApplication(named: missingApp)
+          guard installed == nil else { throw CancellationError() }
+        }
         await warm.value
         try Task.checkCancellation()
         self?.attempts += 1

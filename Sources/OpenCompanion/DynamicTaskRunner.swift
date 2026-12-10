@@ -60,6 +60,7 @@ final class DynamicTaskRunner {
   private let allowedPID: pid_t?
   private let foreground: () -> pid_t?
   private let voice = VoiceActionSession()
+  private let launcher: VoiceAppLauncher
   private var dialog: NSAlert?
   private var cancelled = false
   private(set) var verifiedCompletion = false
@@ -68,8 +69,10 @@ final class DynamicTaskRunner {
 
   init(
     planner: any TaskDeciding, capture: @escaping Capture, allowedPID: pid_t? = nil,
-    desktop: (any TaskDesktop)? = nil, foreground: (() -> pid_t?)? = nil
+    desktop: (any TaskDesktop)? = nil, foreground: (() -> pid_t?)? = nil,
+    launcher: VoiceAppLauncher? = nil
   ) {
+    self.launcher = launcher ?? VoiceAppLauncher()
     self.planner = planner
     self.capture = capture
     self.allowedPID = allowedPID
@@ -81,6 +84,7 @@ final class DynamicTaskRunner {
     discardPreview()
     cancelled = true
     voice.cancel()
+    launcher.cancel()
     if let dialog, NSApp.modalWindow === dialog.window { NSApp.abortModal() }
     Task { [desktop] in await desktop.cancel() }
   }
@@ -248,8 +252,11 @@ final class DynamicTaskRunner {
     var history: [String] =
       afterLookup
       ? [
-        "The intended app is already open. Local control lookup missed. Inspect visible controls for another path. Do not repeat the app launch or assume the goal is complete."
+        "The intended app is already open. Native lookup missed. Search may already be populated. Use visible control IDs and never repeat play. Do not repeat the app launch or assume the goal is complete."
       ] : []
+    var nativeLookupMissed = afterLookup
+    var redirectedPlayback = false
+    var website: WebDestination?
     var decision = initial
     var prepared: Draft?
     if initial == .inspect, let preview, preview.goal == goal, preview.pid == origin {
@@ -294,6 +301,10 @@ final class DynamicTaskRunner {
           throw VoiceDesktopFailure("Bring the app you want me to use to the front.")
         }
         try check(target)
+        if let website {
+          try await launcher.waitForWebsite(website, pid: target)
+          try check(target)
+        }
         status?("Checking the current window")
         let frame = try await desktop.observe(pid: target)
         guard frame.pid == target else { throw VoiceDesktopFailure("The window changed.") }
@@ -332,17 +343,43 @@ final class DynamicTaskRunner {
           throw VoiceDesktopFailure("The expected change didn’t appear. I stopped.")
         }
         try await Task.sleep(for: .milliseconds(220))
-      case .open(let name):
+      case .open(let name, let homepage):
         guard allowedPID == nil, !Self.restricted(name),
           seen.insert("app " + name.lowercased()).inserted
         else {
           throw VoiceDesktopFailure("I couldn’t safely switch to that app.")
         }
-        let launcher = VoiceAppLauncher()
-        guard let url = try await launcher.installedApplication(named: name),
-          !Self.restricted(url.lastPathComponent)
-        else {
-          throw VoiceDesktopFailure("I couldn’t uniquely identify that installed app.")
+        guard !nativeLookupMissed else {
+          throw VoiceDesktopFailure("I couldn't find the requested control in the current app.")
+        }
+        launcher.cancel()
+        let installed = try await launcher.installedApplication(named: name)
+        let launchOnly = VoiceActionIntent.parse(goal) == .open
+        if installed == nil {
+          let destination = try WebDestination(name: name, homepage: homepage, goal: goal)
+          if destination.requiresReview || !history.isEmpty {
+            guard
+              try await approve(
+                "Open " + destination.url.absoluteString + " in your default browser?", pid: pid)
+            else { return .finished("Stopped before opening the website.") }
+          }
+          try check(nil)
+          status?("Opening " + destination.url.absoluteString)
+          let browser = try await launcher.openWebsite(destination)
+          try check(browser)
+          TaskWebsite.remember(name: name, destination: destination)
+          if launchOnly {
+            return .finished(
+              "Requested " + destination.url.absoluteString + " in your default browser.")
+          }
+          website = destination
+          pid = browser
+          history.append(
+            "Opened the requested website in the browser. Continue from the visible page.")
+          continue
+        }
+        guard let url = installed, !Self.restricted(url.lastPathComponent) else {
+          throw VoiceDesktopFailure("I couldn’t safely open that app.")
         }
         if !history.isEmpty || goal.range(of: name, options: .caseInsensitive) == nil {
           guard
@@ -354,6 +391,8 @@ final class DynamicTaskRunner {
         try check(nil)
         status?("Opening " + name)
         pid = try await launcher.open(url)
+        website = nil
+        if launchOnly { return .finished("Opened the app.") }
         history.append("Opened " + name + ". Check its current state.")
       case .message(let recipient, let body):
         guard allowedPID == nil, let target = pid else {
@@ -368,11 +407,30 @@ final class DynamicTaskRunner {
         return .finished(
           try await voice.execute(.message(recipient: recipient, body: body), pid: target))
       case .play(let query):
+        if nativeLookupMissed {
+          guard !redirectedPlayback else {
+            throw VoiceDesktopFailure("I couldn't identify a matching Play control on this screen.")
+          }
+          redirectedPlayback = true
+          history.append(
+            "Native playback lookup already failed. Do not return play. Choose a visible control ID for press or fill, or explain what is missing."
+          )
+          continue
+        }
         guard allowedPID == nil, let target = pid else {
           throw VoiceDesktopFailure("No player is available.")
         }
         try check(target)
-        return .finished(try await voice.execute(.play(query), pid: target))
+        do {
+          return .finished(try await voice.execute(.play(query), pid: target))
+        } catch let missing as MissingVoiceControl {
+          guard missing.pid == target else { throw missing }
+          try check(target)
+          nativeLookupMissed = true
+          history.append(
+            "Native playback lookup missed before pressing Play. Search may already be populated. Inspect the current screen and use control IDs. Do not return play."
+          )
+        }
       case .done(let proof):
         guard let (frame, screen) = observation else {
           throw VoiceDesktopFailure("Completion requires a fresh window check.")
@@ -429,6 +487,7 @@ final class DynamicTaskRunner {
           }
           continue
         }
+        if let website { try await launcher.waitForWebsite(website, pid: frame.pid) }
         try check(frame.pid)
         point?(control.bounds)
         status?(description)

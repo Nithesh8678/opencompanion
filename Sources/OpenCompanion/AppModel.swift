@@ -3869,7 +3869,11 @@ struct ResponseInputPlan: Sendable {
     if mode == .pushToTalk, pushToTalkActive, automaticRouting {
       let route = automaticRoute(text)
       if practice == nil { spokenActions.partial(route == .local || route == .interpret ? text : "") }
-      if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled() {
+      if earlyVoiceConsent(), route == .local, let name = VoiceActionIntent.applicationName(text),
+        TaskWebsite.known(name: name, goal: text) == nil {
+        taskRunner?.discardPreview()
+        prepareAutomatic().consider(text, missingApp: name)
+      } else if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled() {
         let prepared = prepareAutomatic()
         if canInspectWorkspace(text), let pid = taskOrigin, guidanceForegroundPID() == pid {
           prepared.consider(nil)
@@ -4877,8 +4881,11 @@ extension AppModel {
           return
         }
         let preparation = self.prepareAutomatic()
-        let first: DynamicDecision
-        if inspectAfterLookup || self.canInspectWorkspace(text) {
+        var first: DynamicDecision
+        let requestedApp = local ? VoiceActionIntent.applicationName(text) : nil
+        if let name = requestedApp, let homepage = TaskWebsite.known(name: name, goal: text) {
+          first = .open(name, homepage: homepage)
+        } else if inspectAfterLookup || (requestedApp == nil && self.canInspectWorkspace(text)) {
           if !self.earlyVoiceConsent() { self.taskRunner?.discardPreview() }
           await preparation.ready()
           first = .inspect
@@ -4888,6 +4895,25 @@ extension AppModel {
         }
         try Task.checkCancellation()
         guard self.generation == owner else { return }
+        if let requestedApp {
+          guard case .open(_, let homepage) = first, !homepage.isEmpty else {
+            throw VoiceDesktopFailure("I couldn't find an installed app or identify its official website. Say the website address.")
+          }
+          guard self.spokenActions.launchedURL == nil else {
+            throw VoiceDesktopFailure("The app name changed while you spoke. Repeat the request.")
+          }
+          // Bind the name to the transcript even if the model expands a brand or corrects spelling.
+          let launch = DynamicDecision.open(requestedApp, homepage: homepage)
+          if VoiceActionIntent.parse(text) == .open {
+            guard final else { throw VoiceDesktopFailure("Repeat the request after speech recognition finishes.") }
+            let result = try await self.automaticRunner(preparation).run(goal: text, origin: origin, initial: launch)
+            guard self.generation == owner, !Task.isCancelled else { return }
+            guard case .finished(let message) = result else { throw DynamicPlanner.invalid }
+            self.finishSpokenAction(message)
+            return
+          }
+          first = launch
+        }
         let outcome: DynamicOutcome
         switch first {
         case .chat: outcome = .chat

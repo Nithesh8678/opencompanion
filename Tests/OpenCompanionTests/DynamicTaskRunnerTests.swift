@@ -283,6 +283,18 @@ struct DynamicTaskRunnerTests {
     #expect(await wrongCapture.desktop.effects.isEmpty)
   }
 
+  @Test func missedPlaybackUsesScreenControlsInsteadOfCallingTheSameHelper() async throws {
+    let task = PracticeTask(
+      [.play("Reverie"), .press(1), .done("Now playing Reverie")],
+      steps: [[PracticeTask.button], []])
+    let outcome = try await task.runner.run(
+      goal: "Play Reverie", origin: practicePID, initial: .inspect, afterLookup: true)
+    #expect(outcome == .finished("Now playing Reverie"))
+    #expect(await task.desktop.effects == [.press(1)])
+    #expect(await task.planner.inputs.allSatisfy { $0.frame != nil })
+    #expect(task.runner.verifiedCompletion)
+  }
+
   @Test func repeatedPressIsNotReplayed() async {
     let task = PracticeTask([.press(1), .press(1)])
     await task.expectRefusal()

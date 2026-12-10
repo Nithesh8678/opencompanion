@@ -9,6 +9,10 @@ struct DynamicPlannerTests {
       (#"{"op":"chat","id":0,"value":"","body":""}"#, .chat),
       (#"{"op":"guide","id":0,"value":"","body":""}"#, .guide),
       (#"{"op":"inspect","id":0,"value":"","body":""}"#, .inspect),
+      (
+        #"{"op":"open","id":0,"value":"GitHub","body":"https://github.com"}"#,
+        .open("GitHub", homepage: "https://github.com")
+      ),
       (#"{"op":"open","id":0,"value":"Practice Editor","body":""}"#, .open("Practice Editor")),
       (
         #"{"op":"message","id":0,"value":"Study Room","body":"See you at 8:30!"}"#,
@@ -38,7 +42,10 @@ struct DynamicPlannerTests {
         #"{"op":"pressToFill","id":5,"value":"Title","body":"Morning Light"}"#,
         .pressToFill(5, label: "Title", text: "Morning Light")
       ),
-      (#"{"op":"fillFinal","id":7,"value":"Morning Light","body":""}"#, .fillFinal(7, "Morning Light")),
+      (
+        #"{"op":"fillFinal","id":7,"value":"Morning Light","body":""}"#,
+        .fillFinal(7, "Morning Light")
+      ),
       (#"{"op":"scroll","id":1,"value":"down","body":""}"#, .scroll(1, down: true)),
       (#"{"op":"wait","id":0,"value":"","body":""}"#, .wait),
       (

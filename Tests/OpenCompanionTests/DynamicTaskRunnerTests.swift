@@ -101,6 +101,7 @@ private final class PracticeTask {
   var window: UInt32 = 50
   var changed = false
   var captures = 0
+  var capturesByEffectCount: [Int: Int] = [:]
   var points: [CGRect] = []
   var beforeDecision: ((Int) -> Void)?
   let script: [DynamicDecision]
@@ -122,6 +123,7 @@ private final class PracticeTask {
         guard let self, pid == practicePID, bounds == practiceBounds else { throw UnexpectedCall() }
         let count = await self.desktop.effects.count
         await self.desktop.didCapture()
+        self.capturesByEffectCount[count, default: 0] += 1
         self.captures += 1
         return ScreenEvidence(
           frameID: UUID(), revision: 0, capturedAt: ProcessInfo.processInfo.systemUptime,
@@ -342,6 +344,8 @@ struct DynamicTaskRunnerTests {
       Issue.record("Unexpected success after a second press proposal.")
     } catch is VoiceDesktopFailure {}
     #expect(await task.desktop.effects == [.press(1), .fill(2, "Aurora"), .press(3)])
+    // Initial results, one local refresh and the pre-dispatch freshness check.
+    #expect(task.capturesByEffectCount[2] == 3)
     #expect(!task.runner.verifiedCompletion)
   }
 

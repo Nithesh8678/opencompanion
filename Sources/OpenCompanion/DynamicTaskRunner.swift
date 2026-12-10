@@ -280,6 +280,7 @@ final class DynamicTaskRunner {
     var redirectedPlayback = false
     var requestedNewDecision = false
     var enteredMediaSearch = false
+    var refreshResultsOnMiss = false
     var playedRow: (window: UInt32?, bounds: CGRect)?
     var dispatchedPlay = false
     let media: VoiceMediaRequest?
@@ -359,6 +360,14 @@ final class DynamicTaskRunner {
         {
           decision = .press(id)
           if allowedPID != nil { print("Verified media row locally") }
+        } else if refreshResultsOnMiss {
+          // A search may expose result controls before their labels have
+          // finished painting. Give the local matcher one new frame before
+          // paying for inference. This branch never repeats the field edit.
+          refreshResultsOnMiss = false
+          hint = nil
+          try await Task.sleep(for: .milliseconds(55))
+          continue
         } else if enteredMediaSearch, !dispatchedPlay, let media,
           let id = Self.uniqueSearch(frame), goal.localizedCaseInsensitiveContains(media.title)
         {
@@ -582,6 +591,8 @@ final class DynamicTaskRunner {
         }
         try check(frame.pid)
         enteredMediaSearch = false
+        refreshResultsOnMiss = false
+        if media != nil, case .fill = action { refreshResultsOnMiss = true }
         if media != nil, case .press = action {
           dispatchedPlay = isPlay
           if isPlay { playedRow = (screen.windowID, control.bounds) }

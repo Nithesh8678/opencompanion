@@ -26,3 +26,19 @@ A command can target the app already in front. Up to two explicit tab changes ca
 ## Reproduce the checks
 
 Run `swift test --filter 'Voice(Action|AppLauncher|Desktop|Input|Shortcut)'`. With the signed build and its existing Accessibility grant, run `open -n -W --stdout "$PWD/voice-check.log" --stderr "$PWD/voice-check-errors.log" /Applications/OpenCompanion.app --args --owned-voice-actions-acceptance` and check both logs. The acceptance command injects partial and final speech callbacks and substitutes a one-entry app catalog and a disposable child process for normal app launch. It measures the production stability timer, foreground checks, final command dispatch and native control operations. The final transcript arrives immediately at simulated release, so add actual recognition time when interpreting the results. Play changes a title and Send appends to an in-memory list. These checks do not measure physical speech, streaming audio or real delivery.
+
+## Installed practice measurements
+
+On 10 December 2026, three runs of signed revision `35dfe2f` on one Mac all passed. These intervals measure separate operations. They exclude real microphone recognition, ordinary Launch Services discovery, network playback, account lookup, human review and delivery.
+
+| Interval | Observed range |
+| --- | ---: |
+| Partial transcript to disposable process start, including the stability interval | 236–244 ms |
+| Same partial to verified foreground practice window | 388–407 ms |
+| Supplied final transcript to verified editor text | 30–40 ms |
+| Search field update and readback | 14–17 ms |
+| Synthetic Play to Pause | 55–63 ms |
+| Prepare a draft in the already open practice conversation | 8–9 ms |
+| Simulated approval to an in-memory button result | 102–104 ms |
+
+The practice app rejected an occupied editor, a changed draft and a repeated approval in all three runs. Earlier development runs exposed a focus failure and a button acknowledgement timeout. The harness now transfers focus to its own child. The executor allows a longer acknowledgement for one button press without replaying it.

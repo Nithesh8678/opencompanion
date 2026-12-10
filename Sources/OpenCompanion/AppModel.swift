@@ -100,7 +100,7 @@ struct ResponseInputPlan: Sendable {
   @Published var voiceTranscript = ""
   @Published var voiceNotice: String?
   @Published private(set) var voiceActionsArmed = false
-  private let spokenActions = VoiceActionSession()
+  private let spokenActions: VoiceActionSession
 
   func setVoiceActionsArmed(_ armed: Bool) {
     stop()
@@ -405,6 +405,7 @@ struct ResponseInputPlan: Sendable {
       GuidanceSelectedWindowCheck.permits(evidence: $0, targetRect: $1)
     }
   ) {
+    spokenActions = VoiceActionSession()
     nextStepDefaults = acceptanceMode ? nil : .standard
     checkingPanel = GuidanceCheckingPanel(present: presentGuidancePanel)
     overlay = OverlayHost(foregroundPID: guidanceForegroundPID, presentPanel: presentGuidancePanel)

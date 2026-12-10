@@ -41,20 +41,18 @@ final class VoiceActionSession {
   var finished: ((String) -> Void)?
 
   init(
-    launcher: any SpokenLauncher = VoiceAppLauncher(),
-    desktop: any SpokenDesktop = VoiceDesktopExecutor(),
-    foreground: @escaping () -> pid_t? = {
-      NSWorkspace.shared.frontmostApplication?.processIdentifier
-    },
+    launcher: (any SpokenLauncher)? = nil,
+    desktop: (any SpokenDesktop)? = nil,
+    foreground: (() -> pid_t?)? = nil,
     approveShortcut: ((String) -> Bool)? = nil,
-    runShortcut: @escaping @MainActor (String) async throws -> String = VoiceShortcutAction.run,
+    runShortcut: (@MainActor (String) async throws -> String)? = nil,
     review: (@MainActor (VoiceSendReview) async -> Bool)? = nil
   ) {
-    self.launcher = launcher
-    self.desktop = desktop
-    self.foreground = foreground
+    self.launcher = launcher ?? VoiceAppLauncher()
+    self.desktop = desktop ?? VoiceDesktopExecutor()
+    self.foreground = foreground ?? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     self.approveShortcut = approveShortcut
-    self.runShortcut = runShortcut
+    self.runShortcut = runShortcut ?? { try await VoiceShortcutAction.run($0) }
     self.review = review
   }
 

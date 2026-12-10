@@ -93,13 +93,13 @@ final class VoiceAppLauncher {
   init(
     stability: Duration = .milliseconds(230),
     catalog: @escaping @Sendable () async -> [URL] = VoiceAppLauncher.installed,
-    launch: @escaping @MainActor (URL) async throws -> pid_t = VoiceAppLauncher.activate,
-    foreground: @escaping @MainActor (URL, pid_t) -> Bool = VoiceAppLauncher.isFront
+    launch: (@MainActor (URL) async throws -> pid_t)? = nil,
+    foreground: (@MainActor (URL, pid_t) -> Bool)? = nil
   ) {
     self.stability = stability
     self.catalog = catalog
-    self.launch = launch
-    self.foreground = foreground
+    self.launch = launch ?? { try await Self.activate($0) }
+    self.foreground = foreground ?? { Self.isFront($0, pid: $1) }
   }
 
   private static func key(_ value: String) -> String {

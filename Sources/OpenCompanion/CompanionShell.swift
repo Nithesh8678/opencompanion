@@ -1097,8 +1097,8 @@ private struct CompanionShellView: View {
   private var visible: Bool { presentation.state.exposure != .tucked }
   private var paintsPage: Bool { visible || presentation.paintingClosingPage }
   private var active: Bool {
-    model.busy || model.listening || model.pushToTalkActive || model.state == "Speaking"
-      || model.voice.hasPendingSpeech
+    model.automaticTaskStatus != nil || model.busy || model.listening || model.pushToTalkActive
+      || model.state == "Speaking" || model.voice.hasPendingSpeech
   }
   private var headerHeight: CGFloat { max(36, presentation.topInset) }
 
@@ -1182,13 +1182,15 @@ private struct CompanionShellView: View {
       }.padding(3).background(Color(white: 0.055), in: Capsule())
       Spacer(minLength: 8)
       // This space stays black behind the hardware camera housing.
-      if active {
+      if active && (model.automaticTaskStatus == nil || presentation.destination == .settings) {
         Button {
           model.stop()
         } label: {
           Image(systemName: "stop.fill").font(.system(size: 10)).frame(width: 28, height: 26)
         }
-        .buttonStyle(.plain).foregroundStyle(ShellPalette.text).accessibilityLabel("Stop response")
+        .buttonStyle(.plain).foregroundStyle(ShellPalette.text)
+        .accessibilityLabel(model.automaticTaskStatus == nil ? "Stop response" : "Stop task")
+        .help("Stop current activity")
       }
       Button {
         open("Companion")
@@ -1232,7 +1234,9 @@ private struct CompanionShellView: View {
   private var home: some View {
     VStack(spacing: 0) {
       Spacer(minLength: 4)
-      if model.guidanceProgressTitle != nil {
+      if let status = model.automaticTaskStatus {
+        taskProgress(status)
+      } else if model.guidanceProgressTitle != nil {
         GuidanceProgressView(model: model, compact: true)
       } else if active || model.error != nil || model.voiceNotice != nil {
         VStack(spacing: 6) {
@@ -1257,10 +1261,9 @@ private struct CompanionShellView: View {
       } else {
         Text(greeting).font(.system(size: 20, weight: .semibold, design: .rounded)).tracking(-0.5)
         Text(
-          model.voiceActionsArmed ? "Hold Control + Option to open an app, search, play, type or message."
-            : model.voiceShortcutAvailable
-            ? "Hold Control + Option and tell me what’s on your mind."
-            : "Ask a question, or open Chat to get started."
+          model.voiceShortcutAvailable
+            ? "Hold Control + Option to ask a question, get guidance or have me do a task."
+            : "Open Chat to ask, or check your voice shortcut in Settings."
         )
         .font(.system(size: 12, weight: .medium, design: .rounded)).foregroundStyle(
           ShellPalette.secondary
@@ -1289,42 +1292,9 @@ private struct CompanionShellView: View {
           model.voiceShortcutAvailable ? ShellPalette.mint.opacity(0.8) : ShellPalette.secondary
         )
         .frame(width: 5, height: 5).padding(9).background(Color(white: 0.055), in: Circle())
+        .help(model.voiceShortcutStatus)
         .accessibilityLabel(
           model.voiceShortcutAvailable ? "Voice shortcut ready" : "Voice shortcut needs setup")
-        Button {
-          if model.guidanceModeArmed || CursorCompanionPreferences.load().screenGuidanceEnabled {
-            model.setGuidanceModeArmed(!model.guidanceModeArmed)
-          } else {
-            navigate(.settings)
-          }
-        } label: {
-          Label(model.guidanceModeArmed ? "Guide on" : "Guide off", systemImage: "viewfinder")
-            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-            .foregroundStyle(model.guidanceModeArmed ? ShellPalette.mint : ShellPalette.secondary)
-            .padding(.horizontal, 11).frame(height: 30)
-            .background(Color(white: 0.07), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("companion.home.screenGuidance")
-        .accessibilityLabel("Screen guidance")
-        .accessibilityValue(model.guidanceModeArmed ? "On" : "Off")
-        .help(model.guidanceModeArmed
-          ? "Stop live screen guidance"
-          : "Arm live screen guidance for this session. With Analyze while I speak enabled, your provider can receive the screen and partial speech during Control + Option.")
-        Button {
-          model.setVoiceActionsArmed(!model.voiceActionsArmed)
-        } label: {
-          Label(model.voiceActionsArmed ? "Act on" : "Act", systemImage: "bolt.fill")
-            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-            .foregroundStyle(model.voiceActionsArmed ? ShellPalette.mint : ShellPalette.secondary)
-            .padding(.horizontal, 9).frame(height: 30)
-            .background(Color(white: 0.07), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("companion.home.voiceActions")
-        .accessibilityLabel("Voice actions")
-        .accessibilityValue(model.voiceActionsArmed ? "On" : "Off")
-        .help("Switch between chat and local commands. Apps may open during speech. Release to act. Messages require review.")
         Spacer()
         Button {
           open("Connections")
@@ -1338,12 +1308,36 @@ private struct CompanionShellView: View {
     }.padding(.horizontal, 20).foregroundStyle(ShellPalette.text)
   }
 
+  private func taskProgress(_ status: String) -> some View {
+    HStack(spacing: 12) {
+      ProgressView().controlSize(.small).tint(ShellPalette.mint).accessibilityHidden(true)
+      Text(status)
+        .font(.system(size: 12, weight: .medium, design: .rounded))
+        .foregroundStyle(ShellPalette.text)
+        .lineLimit(2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(status)
+        .accessibilityIdentifier("companion.task.status")
+      Button(action: model.stop) {
+        Label("Stop", systemImage: "stop.fill")
+          .font(.system(size: 11, weight: .semibold, design: .rounded))
+          .padding(.horizontal, 11).frame(height: 28)
+          .background(Color.white.opacity(0.08), in: Capsule())
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(ShellPalette.text)
+      .accessibilityIdentifier("companion.task.stop")
+    }
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(Color(white: 0.045), in: RoundedRectangle(cornerRadius: 12))
+  }
+
   private var homeFeedback: String {
     if let error = model.error { return error }
     if let notice = model.voiceNotice { return notice }
     if model.pushToTalkActive {
       return model.voiceTranscript.isEmpty
-        ? "Release Control + Option to send." : model.voiceTranscript
+        ? "Tell me what you need, then release Control + Option." : model.voiceTranscript
     }
     if model.listening {
       return model.voiceTranscript.isEmpty
@@ -1363,7 +1357,10 @@ private struct CompanionShellView: View {
         model: model, drawsBackground: false,
         showsFollowUps: visible && presentation.destination == .chat
       ).padding(.horizontal, 20)
-      if model.guidanceProgressTitle != nil {
+      if let status = model.automaticTaskStatus {
+        taskProgress(status)
+          .padding(.horizontal, 18).padding(.bottom, 8)
+      } else if model.guidanceProgressTitle != nil {
         GuidanceProgressView(model: model)
           .padding(.horizontal, 18).padding(.bottom, 8)
       }

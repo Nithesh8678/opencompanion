@@ -12,6 +12,11 @@ import SwiftUI
       application.run()
       return
     }
+    if CommandLine.arguments.dropFirst().first == DynamicTaskAcceptance.flag {
+      Task { @MainActor in await DynamicTaskAcceptance.run() }
+      application.run()
+      return
+    }
     let delegate = AppDelegate()
     application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }
@@ -331,6 +336,9 @@ import SwiftUI
           guard let geometry = self?.shell?.geometry else { return [] }
           return [geometry.frame]
         })
+      model.onActionPoint = { [weak self] point, generation in
+        self?.cursor?.writeLesson(at: point, generation: generation)
+      }
       model.onCursorInputStarted = { [weak self] generation in
         self?.cursor?.beginInput(generation: generation)
       }

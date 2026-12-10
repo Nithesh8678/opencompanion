@@ -178,7 +178,7 @@ private struct VoiceAXFrame {
   }
 }
 
-private enum VoiceAX {
+enum VoiceAX {
   struct WaitingForWindow: LocalizedError {
     var errorDescription: String? { "Open the requested app’s window and try again." }
   }
@@ -212,13 +212,13 @@ private enum VoiceAX {
     return window
   }
 
-  static func check(_ pid: pid_t, _ frame: VoiceAXFrame) throws {
+  fileprivate static func check(_ pid: pid_t, _ frame: VoiceAXFrame) throws {
     guard CFEqual(try window(pid), frame.window) else {
       throw VoiceDesktopFailure("The active window changed. Please check it before trying again.")
     }
   }
 
-  static func scan(_ pid: pid_t) throws -> VoiceAXFrame {
+  fileprivate static func scan(_ pid: pid_t) throws -> VoiceAXFrame {
     let root = try window(pid)
     var frame = VoiceAXFrame(window: root)
     var queue: [(AXUIElement, Int?)] = [(root, nil)]

@@ -99,20 +99,34 @@ struct ResponseInputPlan: Sendable {
   @Published var voiceShortcutStatus = "Control+Option shortcut is not registered."
   @Published var voiceTranscript = ""
   @Published var voiceNotice: String?
-  @Published private(set) var voiceActionsArmed = false
+  @Published private(set) var automaticTaskStatus: String?
+  private let automaticRouting: Bool
   private let spokenActions: VoiceActionSession
+  private let taskCapture = DynamicWindowCapture()
+  private var taskRunner: DynamicTaskRunner?
+  private var preparation: AutomaticPreparation?
+  private var taskOrigin: pid_t?
+  private var typedTask: String?
+  var onActionPoint: ((CGPoint?, UInt64) -> Void)?
 
-  func setVoiceActionsArmed(_ armed: Bool) {
-    stop()
-    guidanceModeArmed = false
-    voiceActionsArmed = armed
-    error = nil
-    voiceNotice = armed
-      ? "Apps can open while you speak. Release to act. Review messages before sending."
-      : nil
+  private func resetAutomaticTask() {
+    spokenActions.cancel()
+    taskRunner?.cancel()
+    taskRunner = nil
+    preparation?.cancel()
+    preparation = nil
+    taskOrigin = nil
+    typedTask = nil
+    automaticTaskStatus = nil
   }
 
   private func finishSpokenAction(_ message: String) {
+    if let typedTask {
+      messages.append(ChatLine(role: "user", text: typedTask))
+      messages.append(ChatLine(role: "assistant", text: message))
+    }
+    resetAutomaticTask()
+    turn = nil
     busy = false
     state = "Ready"
     voiceNotice = message
@@ -405,6 +419,7 @@ struct ResponseInputPlan: Sendable {
       GuidanceSelectedWindowCheck.permits(evidence: $0, targetRect: $1)
     }
   ) {
+    automaticRouting = !acceptanceMode
     spokenActions = VoiceActionSession()
     nextStepDefaults = acceptanceMode ? nil : .standard
     checkingPanel = GuidanceCheckingPanel(present: presentGuidancePanel)
@@ -479,7 +494,7 @@ struct ResponseInputPlan: Sendable {
     voice.onInputCompletion = { [weak self] completion in self?.completeVoiceInput(completion) }
     voice.onInputError = { [weak self] id, error in
       guard let self, self.voiceSessionID == id else { return }
-      self.spokenActions.cancel()
+      self.resetAutomaticTask()
       self.voiceSessionID = nil
       self.voiceMode = nil
       self.listening = false
@@ -634,7 +649,27 @@ struct ResponseInputPlan: Sendable {
     return isScenePresentationVisible?(documentID) == true
   }
 
-  func send() { send(textOverride: nil, voiceOnly: false, speakAloud: false) }
+  func send() {
+    if automaticRouting, selectedContext.isEmpty, explicitManualEvidence == nil,
+      !invalidatedManualGuidanceScope, !guidanceRuntime.isActive,
+      FollowUpPreferences.requestedSetting(input) == nil {
+      let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+      let route = automaticRoute(text)
+      if route == .guide {
+        send(textOverride: nil, voiceOnly: false, speakAloud: false, forceGuide: true)
+        return
+      }
+      if route != .ordinary {
+        stop()
+        input = ""
+        beginAutomaticInput()
+        typedTask = text
+        performAutomatic(text, route: route, final: true, voiceOnly: false)
+        return
+      }
+    }
+    send(textOverride: nil, voiceOnly: false, speakAloud: false)
+  }
 
   var availableFollowUps: FollowUpRow? {
     guard let row = followUpRow, row.generation == generation,
@@ -690,7 +725,7 @@ struct ResponseInputPlan: Sendable {
     automaticSceneRecheck: Bool = false, recoveringMissingTarget: Bool = false,
     retainedFrameScope: ScreenEvidenceIdentity? = nil, preview: GuidanceLookahead? = nil,
     early: EarlyVoiceGuidance? = nil, preparedText: GuidanceNavigationText? = nil,
-    indexedField: (ScreenEvidence, ProviderTarget)? = nil
+    indexedField: (ScreenEvidence, ProviderTarget)? = nil, forceGuide: Bool = false
   ) {
     var transferred = false
     defer { if !transferred { early?.cancel() } }
@@ -720,7 +755,7 @@ struct ResponseInputPlan: Sendable {
       explicitGuidance: guidanceRequest != nil, inNotebook: notebookContextIsVisible,
       hasNotebook: scene != nil, hasPreviousTopic: messages.contains { $0.role == "user" })
     let policy: ResponsePolicy
-    if guidanceRequest == nil, guidanceModeArmed, guidanceEnabled,
+    if guidanceRequest == nil, (forceGuide || (!automaticRouting && guidanceModeArmed)), guidanceEnabled,
       ordinaryPolicy.route != .notebook, ordinaryPolicy.permitsScreenEvidence,
       !ResponsePolicy.isExplicitTextOnly(text)
     {
@@ -785,6 +820,7 @@ struct ResponseInputPlan: Sendable {
       ? messages.last(where: { $0.role == "assistant" }).map { String($0.text.prefix(800)) } : nil
     let sourceGeneration = generation
     if declaredGuidance == nil { guidanceSession.pause() }
+    if automaticRouting { guidanceModeArmed = declaredGuidance != nil && guidanceEnabled }
     let liveTurn = guidanceModeArmed && declaredGuidance != nil
     if liveTurn, let request = declaredGuidance {
       if !guidanceRuntime.isActive || !continuingWorkflow {
@@ -1850,7 +1886,6 @@ struct ResponseInputPlan: Sendable {
   /// An explicit UI interaction arms this run. The persisted feature flag is
   /// availability, not permission to capture after launch or restore.
   func setGuidanceModeArmed(_ armed: Bool) {
-    if armed && voiceActionsArmed { setVoiceActionsArmed(false) }
     guidanceModeArmed = armed
     if !armed { stop() }
     else if observesGuidanceSceneChanges && screenGuidanceEnabled() {
@@ -1877,7 +1912,6 @@ struct ResponseInputPlan: Sendable {
   /// Suspension revokes all guide work, including an already-submitted turn.
   /// A stored workflow remains resumable but has no live observation authority.
   func suspendGuidance() {
-    voiceActionsArmed = false
     stop()
     guidanceModeArmed = false
     record("guidance.live.suspended")
@@ -3665,7 +3699,7 @@ struct ResponseInputPlan: Sendable {
   private func cancelActiveTurn(
     preservingLiveGuidance: Bool = false, preservingScrollPreview: Bool = false
   ) {
-    spokenActions.cancel()
+    resetAutomaticTask()
     firstMarkClock = nil
     releasedVoice = nil
     clearCheckingPreview()
@@ -3741,7 +3775,7 @@ struct ResponseInputPlan: Sendable {
     guard voiceMode == .pushToTalk, let id = voiceSessionID else { return }
     voiceStartTask?.cancel()
     voiceStartTask = nil
-    if voiceActionsArmed { spokenActions.released() }
+    if automaticRouting { spokenActions.released() }
     releasedVoice = (id, ProcessInfo.processInfo.systemUptime)
     record("ptt.released")
     voice.finishListening(id: id)
@@ -3750,7 +3784,7 @@ struct ResponseInputPlan: Sendable {
   /// Lifecycle/tap loss also cancels the recognized tail after physical key
   /// release. A manual microphone session or an already submitted turn is kept.
   func cancelPushToTalk() {
-    guard voiceMode == .pushToTalk || (voiceActionsArmed && busy) else { return }
+    guard voiceMode == .pushToTalk || automaticTaskStatus != nil else { return }
     stop()
   }
 
@@ -3788,8 +3822,8 @@ struct ResponseInputPlan: Sendable {
     voiceMode = mode
     voiceDraftGuard = VoiceDraftGuard(draft: input)
     record(mode == .pushToTalk ? "keyDown.ptt" : "manualVoice.started")
+    if mode == .pushToTalk && automaticRouting { beginAutomaticInput() }
     if mode == .pushToTalk && canAnalyzeDuringSpeech { earlyPID = guidanceForegroundPID() }
-    if mode == .pushToTalk && voiceActionsArmed { spokenActions.begin() }
     voice.beginInput(id: id, mode: mode)
     onCursorInputStarted?(generation)
     voiceStartTask = Task { [weak self] in
@@ -3804,7 +3838,7 @@ struct ResponseInputPlan: Sendable {
   private func acceptVoiceState(_ snapshot: VoiceInputSnapshot) {
     guard let id = snapshot.sessionID, id == voiceSessionID else { return }
     if snapshot.phase == .failed || snapshot.phase == .cancelled {
-      spokenActions.cancel()
+      resetAutomaticTask()
       discardEarlyVoice()
     }
     voiceInputState = snapshot.phase.label
@@ -3819,9 +3853,18 @@ struct ResponseInputPlan: Sendable {
   private func acceptVoiceTranscript(id: UUID, mode: VoiceInputMode, text: String) {
     guard voiceSessionID == id else { return }
     voiceTranscript = text
-    if mode == .pushToTalk, pushToTalkActive, voiceActionsArmed {
-      spokenActions.partial(text)
-      return
+    if mode == .pushToTalk, pushToTalkActive, automaticRouting {
+      let route = automaticRoute(text)
+      spokenActions.partial(route == .local || route == .interpret ? text : "")
+      if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled() {
+        prepareAutomatic().consider(text)
+      } else { preparation?.consider(nil) }
+      guard route == .guide else {
+        if earlyFrame != nil { discardEarlyVoice() }
+        return
+      }
+      if earlyPID == nil && canAnalyzeDuringSpeech { earlyPID = guidanceForegroundPID() }
+      if screenGuidanceEnabled() { prepareLiveGuidanceProvider() }
     }
     if mode == .pushToTalk, pushToTalkActive, earlyPID != nil {
       considerEarlyVoice(text, id: id)
@@ -3868,7 +3911,7 @@ struct ResponseInputPlan: Sendable {
     voiceInputState = "Ready"
     state = "Ready"
     guard !completion.transcript.isEmpty else {
-      spokenActions.cancel()
+      resetAutomaticTask()
       if guidanceRuntime.isActive {
         guidanceRuntime.wait()
         receiveLiveGuidanceDirty(reason: "emptyFollowup")
@@ -3883,14 +3926,6 @@ struct ResponseInputPlan: Sendable {
     }
     if completion.mode.submitsOnCompletion {
       record(completion.isFinal ? "ptt.finalTranscript" : "ptt.recognizedTailDeadline")
-      if voiceActionsArmed {
-        early?.cancel()
-        busy = true
-        state = "Working"
-        updateBadge()
-        spokenActions.finish(completion.transcript, final: completion.isFinal)
-        return
-      }
       if let continuation,
         continueManualGuidanceVoice(
           continuation, transcript: completion.transcript,
@@ -3899,11 +3934,18 @@ struct ResponseInputPlan: Sendable {
       {
         return
       }
+      let route = automaticRouting ? automaticRoute(completion.transcript) : .ordinary
+      if automaticRouting, route != .ordinary, route != .guide {
+        early?.cancel()
+        performAutomatic(completion.transcript, route: route, final: completion.isFinal, voiceOnly: true)
+        return
+      }
+      resetAutomaticTask()
       // Keep the typed draft and ordinary conversation. Screen help uses one
       // fresh capture; ordinary voice questions omit selected file/memory/image evidence.
       send(
         textOverride: completion.transcript, voiceOnly: true, speakAloud: true, early: early,
-        preparedText: preparedText, indexedField: indexedField)
+        preparedText: preparedText, indexedField: indexedField, forceGuide: route == .guide)
       if let release, activeGuidanceRequest != nil {
         firstMarkClock = (generation, release)
       }
@@ -4538,6 +4580,7 @@ extension AppModel {
 
 extension AppModel {
   func revokeEarlyVoice() {
+    preparation?.consider(nil)
     discardEarlyVoice()
     activeEarly?.cancel()
   }
@@ -4556,7 +4599,7 @@ extension AppModel {
   }
 
   private var canAnalyzeDuringSpeech: Bool {
-    guidanceModeArmed && screenGuidanceEnabled() && earlyVoiceConsent()
+    (automaticRouting || guidanceModeArmed) && screenGuidanceEnabled() && earlyVoiceConsent()
       && !guidanceRuntime.isActive && voiceGuidanceContinuation == nil
       && explicitManualEvidence == nil && selectedCaptureSelectionID == nil
       && !invalidatedManualGuidanceScope && selectedContext.isEmpty
@@ -4725,5 +4768,138 @@ extension AppModel {
     }
     try Task.checkCancellation()
     return admitted
+  }
+}
+
+extension AppModel {
+  private func automaticRoute(_ text: String) -> AutomaticRequest {
+    if guidanceRuntime.isActive, GuidanceFollowupContext.isShortContinuation(text) { return .guide }
+    let policy = ResponsePolicy.resolve(text: text, screenGuidanceEnabled: screenGuidanceEnabled(),
+      inNotebook: notebookContextIsVisible, hasNotebook: scene != nil,
+      hasPreviousTopic: messages.contains { $0.role == "user" })
+    return AutomaticRequest.route(text, policy: policy)
+  }
+
+  private func beginAutomaticInput() {
+    let pid = guidanceForegroundPID()
+    taskOrigin = pid == ProcessInfo.processInfo.processIdentifier ? lastExternalPID : pid
+    spokenActions.begin()
+  }
+
+  private func prepareAutomatic() -> AutomaticPreparation {
+    if let preparation { return preparation }
+    let planner = providerMode == "ChatGPT via Codex"
+      ? DynamicPlanner(codex: CodexProvider(), executable: codexPath, model: codexModel,
+          guidanceModel: guidanceModelPreference, sessionID: UUID())
+      : DynamicPlanner(provider: provider, configuration: configuration, key: apiKey)
+    let value = AutomaticPreparation(planner)
+    preparation = value
+    return value
+  }
+
+  private func performAutomatic(
+    _ text: String, route: AutomaticRequest, final: Bool, voiceOnly: Bool
+  ) {
+    let owner = generation
+    let origin = taskOrigin
+    error = nil
+    busy = true
+    state = "Working"
+    automaticTaskStatus = "Understanding your request"
+    updateBadge()
+    onCursorResponseStarted?(owner, false)
+    turn = Task { [weak self] in
+      guard let self, self.generation == owner else { return }
+      do {
+        if route == .restricted {
+          self.finishSpokenAction("I can explain this, but I won’t delete items, run commands or change security permissions.")
+          return
+        }
+        let local = route == .local
+        if local, final, try await self.spokenActions.canResolve(text) {
+          try Task.checkCancellation()
+          guard self.generation == owner else { return }
+          if !VoiceActionIntent.hasExplicitOpen(text) && VoiceShortcutAction.name(text) == nil {
+            try await self.restoreTaskFocus(origin, owner: owner)
+            guard self.guidanceForegroundPID() == origin else { throw CancellationError() }
+            self.spokenActions.begin()
+          }
+          self.automaticTaskStatus = "Working on your request"
+          self.spokenActions.finish(text, final: true)
+          return
+        }
+        let preparation = self.prepareAutomatic()
+        let first = try await preparation.initial(text, permitPreview: self.earlyVoiceConsent())
+        try Task.checkCancellation()
+        guard self.generation == owner else { return }
+        let outcome: DynamicOutcome
+        switch first {
+        case .chat: outcome = .chat
+        case .guide: outcome = .guide
+        case .blocked(let reason): outcome = .finished(reason)
+        default:
+          guard final else {
+            throw VoiceDesktopFailure("Speech recognition didn’t finish. Repeat the request before I act.")
+          }
+          guard self.screenGuidanceEnabled(), self.explicitManualEvidence == nil,
+            !self.invalidatedManualGuidanceScope, self.selectedCaptureSelectionID == nil else {
+            throw VoiceDesktopFailure("Enable screen access and clear any selected capture before starting a desktop task.")
+          }
+          var target = origin
+          if self.spokenActions.launchedURL != nil {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleURL?.standardizedFileURL == self.spokenActions.launchedURL?.standardizedFileURL else {
+              throw VoiceDesktopFailure("The app changed while you spoke. Please repeat the request.")
+            }
+            target = app.processIdentifier
+          } else if case .open = first {
+            // Opening a named app does not need to activate the previous one.
+          } else {
+            try await self.restoreTaskFocus(origin, owner: owner)
+          }
+          try Task.checkCancellation()
+          guard self.generation == owner else { return }
+          let runner = DynamicTaskRunner(planner: preparation.planner, capture: { [weak self] pid,bounds in
+            guard let self, self.generation == owner, self.screenGuidanceEnabled() else {
+              throw CancellationError()
+            }
+            return try await self.taskCapture.capture(pid: pid, bounds: bounds)
+          })
+          self.taskRunner = runner
+          runner.status = { [weak self] status in
+            guard let self, self.generation == owner else { return }
+            self.automaticTaskStatus = status
+          }
+          runner.point = { [weak self] rect in
+            guard let self, self.generation == owner else { return }
+            self.onActionPoint?(CGPoint(x: rect.midX, y: CGDisplayBounds(CGMainDisplayID()).height - rect.midY), owner)
+          }
+          outcome = try await runner.run(goal: text, origin: target, initial: first)
+        }
+        try Task.checkCancellation()
+        guard self.generation == owner else { return }
+        switch outcome {
+        case .finished(let result): self.finishSpokenAction(result)
+        case .chat, .guide:
+          self.resetAutomaticTask()
+          self.turn = nil
+          self.busy = false
+          self.send(textOverride: text, voiceOnly: voiceOnly, speakAloud: voiceOnly,
+            forceGuide: outcome == .guide)
+        }
+      } catch {
+        guard self.generation == owner, !Task.isCancelled else { return }
+        self.finishSpokenAction(error is CancellationError
+          ? "The target changed. I stopped before continuing." : error.localizedDescription)
+      }
+    }
+  }
+
+  private func restoreTaskFocus(_ origin: pid_t?, owner: UInt64) async throws {
+    if guidanceForegroundPID() == ProcessInfo.processInfo.processIdentifier, let origin, origin > 0 {
+      try await onPrepareScreenGuidance?(owner, origin)
+    }
+    try Task.checkCancellation()
+    guard generation == owner else { throw CancellationError() }
   }
 }

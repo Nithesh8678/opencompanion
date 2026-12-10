@@ -49,6 +49,7 @@ import SwiftUI
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(26)
       }
+      .id(selection)
       .scrollIndicators(.automatic)
       .accessibilityIdentifier("companion.settings.content")
     }
@@ -71,6 +72,21 @@ import SwiftUI
     .onChange(of: cursorPreferences) { _, preferences in preferences.save() }
   }
 
+  private func showPage(_ page: CompanionSettingsPage) {
+    selection = page
+    feedback = nil
+    permissions = .current()
+  }
+
+  private var accessLink: some View {
+    Button {
+      showPage(.privacy)
+    } label: {
+      Label("Review macOS permissions", systemImage: "hand.raised")
+    }
+    .accessibilityIdentifier("companion.settings.reviewPermissions")
+  }
+
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 5) {
       Text("Preferences")
@@ -82,9 +98,7 @@ import SwiftUI
           Divider().overlay(.white.opacity(0.04)).padding(.vertical, 9)
         }
         Button {
-          selection = page
-          feedback = nil
-          permissions = .current()
+          showPage(page)
         } label: {
           HStack(spacing: 10) {
             Image(systemName: page.symbol).font(.system(size: 13)).frame(width: 17)
@@ -152,8 +166,20 @@ import SwiftUI
         HStack {
           Text("Current activity")
           Spacer()
-          Text(model.state).foregroundStyle(SettingsColors.secondary)
+          Text(model.automaticTaskStatus ?? model.state)
+            .foregroundStyle(SettingsColors.secondary)
+            .multilineTextAlignment(.trailing)
         }
+      }
+      settingsGroup("Ask naturally") {
+        instruction(
+          "Hold Control + Option",
+          detail: "Ask a question, ask how to do something, or ask me to do it for you. An app can open while you speak.",
+          symbol: "waveform")
+        detail(
+          "For screen tasks, your provider may receive screenshots and visible controls as the task progresses. Stop ends the task without undoing completed steps."
+        )
+        accessLink
       }
       settingsGroup("Screen context") {
         Text("Capture display").fontWeight(.medium)
@@ -199,7 +225,7 @@ import SwiftUI
         Toggle(isOn: $model.configuration.speechEnabled) {
           VStack(alignment: .leading, spacing: 5) {
             Text("Read answers aloud").fontWeight(.medium)
-            detail("Applies to typed questions. Hold-to-talk always answers aloud.")
+            detail("Applies to typed questions. Spoken questions can also receive spoken answers.")
           }
         }
         .toggleStyle(.switch).controlSize(.small)
@@ -214,7 +240,7 @@ import SwiftUI
           Button("Stop response", action: model.stop)
             .disabled(
               !model.busy && !model.listening && !model.presentingExplanation
-                && model.state != "Speaking")
+                && model.state != "Speaking" && model.automaticTaskStatus == nil)
         }
       }
       settingsGroup("Speech recognition") {
@@ -232,7 +258,7 @@ import SwiftUI
       settingsGroup("Talk your way") {
         instruction(
           "Hold Control + Option",
-          detail: "Speak while held, then release either key to send and hear a reply.",
+          detail: "Ask a question, request a walkthrough or describe the task you want done. Release either key when finished.",
           symbol: "waveform")
         rowDivider
         instruction(
@@ -240,7 +266,7 @@ import SwiftUI
           detail: "Record a transcript, review it in the composer, then send when ready.",
           symbol: "mic")
         rowDivider
-        instruction("Escape", detail: "Stop the current recording or response.", symbol: "escape")
+        instruction("Escape", detail: "Stop the current recording, response or task.", symbol: "escape")
         Label(
           model.voiceShortcutStatus,
           systemImage: model.voiceShortcutAvailable ? "checkmark.circle" : "info.circle"
@@ -272,41 +298,36 @@ import SwiftUI
       .disabled(!cursorPreferences.enabled)
       .accessibilityIdentifier("companion.settings.cursor.showReplies")
       rowDivider
-      Toggle(isOn: Binding(
-        get: { model.guidanceModeArmed },
-        set: { enabled in
-          if enabled { cursorPreferences.screenGuidanceEnabled = true }
-          model.setGuidanceModeArmed(enabled)
-        }
-      )) {
+      Toggle(isOn: $cursorPreferences.screenGuidanceEnabled) {
         VStack(alignment: .leading, spacing: 5) {
-          Text("Screen guidance").fontWeight(.medium)
+          Text("Allow automatic screen context").fontWeight(.medium)
           detail(
-            "Arm guidance for this session. Hold Control + Option to ask. An active guide checks the screen for changes. Escape or Stop ends observation."
+            "For guidance and tasks, OpenCompanion can share fresh screenshots and visible controls with your provider to check each step. Use Stop to end a task."
           )
         }
       }
       .toggleStyle(.switch).controlSize(.small)
       .accessibilityIdentifier("companion.settings.cursor.screenGuidance")
-      detail(
-        model.activeGuidanceStatus ?? "Turn on Screen guidance after each launch for live steps and speech-time analysis. While off, screen help checks one request at a time."
-      )
+      if let activity = model.automaticTaskStatus ?? model.activeGuidanceStatus {
+        detail(activity)
+      }
       if let timing = model.lastVoiceMarkTiming { detail(timing) }
       rowDivider
       Toggle(isOn: $earlyVoiceGuidance) {
         VStack(alignment: .leading, spacing: 5) {
           Text("Analyze while I speak").fontWeight(.medium)
           detail(
-            "When screen guidance is armed, OpenCompanion can send a screenshot and your partial transcript to your provider while you hold Control + Option. This can speed up the first highlight. Canceling or changing your request cannot recall data already sent."
+            "To prepare a response sooner, OpenCompanion may send a screenshot and partial speech to your provider during Control + Option. Canceling cannot recall data already sent."
           )
         }
       }
       .toggleStyle(.switch).controlSize(.small)
+      .disabled(!cursorPreferences.screenGuidanceEnabled)
       .accessibilityIdentifier("companion.settings.cursor.earlyVoiceGuidance")
       .onChange(of: earlyVoiceGuidance) { _, enabled in
         if !enabled { model.revokeEarlyVoice() }
       }
-      detail("Changes apply immediately.")
+      accessLink
     }
   }
 
@@ -319,9 +340,9 @@ import SwiftUI
         detail(
           "Release either modifier to finish. Another key, Command, Shift or Fn cancels the hold. If this conflicts with VoiceOver, turn it off here."
         )
-        if earlyVoiceGuidance {
+        if earlyVoiceGuidance && cursorPreferences.screenGuidanceEnabled {
           detail(
-            "With screen guidance armed, your provider may receive the screen and partial transcript before release. Change this in Cursor."
+            "Your provider may receive a screenshot and partial speech before release. Change Analyze while I speak in Cursor."
           )
         }
         Label(
@@ -461,18 +482,38 @@ import SwiftUI
       settingsGroup("macOS permissions") {
         permissionRow(
           "Microphone", status: permissions.microphone, granted: permissions.microphoneAllowed,
-          explanation: "Used when you start voice input."
-        ) { openPrivacy("Privacy_Microphone") }
+          explanation: "Used when you start voice input.",
+          buttonTitle: permissions.canRequestMicrophone ? "Request…" : "Settings…"
+        ) {
+          if permissions.canRequestMicrophone {
+            Task {
+              _ = await AVCaptureDevice.requestAccess(for: .audio)
+              permissions = .current()
+            }
+          } else {
+            openPrivacy("Privacy_Microphone")
+          }
+        }
         rowDivider
         permissionRow(
           "Speech Recognition", status: permissions.speech, granted: permissions.speechAllowed,
-          explanation: "Turns your speech into a transcript."
-        ) { openPrivacy("Privacy_SpeechRecognition") }
+          explanation: "Turns your speech into a transcript.",
+          buttonTitle: permissions.canRequestSpeech ? "Request…" : "Settings…"
+        ) {
+          if permissions.canRequestSpeech {
+            Task {
+              _ = await VoiceService.speechAuthorization()
+              permissions = .current()
+            }
+          } else {
+            openPrivacy("Privacy_SpeechRecognition")
+          }
+        }
         rowDivider
         permissionRow(
           "Screen Recording", status: permissions.screen ? "Allowed" : "Needs permission",
           granted: permissions.screen,
-          explanation: "Used for screen guidance and Add screen context. With Analyze while I speak enabled, guidance can share a screenshot before you release the shortcut.",
+          explanation: "Captures screens for guidance, tasks and manually added context. Analyze while I speak can share a screenshot with your provider before release.",
           buttonTitle: permissions.screen ? "Settings…" : "Request…"
         ) {
           if permissions.screen {
@@ -484,15 +525,15 @@ import SwiftUI
         }
         if !permissions.screen {
           detail(
-            "If macOS already shows OpenCompanion enabled, remove its old Screen Recording entry, add /Applications/OpenCompanion.app again, enable it, then quit and reopen the app."
+            "If macOS already shows access enabled, quit and reopen OpenCompanion, then refresh the status."
           )
           Button("Screen Recording settings") { openPrivacy("Privacy_ScreenCapture") }
         }
         rowDivider
         permissionRow(
-          "Accessibility", status: permissions.accessibility ? "Allowed" : "Optional",
+          "Accessibility", status: permissions.accessibility ? "Allowed" : "Needed for app control",
           granted: permissions.accessibility,
-          explanation: "Adds app context and enables explicit desktop actions.",
+          explanation: "Reads visible controls and lets OpenCompanion click or type when you ask it to perform a task.",
           buttonTitle: permissions.accessibility ? "Settings…" : "Request…"
         ) {
           if permissions.accessibility {
@@ -502,12 +543,24 @@ import SwiftUI
             permissions = .current()
           }
         }
+        if !permissions.accessibility {
+          Button("Accessibility settings") { openPrivacy("Privacy_Accessibility") }
+        }
         rowDivider
         permissionRow(
           "Input Monitoring", status: permissions.input ? "Allowed" : "Needs permission",
-          granted: permissions.input, explanation: "Enables the global hold-to-talk shortcut."
+          granted: permissions.input, explanation: "Enables the global hold-to-talk shortcut.",
+          buttonTitle: permissions.input ? "Settings…" : "Request…"
         ) {
-          openPrivacy("Privacy_ListenEvent")
+          if permissions.input {
+            openPrivacy("Privacy_ListenEvent")
+          } else {
+            _ = VoiceShortcutMonitor.requestListenPermission()
+            permissions = .current()
+          }
+        }
+        if !permissions.input {
+          Button("Input Monitoring settings") { openPrivacy("Privacy_ListenEvent") }
         }
         Button("Refresh permission status") { permissions = .current() }
         detail(
@@ -766,8 +819,10 @@ private enum SettingsColors {
 private struct CompanionPermissionSnapshot {
   let microphone: String
   let microphoneAllowed: Bool
+  let canRequestMicrophone: Bool
   let speech: String
   let speechAllowed: Bool
+  let canRequestSpeech: Bool
   let screen: Bool
   let accessibility: Bool
   let input: Bool
@@ -778,7 +833,7 @@ private struct CompanionPermissionSnapshot {
     let microphone: String =
       switch microphoneStatus {
       case .authorized: "Allowed"
-      case .notDetermined: "Requested when you start voice input"
+      case .notDetermined: "Not requested yet"
       case .denied: "Not allowed"
       case .restricted: "Restricted by macOS"
       @unknown default: "Unknown"
@@ -786,14 +841,16 @@ private struct CompanionPermissionSnapshot {
     let speech: String =
       switch speechStatus {
       case .authorized: "Allowed"
-      case .notDetermined: "Requested when you start voice input"
+      case .notDetermined: "Not requested yet"
       case .denied: "Not allowed"
       case .restricted: "Restricted by macOS"
       @unknown default: "Unknown"
       }
     return Self(
       microphone: microphone, microphoneAllowed: microphoneStatus == .authorized,
+      canRequestMicrophone: microphoneStatus == .notDetermined,
       speech: speech, speechAllowed: speechStatus == .authorized,
+      canRequestSpeech: speechStatus == .notDetermined,
       screen: CGPreflightScreenCaptureAccess(), accessibility: AXIsProcessTrusted(),
       input: CGPreflightListenEventAccess())
   }

@@ -172,7 +172,8 @@ actor CodexProvider {
     measureSceneLatency: Bool = false,
     onRejectedLine: (@Sendable (Data) async -> Void)? = nil,
     onNDJSONAudit: (@Sendable (CodexNDJSONAudit) async -> Void)? = nil,
-    guidanceSessionID: UUID? = nil
+    guidanceSessionID: UUID? = nil,
+    dynamicReply: DynamicReply? = nil
   ) async throws {
     let requestPolicy =
       responsePolicy
@@ -244,11 +245,19 @@ actor CodexProvider {
       let developerInstructions: String
       switch outputMode {
       case .ndjson:
-        instructions = sceneStart == .introductionFirst
-          ? ReasoningProvider.productionInstructions(for: requestPolicy)
-          : ReasoningProvider.baseInstructions(for: requestPolicy, sceneStart: sceneStart)
-        developerInstructions =
-          "Emit only the permitted NDJSON assistant units for the current response policy. No tools are authorized for this thread."
+        if dynamicReply != nil {
+          guard requestPolicy.route == .screenGuidance, scene == nil, warmID != nil else {
+            throw DynamicPlanner.invalid
+          }
+          instructions = DynamicPlanner.instructions
+          developerInstructions = "Emit one final decision object. No commentary or tools."
+        } else {
+          instructions = sceneStart == .introductionFirst
+            ? ReasoningProvider.productionInstructions(for: requestPolicy)
+            : ReasoningProvider.baseInstructions(for: requestPolicy, sceneStart: sceneStart)
+          developerInstructions =
+            "Emit only the permitted NDJSON assistant units for the current response policy. No tools are authorized for this thread."
+        }
       case .structuredScene, .structuredUnifiedScene:
         instructions = ReasoningProvider.standaloneStructuredSceneInstructions(for: requestPolicy)
         developerInstructions =
@@ -316,6 +325,7 @@ actor CodexProvider {
       ]
       if let effort = routing.effort { turnParams["effort"] = .string(effort) }
       if let schema = outputMode.schema { turnParams["outputSchema"] = schema }
+      if dynamicReply != nil { turnParams["outputSchema"] = DynamicPlanner.schema }
       if measureSceneLatency {
         // Explicit diagnostic profile only. Count bytes without retaining any
         // prompt content in timing events. The input count covers the serialized
@@ -414,7 +424,21 @@ actor CodexProvider {
               throw ProviderError.message("Codex output exceeded the bounded response budget.")
             }
           }
-          if outputMode == .ndjson {
+          if let dynamicReply {
+            // Reuse the guidance transport and its request/thread/turn fences,
+            // but never pass an action through a permissive text preview decoder.
+            if method == "turn/started", params?["threadId"]?.string == threadID,
+              let id = params?["turn"]?["id"]?.string {
+              try ndjson.bind(turnID: id)
+            }
+            if method == "item/completed", ndjson.matchesTurn(params),
+              let item = params?["item"], item["type"]?.string == "agentMessage" {
+              let phase = item["phase"]
+              guard phase == nil || phase == .null || phase == .string("final_answer"),
+                let text = item["text"]?.string else { throw DynamicPlanner.invalid }
+              try await dynamicReply.accept(text)
+            }
+          } else if outputMode == .ndjson {
             try await ndjson.receive(
               method: method, params: params, onUnit: deliverUnit, onText: onText,
               onRejectedLine: onRejectedLine, onSceneLineDecoded: onSceneLineDecoded)
@@ -451,7 +475,10 @@ actor CodexProvider {
             break
           }
         }
-        if outputMode.isStructured {
+        if let dynamicReply {
+          guard sawCompleted else { throw DynamicPlanner.invalid }
+          _ = try await dynamicReply.read()
+        } else if outputMode.isStructured {
           guard sawCompleted else {
             throw ProviderError.message("Codex ended before the structured turn completed.")
           }
@@ -475,7 +502,7 @@ actor CodexProvider {
         }
         let acceptedUnits =
           outputMode.isStructured ? structured.acceptedUnits : ndjson.acceptedUnits
-        guard sawCompleted, acceptedUnits > 0 else {
+        guard sawCompleted, dynamicReply != nil || acceptedUnits > 0 else {
           throw ProviderError.message(
             "Codex ended before a complete teaching response was accepted.")
         }

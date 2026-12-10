@@ -72,6 +72,52 @@ import Testing
     }
   }
 
+  @Test func dynamicPlannerUsesFreshImagesAndIsolatedCompletedDecisions() async throws {
+    try await withFixture(mode: "dynamic") { fixture, provider in
+      let planner = DynamicPlanner(
+        codex: provider, executable: fixture.executable.path, model: "",
+        guidanceModel: .terra, sessionID: UUID())
+      try await planner.prepare()
+      let route = try await planner.decide(
+        task: "Please set up my project", app: "Example", history: [],
+        screen: nil, controls: "excluded-private-control")
+      #expect(route == .inspect)
+      let frame = ScreenEvidence(
+        frameID: UUID(), revision: 1, capturedAt: 1, displayID: 1, foregroundPID: 73,
+        foregroundName: "Example", screenRect: .zero, image: Data([1, 2, 3]), semanticText: "")
+      let next = try await planner.decide(
+        task: "Please set up my project", app: "Example", history: ["Opened project"],
+        screen: frame, controls: "9 New project")
+      #expect(next == .press(9))
+      await planner.close()
+      let requests = try fixture.requests()
+      #expect(fixture.count("initialize", in: requests) == 1)
+      let turns = fixture.parameters("turn/start", in: requests)
+      try #require(turns.count == 2)
+      #expect(turns.allSatisfy { $0["outputSchema"] != nil })
+      #expect(turns.allSatisfy { $0["model"] as? String == "gpt-5.6-terra" })
+      let first = try #require(turns[0]["input"] as? [[String: Any]])
+      let second = try #require(turns[1]["input"] as? [[String: Any]])
+      #expect(first.count == 1)
+      #expect(first.first?["text"] as? String != nil)
+      #expect((first.first?["text"] as? String)?.contains("excluded-private-control") == false)
+      #expect((second.first?["text"] as? String)?.contains("9 New project") == true)
+      #expect(second.last?["url"] as? String == "data:image/jpeg;base64,AQID")
+    }
+  }
+
+  @Test func dynamicPlannerRejectsFailedTurnEvenAfterValidFinalItem() async throws {
+    try await withFixture(mode: "dynamic-failed") { fixture, provider in
+      let planner = DynamicPlanner(
+        codex: provider, executable: fixture.executable.path, model: "",
+        guidanceModel: .terra, sessionID: UUID())
+      await #expect(throws: ProviderError.self) {
+        try await planner.decide(
+          task: "Set up my project", app: "Example", history: [], screen: nil, controls: "")
+      }
+    }
+  }
+
   @Test func prewarmHasNoThreadTurnOrModelRequest() async throws {
     try await withFixture { fixture, provider in
       let id = UUID()
@@ -464,16 +510,19 @@ private struct GuidanceProcessFixture: Sendable {
               break
           if result is not None: emit({"id":rid,"result":result})
           if method == "turn/start":
-              if mode == "stale-tail" and old is not None:
+              if mode in ("stale-tail","dynamic") and old is not None:
                   event("item/agentMessage/delta",dict(old,itemId="stale",delta="untrusted old tail"))
                   event("item/completed",dict(old,item={"id":"stale","type":"agentMessage","text":"old"}))
                   event("turn/completed",{"threadId":old["threadId"],"turn":{"id":old["turnId"],"status":"completed"}})
               scope={"threadId":thread,"turnId":turn}
               text=json.dumps({"type":"text","text":"public response "+str(turn_count)},separators=(",",":"))+"\n"
+              if mode in ("dynamic","dynamic-failed"):
+                  text=json.dumps({"op":"inspect" if turn_count==1 else "press",
+                      "id":0 if turn_count==1 else 9,"value":"","body":""})
               event("item/started",dict(scope,item={"id":item,"type":"agentMessage","phase":"final_answer"}))
               event("item/agentMessage/delta",dict(scope,itemId=item,delta=text))
               event("item/completed",dict(scope,item={"id":item,"type":"agentMessage","phase":"final_answer","text":text}))
-              event("turn/completed",{"threadId":thread,"turn":{"id":turn,"status":"completed"}})
+              event("turn/completed",{"threadId":thread,"turn":{"id":turn,"status":"failed" if mode=="dynamic-failed" else "completed"}})
               old=scope
               if mode == "exit-after-turn": sys.exit(0)
       """#

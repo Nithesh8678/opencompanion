@@ -1,0 +1,382 @@
+import AppKit
+import ImageIO
+
+enum DynamicOutcome: Equatable {
+  case finished(String)
+  case chat, guide
+}
+
+protocol TaskDeciding: Sendable {
+  func decide(
+    task: String, app: String, history: [String], screen: ScreenEvidence?, controls: String
+  ) async throws -> DynamicDecision
+}
+extension DynamicPlanner: TaskDeciding {}
+
+protocol TaskDesktop: Actor {
+  func observe(pid: pid_t) throws -> DynamicFrame
+  func perform(_ action: DynamicAction, in frame: DynamicFrame, approved: Bool) throws -> String
+  func cancel()
+}
+extension DynamicDesktop: TaskDesktop {}
+
+/// Compare a small luminance sample so a blinking caret need not invalidate an
+/// entire decision. This is an additional check. AX identity is always revalidated.
+enum TaskPixels {
+  static func similar(_ a: Data, _ b: Data) -> Bool {
+    if a == b { return true }
+    func sample(_ data: Data) -> [UInt8]? {
+      guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        let image = CGImageSourceCreateThumbnailAtIndex(
+          source, 0,
+          [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128,
+          ] as CFDictionary)
+      else { return nil }
+      var result = [UInt8](repeating: 0, count: 96 * 64)
+      return result.withUnsafeMutableBytes { bytes -> Bool in
+        guard
+          let context = CGContext(
+            data: bytes.baseAddress, width: 96, height: 64, bitsPerComponent: 8,
+            bytesPerRow: 96, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 96, height: 64))
+        return true
+      } ? result : nil
+    }
+    guard let x = sample(a), let y = sample(b) else { return false }
+    return zip(x, y).lazy.filter { abs(Int($0.0) - Int($0.1)) > 20 }.prefix(18).count < 18
+  }
+}
+
+@MainActor
+final class DynamicTaskRunner {
+  typealias Capture = @MainActor (pid_t, CGRect) async throws -> ScreenEvidence
+  private let planner: any TaskDeciding
+  private let desktop: any TaskDesktop
+  private let capture: Capture
+  private let allowedPID: pid_t?
+  private let foreground: () -> pid_t?
+  private let voice = VoiceActionSession()
+  private var dialog: NSAlert?
+  private var cancelled = false
+  private(set) var verifiedCompletion = false
+  var status: ((String) -> Void)?
+  var point: ((CGRect) -> Void)?
+
+  init(
+    planner: any TaskDeciding, capture: @escaping Capture, allowedPID: pid_t? = nil,
+    desktop: (any TaskDesktop)? = nil, foreground: (() -> pid_t?)? = nil
+  ) {
+    self.planner = planner
+    self.capture = capture
+    self.allowedPID = allowedPID
+    self.desktop = desktop ?? DynamicDesktop()
+    self.foreground = foreground ?? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+  }
+
+  func cancel() {
+    cancelled = true
+    voice.cancel()
+    if let dialog, NSApp.modalWindow === dialog.window { NSApp.abortModal() }
+    Task { [desktop] in await desktop.cancel() }
+  }
+
+  private func check(_ pid: pid_t?) throws {
+    try Task.checkCancellation()
+    guard !cancelled else { throw CancellationError() }
+    if let pid {
+      guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+        allowedPID == nil || allowedPID == pid, foreground() == pid
+      else {
+        throw VoiceDesktopFailure(
+          "The foreground app changed. I stopped before taking another step.")
+      }
+      if allowedPID == nil, let app = NSRunningApplication(processIdentifier: pid),
+        Self.restricted(app.bundleURL?.deletingPathExtension().lastPathComponent ?? "")
+      {
+        throw VoiceDesktopFailure(
+          "I can’t operate this sensitive app. Complete this step yourself.")
+      }
+    }
+  }
+
+  private static func restricted(_ name: String) -> Bool {
+    name.range(
+      of:
+        #"terminal|iterm|wezterm|ghostty|script editor|automator|shortcuts|keychain|password|system settings|activity monitor|disk utility|console|securityagent|wallet|alacritty|warp|kitty"#,
+      options: [.regularExpression, .caseInsensitive]) != nil
+  }
+
+  private func approve(_ description: String, pid: pid_t?) async throws -> Bool {
+    guard allowedPID == nil else {
+      throw VoiceDesktopFailure("Practice runs cannot approve actions.")
+    }
+    try check(pid)
+    let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+    let alert = NSAlert()
+    alert.messageText = "Allow this step?"
+    alert.informativeText = description
+    alert.addButton(withTitle: "Stop")
+    alert.addButton(withTitle: "Continue")
+    dialog = alert
+    NSApp.activate()
+    let result = alert.runModal()
+    dialog = nil
+    guard result == .alertSecondButtonReturn else { return false }
+    try Task.checkCancellation()
+    guard !cancelled else { throw CancellationError() }
+    if let app {
+      guard !app.isTerminated, app.activate(options: []) else { return false }
+      for _ in 0..<30 {
+        if foreground() == pid { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+    }
+    try check(pid)
+    return true
+  }
+
+  private func describe(_ frame: DynamicFrame) -> String {
+    let rows: [[String: Any]] = frame.controls.prefix(180).map { c in
+      [
+        "id": c.id, "role": c.role, "label": String(c.label.prefix(140)),
+        "press": c.canPress, "fill": c.canFill, "scroll": c.canScroll, "selected": c.selected,
+        "xywh": [
+          c.bounds.minX - frame.windowBounds.minX, c.bounds.minY - frame.windowBounds.minY,
+          c.bounds.width, c.bounds.height,
+        ].map { Int($0.rounded()) },
+      ]
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+    else { return "[]" }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  /// Predictions can save a round trip only after a new control appears on a changed page.
+  /// Never borrow an old id, approve an effect, or manufacture a field value.
+  private struct Hint {
+    let label: String
+    let text: String?
+    let previous: DynamicFrame
+    let image: Data
+    func resolve(_ frame: DynamicFrame, screen: ScreenEvidence, goal: String) -> DynamicDecision? {
+      let key = VoiceControl.key(label)
+      let matches = frame.controls.filter { VoiceControl.key($0.label) == key }
+      guard previous.pid == frame.pid, image != screen.image, matches.count == 1,
+        !previous.controls.contains(where: { VoiceControl.key($0.label) == key }),
+        let control = matches.first
+      else { return nil }
+      let action: DynamicAction
+      if let text {
+        guard goal.contains(text) else { return nil }
+        action = .fill(control.id, text)
+      } else {
+        action = .press(control.id)
+      }
+      guard !frame.requiresApproval(action), (try? frame.validate(action, approved: false)) != nil
+      else { return nil }
+      if let text { return .fill(control.id, text) }
+      return .press(control.id)
+    }
+  }
+
+  private func fresh(_ previous: ScreenEvidence, frame: DynamicFrame) async throws -> Bool {
+    try check(frame.pid)
+    let next = try await capture(frame.pid, frame.windowBounds)
+    try check(frame.pid)
+    guard next.foregroundPID == frame.pid, next.windowID == previous.windowID,
+      next.screenRect == previous.screenRect
+    else { return false }
+    return await Task.detached(priority: .userInitiated) {
+      TaskPixels.similar(previous.image, next.image)
+    }.value
+  }
+
+  func run(goal: String, origin: pid_t?, initial: DynamicDecision? = nil) async throws
+    -> DynamicOutcome
+  {
+    defer { cancel() }
+    var pid = origin
+    var history: [String] = []
+    var decision = initial
+    var hint: Hint?
+    var seen = Set<String>()
+    var waits = 0
+    var changes = 0
+    var observedAction = false
+    let deadline = ContinuousClock.now + .seconds(180)
+    if decision == nil {
+      status?("Understanding your request")
+      decision = try await planner.decide(
+        task: goal, app: "", history: [], screen: nil, controls: "")
+    }
+    for _ in 0..<24 {
+      guard ContinuousClock.now < deadline else {
+        throw VoiceDesktopFailure("The task timed out. Check the last visible step.")
+      }
+      try check(nil)
+      var observation: (DynamicFrame, ScreenEvidence)?
+      if decision == nil || decision == .inspect {
+        guard let target = pid else {
+          throw VoiceDesktopFailure("Bring the app you want me to use to the front.")
+        }
+        try check(target)
+        status?("Checking the current window")
+        let frame = try await desktop.observe(pid: target)
+        guard frame.pid == target else { throw VoiceDesktopFailure("The window changed.") }
+        try check(target)
+        let screen = try await capture(target, frame.windowBounds)
+        try check(target)
+        guard screen.foregroundPID == target, screen.windowID != nil, !screen.image.isEmpty else {
+          throw VoiceDesktopFailure("I couldn’t verify the focused window.")
+        }
+        observation = (frame, screen)
+        if let next = hint?.resolve(frame, screen: screen, goal: goal) {
+          decision = next
+        } else {
+          decision = try await planner.decide(
+            task: goal, app: screen.foregroundName, history: history,
+            screen: screen, controls: describe(frame))
+        }
+        hint = nil
+        try check(target)
+      }
+      guard let step = decision else { throw VoiceDesktopFailure("No next step was returned.") }
+      decision = nil
+      try check(nil)
+      guard ContinuousClock.now < deadline else { throw VoiceDesktopFailure("This step expired.") }
+      switch step {
+      case .chat, .guide:
+        guard history.isEmpty else {
+          return .finished("I stopped after the last action. Check the current window.")
+        }
+        return step == .chat ? .chat : .guide
+      case .blocked(let reason): return .finished(reason)
+      case .inspect: throw VoiceDesktopFailure("I couldn’t identify the next control.")
+      case .wait:
+        waits += 1
+        guard waits <= 3 else {
+          throw VoiceDesktopFailure("The expected change didn’t appear. I stopped.")
+        }
+        try await Task.sleep(for: .milliseconds(220))
+      case .open(let name):
+        guard allowedPID == nil, !Self.restricted(name),
+          seen.insert("app " + name.lowercased()).inserted
+        else {
+          throw VoiceDesktopFailure("I couldn’t safely switch to that app.")
+        }
+        let launcher = VoiceAppLauncher()
+        guard let url = try await launcher.installedApplication(named: name),
+          !Self.restricted(url.lastPathComponent)
+        else {
+          throw VoiceDesktopFailure("I couldn’t uniquely identify that installed app.")
+        }
+        if !history.isEmpty || goal.range(of: name, options: .caseInsensitive) == nil {
+          guard
+            try await approve(
+              "Open " + url.deletingPathExtension().lastPathComponent
+                + " and inspect its window for this request?", pid: pid)
+          else { return .finished("Stopped before opening the app.") }
+        }
+        try check(nil)
+        status?("Opening " + name)
+        pid = try await launcher.open(url)
+        history.append("Opened " + name + ". Check its current state.")
+      case .message(let recipient, let body):
+        guard allowedPID == nil, let target = pid else {
+          throw VoiceDesktopFailure("No message destination is available.")
+        }
+        try check(target)
+        guard
+          try await approve(
+            "Prepare a draft for " + recipient + "?\n\n" + body
+              + "\n\nSending requires separate review.", pid: target)
+        else { return .finished("Stopped before drafting.") }
+        return .finished(
+          try await voice.execute(.message(recipient: recipient, body: body), pid: target))
+      case .play(let query):
+        guard allowedPID == nil, let target = pid else {
+          throw VoiceDesktopFailure("No player is available.")
+        }
+        try check(target)
+        return .finished(try await voice.execute(.play(query), pid: target))
+      case .done(let proof):
+        guard let (frame, screen) = observation else {
+          throw VoiceDesktopFailure("Completion requires a fresh window check.")
+        }
+        guard try await fresh(screen, frame: frame) else {
+          changes += 1
+          guard changes <= 3 else {
+            throw VoiceDesktopFailure("The window kept changing. I couldn’t confirm completion.")
+          }
+          continue
+        }
+        try check(frame.pid)
+        verifiedCompletion = true
+        return .finished(proof)
+      case .press, .pressThen, .fill, .scroll:
+        guard let (frame, screen) = observation else {
+          throw VoiceDesktopFailure("An action needs current window evidence.")
+        }
+        let action: DynamicAction
+        switch step {
+        case .press(let id), .pressThen(let id, _, _): action = .press(id)
+        case .fill(let id, let value): action = .fill(id, value)
+        case .scroll(let id, let down): action = .scroll(id, down: down)
+        default: throw VoiceDesktopFailure("Unsupported step.")
+        }
+        let control = try frame.validate(action, approved: true)
+        let description: String
+        switch action {
+        case .press: description = "Press “" + control.label + "”"
+        case .fill(_, let value): description = "Enter “" + value + "” in “" + control.label + "”"
+        case .scroll(_, let down): description = down ? "Scroll down" : "Scroll up"
+        }
+        let key = "\(frame.pid) \(screen.windowID ?? 0) \(control.bounds) \(description)"
+        if case .scroll = action {
+        } else if seen.contains(key) {
+          throw VoiceDesktopFailure(
+            "The same step came back without verified progress. I stopped before repeating it.")
+        }
+        var review = frame.requiresApproval(action)
+        if case .fill(_, let value) = action,
+          goal.range(of: value, options: .caseInsensitive) == nil
+        {
+          review = true
+        }
+        if review {
+          guard
+            try await approve(description + " in " + screen.foregroundName + "?", pid: frame.pid)
+          else { return .finished("Stopped before the next step.") }
+        }
+        guard try await fresh(screen, frame: frame) else {
+          changes += 1
+          guard changes <= 3 else {
+            throw VoiceDesktopFailure("The window kept changing. I stopped before acting.")
+          }
+          continue
+        }
+        try check(frame.pid)
+        point?(control.bounds)
+        status?(description)
+        try check(frame.pid)
+        let result = try await desktop.perform(action, in: frame, approved: review)
+        if case .pressThen(_, let label, let text) = step {
+          hint = Hint(label: label, text: text, previous: frame, image: screen.image)
+        }
+        seen.insert(key)
+        observedAction = true
+        history.append(String((description + ". " + result).prefix(380)))
+        waits = 0
+        try await Task.sleep(for: .milliseconds(85))
+      }
+    }
+    throw VoiceDesktopFailure(
+      observedAction
+        ? "I reached the step limit. Check the last change before continuing."
+        : "I couldn’t verify a safe next step.")
+  }
+}

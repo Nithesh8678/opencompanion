@@ -153,6 +153,10 @@ final class VoiceAppLauncher {
     pending = nil
     candidate = nil
     guard let name = VoiceActionIntent.applicationName(text) else { return nil }
+    return try await installedApplication(named: name)
+  }
+
+  func installedApplication(named name: String) async throws -> URL? {
     let apps = await catalog()
     try Task.checkCancellation()
     return try Self.match(name, apps: apps, partial: false)

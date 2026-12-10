@@ -67,6 +67,13 @@ final class VoiceActionSession {
     launcher.update(text)
   }
 
+  var launchedURL: URL? { launcher.launchedURL }
+
+  func canResolve(_ text: String) async throws -> Bool {
+    if VoiceActionIntent.hasExplicitOpen(text) { return try await launcher.resolve(text) != nil }
+    return VoiceActionIntent.plan(text) != nil || VoiceShortcutAction.name(text) != nil
+  }
+
   func released() { launcher.update("") }
 
   func cancel() {
@@ -109,7 +116,7 @@ final class VoiceActionSession {
     }
     guard let plan = VoiceActionIntent.plan(text), let intent = plan.last else {
       return
-        "Try open, type, search, play, message or run shortcut. Switch to Guide for step-by-step help."
+        "Try open, type, search, play, message or run shortcut. Ask for step-by-step help if you want guidance."
     }
     let pid: pid_t
     if VoiceActionIntent.hasExplicitOpen(text) {
@@ -141,6 +148,12 @@ final class VoiceActionSession {
     }
     try Task.checkCancellation()
     guard foreground() == pid else { return "The active app changed. I stopped." }
+    return try await execute(intent, pid: pid)
+  }
+
+  func execute(_ intent: VoiceActionIntent, pid: pid_t) async throws -> String {
+    try Task.checkCancellation()
+    guard foreground() == pid else { throw VoiceDesktopFailure("The active app changed.") }
     switch intent {
     case .open: return "Opened the app."
     case .type(let text): return try await desktop.type(pid: pid, text: text)

@@ -137,4 +137,42 @@ import Testing
     #expect(visible("explanation.clear").isEmpty)
     #expect(model.scene == circuit)
   }
+
+  @Test(
+    .enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_MOUNTED_LESSON"] == "1"))
+  func clearDuringStreamingRevokesTheLessonBeforeLaterPartsCanMount() async throws {
+    _ = NSApplication.shared
+    let screen = try #require(NSScreen.main)
+    let workspace = LessonWorkspace(observeOrbitInput: false)
+    let model = AppModel(
+      acceptanceMode: true, guidanceForegroundPID: { 42 },
+      responseStream: { _, emit, _ in
+        try await emit(TeachingFixture.step(0))
+        try await Task.sleep(for: .seconds(3))
+        try await emit(TeachingFixture.step(1))
+      })
+    defer {
+      workspace.clear()
+      model.stop()
+    }
+    model.configuration.speechEnabled = false
+    model.onSceneReady = { [weak model] in
+      guard let model, let document = model.explanationDisplayDocument else { return }
+      workspace.show(document: document, on: screen, model: model)
+    }
+    model.input = "Explain how a lever works visually in 3D"
+    model.send()
+    let deadline = ContinuousClock.now + .seconds(4)
+    while workspace.frames.isEmpty && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(workspace.clearFrame != nil && model.busy)
+    let generation = model.taskGeneration
+    workspace.clear()
+    try await Task.sleep(for: .milliseconds(160))
+    #expect(model.taskGeneration > generation)
+    #expect(!model.busy && !model.presentingExplanation)
+    #expect(workspace.frames.isEmpty && workspace.clearFrame == nil)
+    #expect(model.scene?.nodes.contains { $0.id == "part1" } != true)
+  }
 }

@@ -257,6 +257,7 @@ enum ExplanationOverlayLayout {
     dismiss()
     guard availability.canPresent else { return }
     retained = false
+    writingGeneration = model?.taskGeneration
     documentID = document.id
     if let model, model.replayedDrawingID != nil { replayGeneration = model.taskGeneration }
     presentationLease = UUID()
@@ -276,7 +277,6 @@ enum ExplanationOverlayLayout {
     else { return }
     let view = RetainedCanvasView(frame: CGRect(origin: .zero, size: frames.stage.size))
     view.presentation = .passiveOverlay
-    writingGeneration = model?.taskGeneration
     model?.lessonWritingPending = { [weak self] in self?.isWriting == true }
     boards.onWritingPoint = { [weak self] point in self?.write(point) }
     view.enableLessonWriting(paused: { [weak self] in
@@ -556,7 +556,7 @@ enum ExplanationOverlayLayout {
   private func refresh() {
     guard let documentID, let model else { return }
     if retained { return }
-    if onPanelsChanged != nil, canvas != nil, writingGeneration != model.taskGeneration {
+    if onPanelsChanged != nil, writingGeneration != model.taskGeneration {
       retainPresentation()
       return
     }

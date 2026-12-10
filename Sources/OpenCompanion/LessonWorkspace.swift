@@ -23,7 +23,12 @@ import CompanionCore
     document: SceneDocument, on screen: NSScreen, model: AppModel,
     configure: (ExplanationOverlay) -> Void = { _ in }
   ) -> ExplanationOverlay {
-    current?.retainPresentation()
+    if let previous = current, !previous.hasPanels {
+      previous.shutdown()
+      lessons.removeLast()
+    } else {
+      current?.retainPresentation()
+    }
     preferredScreen = screen
     let lesson = ExplanationOverlay(model: model, observeOrbitInput: observeOrbitInput) {
       [weak self] in self?.clear()

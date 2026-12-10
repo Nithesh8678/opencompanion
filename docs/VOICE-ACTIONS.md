@@ -10,7 +10,7 @@ Hold **Control + Option**, describe your goal and release. You can also type a f
 
 After opening a player, keep it in front and ask for a song. Each hold identifies the current app again. The native path separates the title and artist, looks for a matching result, reveals Search if necessary and searches by title. It checks the artist before pressing Play. It can replace its own recent media query in the same unchanged search field. It leaves other existing text alone. A Pause control is evidence of player state. Audible output depends on the player and audio device.
 
-If native lookup misses before playback, the screen planner can continue from the current results. It receives the original goal and a fresh focused-window screenshot. It can choose among visible controls using their positions. It stops when it cannot establish a safe next step. A Play press with an uncertain result does not trigger another native attempt.
+If native lookup misses before playback, the screen planner can continue from the current results. It receives the original goal and a fresh focused-window screenshot. The app checks window identity, takes the screenshot and then reads the controls, so results that appeared during capture can be targeted. For plain Play buttons, local text recognition can match the adjacent title and artist. A fresh Pause state on that same row can verify the change. Otherwise the planner can choose among visible controls using their positions. It stops when it cannot establish a safe next step. A Play press with an uncertain result does not trigger another native attempt.
 
 ## Open a service without installing it
 

@@ -48,7 +48,14 @@ private actor ScriptedDesktop: TaskDesktop {
   private(set) var effects: [DynamicAction] = []
   init(_ steps: [[DynamicControl]]) { self.steps = steps }
 
+  private var captured = false
+  func captureBounds(pid: pid_t) -> CGRect {
+    captured = false
+    return practiceBounds
+  }
+  func didCapture() { captured = true }
   func observe(pid: pid_t) throws -> DynamicFrame {
+    guard captured else { throw UnexpectedCall() }
     guard pid == practicePID, !steps.isEmpty else { throw UnexpectedCall() }
     let frame = DynamicFrame(
       id: UUID(), pid: pid, controls: steps[min(effects.count, steps.count - 1)],
@@ -106,12 +113,15 @@ private final class PracticeTask {
 
   lazy var planner = ScriptedDecisions(script) { [weak self] i in self?.beforeDecision?(i) }
 
-  lazy var runner: DynamicTaskRunner = {
+  lazy var runner = makeRunner()
+
+  private func makeRunner() -> DynamicTaskRunner {
     let runner = DynamicTaskRunner(
       planner: planner,
       capture: { [weak self] pid, bounds in
         guard let self, pid == practicePID, bounds == practiceBounds else { throw UnexpectedCall() }
         let count = await self.desktop.effects.count
+        await self.desktop.didCapture()
         self.captures += 1
         return ScreenEvidence(
           frameID: UUID(), revision: 0, capturedAt: ProcessInfo.processInfo.systemUptime,
@@ -122,7 +132,7 @@ private final class PracticeTask {
       }, allowedPID: practicePID, desktop: desktop, foreground: { [weak self] in self?.foreground })
     runner.point = { [weak self] in self?.points.append($0) }
     return runner
-  }()
+  }
 
   func run(_ initial: DynamicDecision? = .inspect) async throws -> DynamicOutcome {
     try await runner.run(goal: goal, origin: practicePID, initial: initial)

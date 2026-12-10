@@ -152,18 +152,39 @@ actor DynamicDesktop {
     let expires: ContinuousClock.Instant
   }
   private var latest: Snapshot?
+  private var capturing: (window: AXUIElement, title: String)?
+
+  func captureBounds(pid: pid_t) throws -> CGRect {
+    latest = nil
+    capturing = nil
+    let (window, title) = try permittedWindow(pid)
+    guard let position = VoiceAX.attribute(window, "AXPosition"),
+      let size = VoiceAX.attribute(window, "AXSize"), let rect = bounds(position, size)
+    else { throw VoiceDesktopFailure("I couldn’t read the focused window bounds.") }
+    capturing = (window, title)
+    return rect
+  }
   private static let keys = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXPosition",
     "AXSize", "AXEnabled", "AXHidden", "AXProtectedContent", "AXSelected",
   ]
   func observe(pid: pid_t) throws -> DynamicFrame {
     latest = nil
+    defer { capturing = nil }
     let snapshot = try scan(pid)
+    guard let capturing, CFEqual(capturing.window, snapshot.window),
+      capturing.title == snapshot.title
+    else {
+      throw VoiceDesktopFailure("The focused window changed during capture.")
+    }
     latest = snapshot
     return snapshot.frame
   }
 
-  func cancel() { latest = nil }
+  func cancel() {
+    latest = nil
+    capturing = nil
+  }
 
   private func writable(_ element: AXUIElement, _ key: String) -> Bool {
     var allowed = DarwinBoolean(false)
@@ -202,7 +223,7 @@ actor DynamicDesktop {
     return []
   }
 
-  private func scan(_ pid: pid_t) throws -> Snapshot {
+  private func permittedWindow(_ pid: pid_t) throws -> (AXUIElement, String) {
     let window = try VoiceAX.window(pid)
     guard let app = NSRunningApplication(processIdentifier: pid),
       DynamicPolicy.permittedApp(app.bundleIdentifier ?? "")
@@ -213,6 +234,11 @@ actor DynamicDesktop {
     guard title.isEmpty || DynamicPolicy.allowed(title) else {
       throw VoiceDesktopFailure("I can’t automate a restricted window.")
     }
+    return (window, title)
+  }
+
+  private func scan(_ pid: pid_t) throws -> Snapshot {
+    let (window, title) = try permittedWindow(pid)
     let deadline = ContinuousClock.now + .milliseconds(600)
     var windowBounds = CGRect.zero
     var controls = [DynamicControl]()

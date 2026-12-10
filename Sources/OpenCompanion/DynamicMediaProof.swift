@@ -12,12 +12,15 @@ enum DynamicMediaProof {
     let confidence: Float
   }
 
-  static func target(goal: String, frame: DynamicFrame, screen: ScreenEvidence) async -> Int? {
+  static func target(
+    goal: String, frame: DynamicFrame, screen: ScreenEvidence, playing: Bool = false
+  ) async -> Int? {
     guard case .play(let query) = VoiceActionIntent.parse(goal) else { return nil }
     let media = VoiceMediaRequest(query)
     let window = frame.windowBounds
     let buttons = frame.controls.filter {
-      $0.role == "AXButton" && $0.canPress && VoiceControl.key($0.label) == "play"
+      $0.role == "AXButton" && $0.canPress
+        && VoiceControl.key($0.label) == (playing ? "pause" : "play")
     }
     guard media.artist != nil, (1...8).contains(buttons.count), !Task.isCancelled,
       frame.pid == screen.foregroundPID, screen.windowID != nil,
@@ -64,7 +67,7 @@ enum DynamicMediaProof {
     guard let artist = media.artist, !artist.isEmpty, !media.title.isEmpty else { return nil }
     let labels = lines.filter {
       !(button.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY))
-        && VoiceControl.key($0.text) == "play")
+        && ["play", "pause"].contains(VoiceControl.key($0.text)))
     }.sorted { $0.bounds.minX < $1.bounds.minX }
     guard let first = labels.first, let last = labels.last,
       labels.allSatisfy({

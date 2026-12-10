@@ -14,6 +14,7 @@ protocol TaskDeciding: Sendable {
 extension DynamicPlanner: TaskDeciding {}
 
 protocol TaskDesktop: Actor {
+  func captureBounds(pid: pid_t) throws -> CGRect
   func observe(pid: pid_t) throws -> DynamicFrame
   func perform(_ action: DynamicAction, in frame: DynamicFrame, approved: Bool) throws -> String
   func cancel()
@@ -197,6 +198,26 @@ final class DynamicTaskRunner {
     return candidates.first?.id
   }
 
+  /// Results often appear while ScreenCaptureKit is taking a screenshot.
+  /// Bind controls after the pixels arrive, keeping the same native window
+  /// and geometry throughout. Dispatch still requires a fresh visual check.
+  private func observe(_ pid: pid_t) async throws -> (DynamicFrame, ScreenEvidence) {
+    try check(pid)
+    let bounds = try await desktop.captureBounds(pid: pid)
+    try check(pid)
+    let screen = try await capture(pid, bounds)
+    try check(pid)
+    guard screen.foregroundPID == pid, screen.windowID != nil, !screen.image.isEmpty else {
+      throw VoiceDesktopFailure("I couldn’t verify the focused window.")
+    }
+    let frame = try await desktop.observe(pid: pid)
+    try check(pid)
+    guard frame.pid == pid, frame.windowBounds == bounds else {
+      throw VoiceDesktopFailure("The focused window moved during capture.")
+    }
+    return (frame, screen)
+  }
+
   private func fresh(_ previous: ScreenEvidence, frame: DynamicFrame) async throws -> Bool {
     try check(frame.pid)
     let next = try await capture(frame.pid, frame.windowBounds)
@@ -234,14 +255,7 @@ final class DynamicTaskRunner {
       guard let self else { throw CancellationError() }
       try self.check(pid)
       self.previewAttempts += 1
-      let frame = try await self.desktop.observe(pid: pid)
-      guard frame.pid == pid else { throw CancellationError() }
-      try self.check(pid)
-      let screen = try await self.capture(pid, frame.windowBounds)
-      try self.check(pid)
-      guard screen.foregroundPID == pid, screen.windowID != nil, !screen.image.isEmpty else {
-        throw CancellationError()
-      }
+      let (frame, screen) = try await self.observe(pid)
       let step = try await self.planner.decide(
         task: goal, app: screen.foregroundName, history: [], screen: screen,
         controls: self.describe(frame))
@@ -266,6 +280,7 @@ final class DynamicTaskRunner {
     var redirectedPlayback = false
     var requestedNewDecision = false
     var enteredMediaSearch = false
+    var playedRow: (window: UInt32?, bounds: CGRect)?
     var dispatchedPlay = false
     let media: VoiceMediaRequest?
     if case .play(let query) = VoiceActionIntent.plan(goal)?.last {
@@ -323,16 +338,20 @@ final class DynamicTaskRunner {
           try check(target)
         }
         status?("Checking the current window")
-        let frame = try await desktop.observe(pid: target)
-        guard frame.pid == target else { throw VoiceDesktopFailure("The window changed.") }
-        try check(target)
-        let screen = try await capture(target, frame.windowBounds)
-        try check(target)
-        guard screen.foregroundPID == target, screen.windowID != nil, !screen.image.isEmpty else {
-          throw VoiceDesktopFailure("I couldn’t verify the focused window.")
-        }
+        let (frame, screen) = try await observe(target)
         if let website { try await launcher.waitForWebsite(website, pid: target) }
         observation = (frame, screen)
+        if let playedRow, screen.windowID == playedRow.window,
+          let id = await DynamicMediaProof.target(
+            goal: goal, frame: frame, screen: screen, playing: true),
+          frame.controls.first(where: { $0.id == id })?.bounds == playedRow.bounds,
+          try await fresh(screen, frame: frame)
+        {
+          if let website { try await launcher.waitForWebsite(website, pid: target) }
+          try check(target)
+          verifiedCompletion = true
+          return .finished("The requested title and artist now show Pause.")
+        }
         // A fresh row match can skip a model turn. Never infer playback from
         // the click or repeat it while waiting for the player to change state.
         if media != nil, !dispatchedPlay, nativeLookupMissed || website != nil,
@@ -565,6 +584,7 @@ final class DynamicTaskRunner {
         enteredMediaSearch = false
         if media != nil, case .press = action {
           dispatchedPlay = isPlay
+          if isPlay { playedRow = (screen.windowID, control.bounds) }
           enteredMediaSearch = ["browse", "search", "find", "open search", "show search"].contains(
             label)
         }

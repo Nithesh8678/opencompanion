@@ -177,6 +177,17 @@ struct DynamicTaskRunnerTests {
     #expect(await task.desktop.effects == [.press(1), .fill(2, "Amber Lantern")])
   }
 
+  @Test func unreadableFinalFieldRequiresFreshProofWithoutRepeatingWrite() async throws {
+    let task = PracticeTask(
+      [.pressToFill(1, label: "Project name", text: "Amber Lantern"), .done("Verified")],
+      steps: [[PracticeTask.button], [PracticeTask.field], []])
+    let outcome = try await task.run()
+    #expect(outcome == .finished("Verified"))
+    #expect(task.runner.verifiedCompletion)
+    #expect(await task.desktop.effects == [.press(1), .fill(2, "Amber Lantern")])
+    #expect(await task.planner.inputs.map(\.historyCount) == [0, 2])
+  }
+
   @Test func inventedHintValueFallsBackToFreshPlanning() async throws {
     let task = PracticeTask(
       [.pressThen(1, label: "Project name", text: "Invented"), .blocked("Pause")],

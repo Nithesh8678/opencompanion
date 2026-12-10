@@ -34,6 +34,11 @@ struct DynamicPlannerTests {
         #"{"op":"fill","id":7,"value":"A \"quoted\" title: ☀","body":""}"#,
         .fill(7, "A \"quoted\" title: ☀")
       ),
+      (
+        #"{"op":"pressToFill","id":5,"value":"Title","body":"Morning Light"}"#,
+        .pressToFill(5, label: "Title", text: "Morning Light")
+      ),
+      (#"{"op":"fillFinal","id":7,"value":"Morning Light","body":""}"#, .fillFinal(7, "Morning Light")),
       (#"{"op":"scroll","id":1,"value":"down","body":""}"#, .scroll(1, down: true)),
       (#"{"op":"wait","id":0,"value":"","body":""}"#, .wait),
       (
@@ -56,6 +61,11 @@ struct DynamicPlannerTests {
       #"{"op":"press","id":1,"value":" ","body":"name"}"#,
       #"{"op":"press","id":1,"value":"Project","body":"a\nreturn"}"#,
       #"{"op":"press","id":1,"value":"Project","body":"  "}"#,
+      #"{"op":"pressToFill","id":1,"value":"","body":"Hello"}"#,
+      #"{"op":"pressToFill","id":1,"value":"Title","body":""}"#,
+      #"{"op":"pressToFill","id":1,"value":"Title","body":"a\nreturn"}"#,
+      #"{"op":"fillFinal","id":1,"value":"","body":""}"#,
+      #"{"op":"fillFinal","id":1,"value":"Title","body":"extra"}"#,
       #"{"op":"fill","id":1,"value":"Project","body":"extra"}"#,
       #"{"op":"scroll","id":1,"value":"sideways","body":""}"#,
       #"{"op":"fill","id":2,"value":"line\nreturn","body":""}"#,

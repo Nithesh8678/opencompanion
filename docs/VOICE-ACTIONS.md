@@ -10,7 +10,7 @@ Hold **Control + Option**, describe your goal and release. You can also type a f
 
 OpenCompanion recognizes common requests locally. Unfamiliar wording can go to your configured model for interpretation. Intent detection can make mistakes. Say clearly whether you want an explanation or changes.
 
-For a screen task, the Mac inspects the focused window. The model receives the goal, a screenshot, visible control descriptions and recent outcomes. It can propose opening an app, pressing an identified control, filling a blank field or scrolling. The Mac checks the foreground window, screen and native target before acting, then observes the result. A predicted next action can skip a model round trip when a matching control appears on the changed screen and passes local checks. The model needs current visible evidence to report completion. Verify important outcomes independently.
+For a screen task, the Mac inspects the focused window. The model receives the goal, a screenshot, visible control descriptions and recent outcomes. It can propose opening an app, pressing an identified control, filling a blank field or scrolling. The Mac checks the foreground window, screen and native target before acting, then observes the result. A predicted next action can skip a model round trip when a matching control appears on the changed screen and passes local checks. For a simple request that ends with visible text, native readback and independent recognition of that exact text in a fresh field screenshot can confirm completion locally. When either check is insufficient, the planner needs fresh evidence. Saving, submitting and sending need separate verification. Verify important outcomes independently.
 
 The loop has step and time limits. It can stop when an app hides controls, focus changes, evidence conflicts or a step needs your input. Custom canvases and controls missing from Accessibility can be visible in a screenshot yet unavailable for automation. Clear a manually selected capture before asking for a new desktop task.
 
@@ -38,7 +38,7 @@ open -n -W --env "OPENCOMPANION_FIXTURE_CODEX_PATH=$(command -v codex)" \
   /Applications/OpenCompanion.app --args --owned-dynamic-task-acceptance
 ```
 
-Inspect both logs for `OWNED_DYNAMIC_TASK_PASSED` or a failure reason. This sends synthetic window screenshots to the configured model. The check requires two targets, three distinct screens, an independently verified field value and model confirmation. It supplies the request as text and reports preparation separately. It exercises one bounded workflow.
+Inspect both logs for `OWNED_DYNAMIC_TASK_PASSED` or a failure reason. This sends synthetic window screenshots to the configured model. The check requires two targets, three distinct screens, an independently verified field value and completion evidence. Repeat with an additional `--env OPENCOMPANION_PRACTICE_LIBRARY=1` before `--stdout` to exercise a library search field. Both tests inject partial speech 1.2 seconds before release and supply the final transcript. Preparation is timed separately. Neither measures physical speech recognition.
 
 For the older local action check, use `--owned-voice-actions-acceptance` instead. It injects recognition callbacks and a disposable app launch. Play changes a title and Send writes only to memory.
 

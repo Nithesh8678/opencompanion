@@ -39,6 +39,7 @@ final class VoiceActionSession {
   private var work: Task<Void, Never>?
   private var dialog: NSAlert?
   var finished: ((String) -> Void)?
+  var missingControl: ((String, pid_t) -> Void)?
 
   init(
     launcher: (any SpokenLauncher)? = nil,
@@ -93,7 +94,17 @@ final class VoiceActionSession {
     work = Task { [weak self] in
       guard let self, self.token == id else { return }
       let outcome: String
-      do { outcome = try await self.perform(text, final: final) } catch {
+      do { outcome = try await self.perform(text, final: final) } catch let missing
+        as MissingVoiceControl
+      {
+        guard self.token == id, !Task.isCancelled else { return }
+        if self.foreground() == missing.pid, let fallback = self.missingControl {
+          self.cancel()
+          fallback(text, missing.pid)
+          return
+        }
+        outcome = missing.localizedDescription
+      } catch {
         outcome = error.localizedDescription
       }
       guard self.token == id, !Task.isCancelled else { return }

@@ -8,6 +8,17 @@ struct VoiceSendReview: Identifiable, Sendable, Equatable {
   let body: String
 }
 
+/// Missing before the intended effect. Unlike an uncertain write or press,
+/// this permits the host to inspect the current screen for a different path.
+struct MissingVoiceControl: LocalizedError {
+  let pid: pid_t
+  let errorDescription: String?
+  init(_ pid: pid_t, _ reason: String) {
+    self.pid = pid
+    errorDescription = reason
+  }
+}
+
 struct VoiceDesktopFailure: LocalizedError {
   let errorDescription: String?
   init(_ message: String) { errorDescription = message }
@@ -416,7 +427,7 @@ actor VoiceDesktopExecutor {
       current = try await readyFrame(pid)
     } while true
     guard let (frame, index) = field else {
-      throw VoiceDesktopFailure("Open a searchable view with one accessible search field.")
+      throw MissingVoiceControl(pid, "Open a searchable view with one accessible search field.")
     }
     let element = frame.elements[index]
     if VoiceAX.attribute(element, "AXValue") as? String != query {
@@ -446,7 +457,7 @@ actor VoiceDesktopExecutor {
     pending = nil
     try validate(label)
     guard let (frame, i) = try await find(pid, .navigate(label), wait: 450) else {
-      throw VoiceDesktopFailure("I couldn't identify a unique matching navigation tab.")
+      throw MissingVoiceControl(pid, "I couldn't identify a unique matching navigation tab.")
     }
     if !frame.nodes[i].selected { try press(pid, frame, i) }
     let deadline = ContinuousClock.now + .milliseconds(900)
@@ -479,7 +490,7 @@ actor VoiceDesktopExecutor {
       editor = try await find(pid, .editor, wait: 1_500)
     }
     guard let (frame, i) = editor else {
-      throw VoiceDesktopFailure("Open one blank, accessible document editor.")
+      throw MissingVoiceControl(pid, "Open one blank, accessible document editor.")
     }
     try write(pid, frame, i, text, goal: .editor)
     return "I verified the text in the editor. I haven't saved it."
@@ -500,7 +511,8 @@ actor VoiceDesktopExecutor {
       match = try await find(pid, play, wait: 2_500)
     }
     guard let (frame, i) = match else {
-      throw VoiceDesktopFailure(
+      throw MissingVoiceControl(
+        pid,
         "I couldn't match a Play control to that exact title. Check the results.")
     }
     try press(pid, frame, i)
@@ -527,7 +539,8 @@ actor VoiceDesktopExecutor {
         match = try await find(pid, contact, wait: 2_000)
       }
       guard let (frame, i) = match else {
-        throw VoiceDesktopFailure("Open the exact conversation. I couldn't verify a unique match.")
+        throw MissingVoiceControl(
+          pid, "Open the exact conversation. I couldn't verify a unique match.")
       }
       if frame.nodes[i].selectable {
         try VoiceAX.check(pid, frame)
@@ -542,7 +555,7 @@ actor VoiceDesktopExecutor {
       field = try await find(pid, composer, wait: 1_500)
     }
     guard let (frame, i) = field else {
-      throw VoiceDesktopFailure("I couldn't verify the recipient and message box together.")
+      throw MissingVoiceControl(pid, "I couldn't verify the recipient and message box together.")
     }
     try write(pid, frame, i, body, goal: composer)
     guard let (fresh, button) = try await find(pid, .send(recipient), wait: 900),

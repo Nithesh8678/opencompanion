@@ -163,6 +163,7 @@ final class DynamicTaskRunner {
     let text: String?
     let previous: DynamicFrame
     let image: Data
+    let finalField: Bool
     func resolve(_ frame: DynamicFrame, screen: ScreenEvidence, goal: String) -> DynamicDecision? {
       let key = VoiceControl.key(label)
       let matches = frame.controls.filter { VoiceControl.key($0.label) == key }
@@ -179,7 +180,7 @@ final class DynamicTaskRunner {
       }
       guard !frame.requiresApproval(action), (try? frame.validate(action, approved: false)) != nil
       else { return nil }
-      if let text { return .fill(control.id, text) }
+      if let text { return finalField ? .fillFinal(control.id, text) : .fill(control.id, text) }
       return .press(control.id)
     }
   }
@@ -238,12 +239,17 @@ final class DynamicTaskRunner {
     preview = (goal, pid, work)
   }
 
-  func run(goal: String, origin: pid_t?, initial: DynamicDecision? = nil) async throws
+  func run(goal: String, origin: pid_t?, initial: DynamicDecision? = nil, afterLookup: Bool = false)
+    async throws
     -> DynamicOutcome
   {
     defer { cancel() }
     var pid = origin
-    var history: [String] = []
+    var history: [String] =
+      afterLookup
+      ? [
+        "The intended app is already open. Local control lookup missed. Inspect visible controls for another path. Do not repeat the app launch or assume the goal is complete."
+      ] : []
     var decision = initial
     var prepared: Draft?
     if initial == .inspect, let preview, preview.goal == goal, preview.pid == origin {
@@ -271,7 +277,7 @@ final class DynamicTaskRunner {
         prepared = nil
         try check(draft.frame.pid)
         switch draft.step {
-        case .press, .pressThen, .fill, .scroll, .done:
+        case .press, .pressThen, .pressToFill, .fill, .fillFinal, .scroll, .done:
           observation = (draft.frame, draft.screen)
           decision = draft.step
         default:
@@ -381,14 +387,15 @@ final class DynamicTaskRunner {
         try check(frame.pid)
         verifiedCompletion = true
         return .finished(proof)
-      case .press, .pressThen, .fill, .scroll:
+      case .press, .pressThen, .pressToFill, .fill, .fillFinal, .scroll:
         guard let (frame, screen) = observation else {
           throw VoiceDesktopFailure("An action needs current window evidence.")
         }
         let action: DynamicAction
         switch step {
-        case .press(let id), .pressThen(let id, _, _): action = .press(id)
-        case .fill(let id, let value): action = .fill(id, value)
+        case .press(let id), .pressThen(let id, _, _), .pressToFill(let id, _, _):
+          action = .press(id)
+        case .fill(let id, let value), .fillFinal(let id, let value): action = .fill(id, value)
         case .scroll(let id, let down): action = .scroll(id, down: down)
         default: throw VoiceDesktopFailure("Unsupported step.")
         }
@@ -400,8 +407,7 @@ final class DynamicTaskRunner {
         case .scroll(_, let down): description = down ? "Scroll down" : "Scroll up"
         }
         let key = "\(frame.pid) \(screen.windowID ?? 0) \(control.bounds) \(description)"
-        if case .scroll = action {
-        } else if seen.contains(key) {
+        if !control.canScroll && seen.contains(key) {
           throw VoiceDesktopFailure(
             "The same step came back without verified progress. I stopped before repeating it.")
         }
@@ -427,9 +433,41 @@ final class DynamicTaskRunner {
         point?(control.bounds)
         status?(description)
         try check(frame.pid)
-        let result = try await desktop.perform(action, in: frame, approved: review)
+        let result: String
+        do {
+          result = try await desktop.perform(action, in: frame, approved: review)
+        } catch is DynamicObservationChanged {
+          changes += 1
+          guard changes <= 3 else {
+            throw VoiceDesktopFailure("The controls kept changing. I stopped.")
+          }
+          continue
+        }
+        try check(frame.pid)
         if case .pressThen(_, let label, let text) = step {
-          hint = Hint(label: label, text: text, previous: frame, image: screen.image)
+          hint = Hint(
+            label: label, text: text, previous: frame, image: screen.image, finalField: false)
+        } else if case .pressToFill(_, let label, let text) = step {
+          hint = Hint(
+            label: label, text: text, previous: frame, image: screen.image, finalField: true)
+        } else if case .fillFinal(_, let value) = step,
+          DynamicFieldProof.permitsLocalFinish(goal: goal, value: value)
+        {
+          // The executor has already read back the exact native field. Require
+          // independent pixels in that same field before reporting success.
+          try await Task.sleep(for: .milliseconds(60))
+          try check(frame.pid)
+          let after = try await capture(frame.pid, frame.windowBounds)
+          try check(frame.pid)
+          if after.foregroundPID == frame.pid, after.windowID == screen.windowID,
+            after.screenRect == screen.screenRect,
+            await DynamicFieldProof.visible(
+              value, in: control.bounds, window: frame.windowBounds, screen: after)
+          {
+            try check(frame.pid)
+            verifiedCompletion = true
+            return .finished("I verified the requested text in “" + control.label + "”.")
+          }
         }
         seen.insert(key)
         observedAction = true

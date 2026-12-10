@@ -492,6 +492,12 @@ struct ResponseInputPlan: Sendable {
     voice.onTranscript = { [weak self] id, mode, text, _ in
       self?.acceptVoiceTranscript(id: id, mode: mode, text: text)
     }
+    spokenActions.missingControl = { [weak self] text, pid in
+      guard let self, self.automaticTaskStatus != nil else { return }
+      self.taskOrigin = pid
+      self.performAutomatic(text, route: .interpret, final: true, voiceOnly: self.typedTask == nil,
+        inspectAfterLookup: true)
+    }
     spokenActions.finished = { [weak self] message in self?.finishSpokenAction(message) }
     voice.onInputCompletion = { [weak self] completion in self?.completeVoiceInput(completion) }
     voice.onInputError = { [weak self] id, error in
@@ -3824,7 +3830,12 @@ struct ResponseInputPlan: Sendable {
     voiceMode = mode
     voiceDraftGuard = VoiceDraftGuard(draft: input)
     record(mode == .pushToTalk ? "keyDown.ptt" : "manualVoice.started")
-    if mode == .pushToTalk && automaticRouting { beginAutomaticInput() }
+    if mode == .pushToTalk && automaticRouting {
+      beginAutomaticInput()
+      if earlyVoiceConsent(), screenGuidanceEnabled(), !guidanceRuntime.isActive {
+        _ = prepareAutomatic()
+      }
+    }
     if mode == .pushToTalk && canAnalyzeDuringSpeech { earlyPID = guidanceForegroundPID() }
     voice.beginInput(id: id, mode: mode)
     onCursorInputStarted?(generation)
@@ -4830,7 +4841,7 @@ extension AppModel {
   }
 
   private func performAutomatic(
-    _ text: String, route: AutomaticRequest, final: Bool, voiceOnly: Bool
+    _ text: String, route: AutomaticRequest, final: Bool, voiceOnly: Bool, inspectAfterLookup: Bool = false
   ) {
     let owner = generation
     let origin = taskOrigin
@@ -4867,7 +4878,7 @@ extension AppModel {
         }
         let preparation = self.prepareAutomatic()
         let first: DynamicDecision
-        if self.canInspectWorkspace(text) {
+        if inspectAfterLookup || self.canInspectWorkspace(text) {
           if !self.earlyVoiceConsent() { self.taskRunner?.discardPreview() }
           await preparation.ready()
           first = .inspect
@@ -4913,7 +4924,7 @@ extension AppModel {
             guard let self, self.generation == owner else { return }
             self.onActionPoint?(CGPoint(x: rect.midX, y: CGDisplayBounds(CGMainDisplayID()).height - rect.midY), owner)
           }
-          outcome = try await runner.run(goal: text, origin: target, initial: first)
+          outcome = try await runner.run(goal: text, origin: target, initial: first, afterLookup: inspectAfterLookup)
         }
         try Task.checkCancellation()
         guard self.generation == owner else { return }

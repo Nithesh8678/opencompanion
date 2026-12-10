@@ -132,6 +132,9 @@ enum DynamicPolicy {
   }
 }
 
+/// Only raised before dispatch. The runner may observe again without replaying a mutation.
+struct DynamicObservationChanged: Error {}
+
 actor DynamicDesktop {
   /// Retain actual native identities locally. A model can only propose IDs.
   private struct Binding {
@@ -386,7 +389,10 @@ actor DynamicDesktop {
       throw VoiceDesktopFailure(
         "I could not verify the current form. Complete this step in the app.")
     }
-    let binding = try fresh(snapshot, target: target)
+    let binding: Binding
+    do { binding = try fresh(snapshot, target: target) } catch is VoiceDesktopFailure {
+      throw DynamicObservationChanged()
+    }
     let element = binding.element
     switch action {
     case .press:

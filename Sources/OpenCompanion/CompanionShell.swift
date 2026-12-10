@@ -1257,7 +1257,8 @@ private struct CompanionShellView: View {
       } else {
         Text(greeting).font(.system(size: 20, weight: .semibold, design: .rounded)).tracking(-0.5)
         Text(
-          model.voiceShortcutAvailable
+          model.voiceActionsArmed ? "Hold Control + Option to open an app, search, play, type or message."
+            : model.voiceShortcutAvailable
             ? "Hold Control + Option and tell me what’s on your mind."
             : "Ask a question, or open Chat to get started."
         )
@@ -1310,6 +1311,20 @@ private struct CompanionShellView: View {
         .help(model.guidanceModeArmed
           ? "Stop live screen guidance"
           : "Arm live screen guidance for this session. With Analyze while I speak enabled, your provider can receive the screen and partial speech during Control + Option.")
+        Button {
+          model.setVoiceActionsArmed(!model.voiceActionsArmed)
+        } label: {
+          Label(model.voiceActionsArmed ? "Act on" : "Act", systemImage: "bolt.fill")
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(model.voiceActionsArmed ? ShellPalette.mint : ShellPalette.secondary)
+            .padding(.horizontal, 9).frame(height: 30)
+            .background(Color(white: 0.07), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("companion.home.voiceActions")
+        .accessibilityLabel("Voice actions")
+        .accessibilityValue(model.voiceActionsArmed ? "On" : "Off")
+        .help("Switch between chat and local commands. Apps may open during speech. Release to act. Messages require review.")
         Spacer()
         Button {
           open("Connections")

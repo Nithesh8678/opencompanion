@@ -99,6 +99,29 @@ struct ResponseInputPlan: Sendable {
   @Published var voiceShortcutStatus = "Control+Option shortcut is not registered."
   @Published var voiceTranscript = ""
   @Published var voiceNotice: String?
+  @Published private(set) var voiceActionsArmed = false
+  private let spokenActions = VoiceActionSession()
+
+  func setVoiceActionsArmed(_ armed: Bool) {
+    stop()
+    guidanceModeArmed = false
+    voiceActionsArmed = armed
+    error = nil
+    voiceNotice = armed
+      ? "Apps can open while you speak. Release to act. Review messages before sending."
+      : nil
+  }
+
+  private func finishSpokenAction(_ message: String) {
+    busy = false
+    state = "Ready"
+    voiceNotice = message
+    updateBadge()
+    let current = generation
+    onCursorResponseStarted?(current, false)
+    guard current == generation else { return }
+    _ = onCursorTextPreview?(current, ProviderTextPreview(unitID: 0, text: message, isComplete: true))
+  }
   @Published private(set) var microphoneLevel: Double = 0
   @Published var configuration = ProviderConfiguration.load()
   @Published var providerMode =
@@ -451,9 +474,11 @@ struct ResponseInputPlan: Sendable {
     voice.onTranscript = { [weak self] id, mode, text, _ in
       self?.acceptVoiceTranscript(id: id, mode: mode, text: text)
     }
+    spokenActions.finished = { [weak self] message in self?.finishSpokenAction(message) }
     voice.onInputCompletion = { [weak self] completion in self?.completeVoiceInput(completion) }
     voice.onInputError = { [weak self] id, error in
       guard let self, self.voiceSessionID == id else { return }
+      self.spokenActions.cancel()
       self.voiceSessionID = nil
       self.voiceMode = nil
       self.listening = false
@@ -1824,6 +1849,7 @@ struct ResponseInputPlan: Sendable {
   /// An explicit UI interaction arms this run. The persisted feature flag is
   /// availability, not permission to capture after launch or restore.
   func setGuidanceModeArmed(_ armed: Bool) {
+    if armed && voiceActionsArmed { setVoiceActionsArmed(false) }
     guidanceModeArmed = armed
     if !armed { stop() }
     else if observesGuidanceSceneChanges && screenGuidanceEnabled() {
@@ -1850,6 +1876,7 @@ struct ResponseInputPlan: Sendable {
   /// Suspension revokes all guide work, including an already-submitted turn.
   /// A stored workflow remains resumable but has no live observation authority.
   func suspendGuidance() {
+    voiceActionsArmed = false
     stop()
     guidanceModeArmed = false
     record("guidance.live.suspended")
@@ -3637,6 +3664,7 @@ struct ResponseInputPlan: Sendable {
   private func cancelActiveTurn(
     preservingLiveGuidance: Bool = false, preservingScrollPreview: Bool = false
   ) {
+    spokenActions.cancel()
     firstMarkClock = nil
     releasedVoice = nil
     clearCheckingPreview()
@@ -3712,6 +3740,7 @@ struct ResponseInputPlan: Sendable {
     guard voiceMode == .pushToTalk, let id = voiceSessionID else { return }
     voiceStartTask?.cancel()
     voiceStartTask = nil
+    if voiceActionsArmed { spokenActions.released() }
     releasedVoice = (id, ProcessInfo.processInfo.systemUptime)
     record("ptt.released")
     voice.finishListening(id: id)
@@ -3720,7 +3749,7 @@ struct ResponseInputPlan: Sendable {
   /// Lifecycle/tap loss also cancels the recognized tail after physical key
   /// release. A manual microphone session or an already submitted turn is kept.
   func cancelPushToTalk() {
-    guard voiceMode == .pushToTalk else { return }
+    guard voiceMode == .pushToTalk || (voiceActionsArmed && busy) else { return }
     stop()
   }
 
@@ -3759,6 +3788,7 @@ struct ResponseInputPlan: Sendable {
     voiceDraftGuard = VoiceDraftGuard(draft: input)
     record(mode == .pushToTalk ? "keyDown.ptt" : "manualVoice.started")
     if mode == .pushToTalk && canAnalyzeDuringSpeech { earlyPID = guidanceForegroundPID() }
+    if mode == .pushToTalk && voiceActionsArmed { spokenActions.begin() }
     voice.beginInput(id: id, mode: mode)
     onCursorInputStarted?(generation)
     voiceStartTask = Task { [weak self] in
@@ -3772,7 +3802,10 @@ struct ResponseInputPlan: Sendable {
 
   private func acceptVoiceState(_ snapshot: VoiceInputSnapshot) {
     guard let id = snapshot.sessionID, id == voiceSessionID else { return }
-    if snapshot.phase == .failed || snapshot.phase == .cancelled { discardEarlyVoice() }
+    if snapshot.phase == .failed || snapshot.phase == .cancelled {
+      spokenActions.cancel()
+      discardEarlyVoice()
+    }
     voiceInputState = snapshot.phase.label
     voiceTranscript = snapshot.transcript
     if snapshot.phase != .listening { microphoneLevel = 0 }
@@ -3785,6 +3818,10 @@ struct ResponseInputPlan: Sendable {
   private func acceptVoiceTranscript(id: UUID, mode: VoiceInputMode, text: String) {
     guard voiceSessionID == id else { return }
     voiceTranscript = text
+    if mode == .pushToTalk, pushToTalkActive, voiceActionsArmed {
+      spokenActions.partial(text)
+      return
+    }
     if mode == .pushToTalk, pushToTalkActive, earlyPID != nil {
       considerEarlyVoice(text, id: id)
     }
@@ -3830,6 +3867,7 @@ struct ResponseInputPlan: Sendable {
     voiceInputState = "Ready"
     state = "Ready"
     guard !completion.transcript.isEmpty else {
+      spokenActions.cancel()
       if guidanceRuntime.isActive {
         guidanceRuntime.wait()
         receiveLiveGuidanceDirty(reason: "emptyFollowup")
@@ -3844,6 +3882,14 @@ struct ResponseInputPlan: Sendable {
     }
     if completion.mode.submitsOnCompletion {
       record(completion.isFinal ? "ptt.finalTranscript" : "ptt.recognizedTailDeadline")
+      if voiceActionsArmed {
+        early?.cancel()
+        busy = true
+        state = "Working"
+        updateBadge()
+        spokenActions.finish(completion.transcript, final: completion.isFinal)
+        return
+      }
       if let continuation,
         continueManualGuidanceVoice(
           continuation, transcript: completion.transcript,

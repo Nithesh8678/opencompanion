@@ -178,19 +178,32 @@ struct ProceduralGeometryNativeTests {
         (0..<(bytes.count / 4)).map { bytes.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self) }
       }
       var edges: [CapEdge: Int] = [:]
+      var wallEdges: [CapEdge: Int] = [:]
       var capFaces = 0
       for i in stride(from: 0, to: indices.count, by: 3) {
         let face = (0..<3).map { Int(indices[i + $0]) }
-        guard face.allSatisfy({ normals[$0].z > 0.99 }) else { continue }
-        capFaces += 1
+        // Classify the top plane by geometry. Smooth lighting intentionally
+        // tilts its normals, which must still be unit length and face outward.
+        let top = face.filter { vertices[$0].z == Float(0.005) }
+        guard top.count >= 2 else { continue }
         var outlineIDs: [Int] = []
-        for index in face {
+        for index in top {
           let p = vertices[index]
           let id = try #require(contour.firstIndex { $0.x == Double(p.x) && $0.y == Double(p.y) })
           outlineIDs.append(id)
         }
+        if top.count == 2 {
+          wallEdges[CapEdge(outlineIDs[0], outlineIDs[1]), default: 0] += 1
+          continue
+        }
+        capFaces += 1
+        for index in top {
+          let normal = normals[index]
+          #expect(normal.z > 0 && abs(simd_length(normal) - 1) < 0.0001)
+        }
         for j in 0..<3 { edges[CapEdge(outlineIDs[j], outlineIDs[(j + 1) % 3]), default: 0] += 1 }
       }
+      #expect(wallEdges == edges.filter { $0.value == 1 })
       #expect(capFaces == contour.count - 2)
       for i in contour.indices { #expect(edges[CapEdge(i, (i + 1) % contour.count)] == 1) }
       #expect(edges.values.allSatisfy { $0 == 1 || $0 == 2 })

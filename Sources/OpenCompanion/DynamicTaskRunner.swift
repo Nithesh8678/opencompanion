@@ -189,6 +189,14 @@ final class DynamicTaskRunner {
     }
   }
 
+  private static func uniqueSearch(_ frame: DynamicFrame) -> Int? {
+    let candidates = frame.controls.filter {
+      $0.canFill && $0.role == "AXTextField" && VoiceControl.key($0.label) == "search"
+    }
+    guard candidates.count == 1 else { return nil }
+    return candidates.first?.id
+  }
+
   private func fresh(_ previous: ScreenEvidence, frame: DynamicFrame) async throws -> Bool {
     try check(frame.pid)
     let next = try await capture(frame.pid, frame.windowBounds)
@@ -256,6 +264,15 @@ final class DynamicTaskRunner {
       ] : []
     var nativeLookupMissed = afterLookup
     var redirectedPlayback = false
+    var requestedNewDecision = false
+    var enteredMediaSearch = false
+    var dispatchedPlay = false
+    let media: VoiceMediaRequest?
+    if case .play(let query) = VoiceActionIntent.plan(goal)?.last {
+      media = VoiceMediaRequest(query)
+    } else {
+      media = nil
+    }
     var website: WebDestination?
     var decision = initial
     var prepared: Draft?
@@ -316,12 +333,35 @@ final class DynamicTaskRunner {
         }
         if let website { try await launcher.waitForWebsite(website, pid: target) }
         observation = (frame, screen)
-        if let next = hint?.resolve(frame, screen: screen, goal: goal) {
+        // A fresh row match can skip a model turn. Never infer playback from
+        // the click or repeat it while waiting for the player to change state.
+        if media != nil, !dispatchedPlay, nativeLookupMissed || website != nil,
+          let id = await DynamicMediaProof.target(goal: goal, frame: frame, screen: screen)
+        {
+          decision = .press(id)
+          if allowedPID != nil { print("Verified media row locally") }
+        } else if enteredMediaSearch, !dispatchedPlay, let media,
+          let id = Self.uniqueSearch(frame), goal.localizedCaseInsensitiveContains(media.title)
+        {
+          decision = .fill(id, media.title)
+          enteredMediaSearch = false
+        } else if let next = hint?.resolve(frame, screen: screen, goal: goal) {
           decision = next
         } else {
-          decision = try await planner.decide(
-            task: goal, app: screen.foregroundName, history: history,
-            screen: screen, controls: describe(frame))
+          do {
+            decision = try await planner.decide(
+              task: goal, app: screen.foregroundName, history: history,
+              screen: screen, controls: describe(frame))
+          } catch is InvalidTaskDecision where !requestedNewDecision {
+            // No effect was dispatched. Discard the proposal, including any
+            // stale IDs, and allow one new decision on a new observation.
+            requestedNewDecision = true
+            hint = nil
+            history.append(
+              "No action was taken on the previous proposal. Return exactly one valid decision for this fresh screen."
+            )
+            continue
+          }
         }
         hint = nil
         try check(target)
@@ -330,6 +370,14 @@ final class DynamicTaskRunner {
       decision = nil
       try check(nil)
       guard ContinuousClock.now < deadline else { throw VoiceDesktopFailure("This step expired.") }
+      if dispatchedPlay {
+        switch step {
+        case .done, .wait, .blocked: break
+        default:
+          throw VoiceDesktopFailure(
+            "I pressed Play once. I couldn’t confirm playback, so I stopped.")
+        }
+      }
       switch step {
       case .chat, .guide:
         guard history.isEmpty else {
@@ -467,6 +515,8 @@ final class DynamicTaskRunner {
         default: throw VoiceDesktopFailure("Unsupported step.")
         }
         let control = try frame.validate(action, approved: true)
+        let label = VoiceControl.key(control.label)
+        let isPlay = label == "play" || label.hasPrefix("play ")
         let description: String
         switch action {
         case .press: description = "Press “" + control.label + "”"
@@ -512,6 +562,12 @@ final class DynamicTaskRunner {
           continue
         }
         try check(frame.pid)
+        enteredMediaSearch = false
+        if media != nil, case .press = action {
+          dispatchedPlay = isPlay
+          enteredMediaSearch = ["browse", "search", "find", "open search", "show search"].contains(
+            label)
+        }
         if case .pressThen(_, let label, let text) = step {
           hint = Hint(
             label: label, text: text, previous: frame, image: screen.image, finalField: false)

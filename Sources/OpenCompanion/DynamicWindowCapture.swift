@@ -10,10 +10,9 @@ actor DynamicWindowCapture {
     guard CGPreflightScreenCaptureAccess() else {
       throw VoiceDesktopFailure(CaptureService.screenRecordingRepairMessage)
     }
-    let content = try await SCShareableContent.excludingDesktopWindows(
-      true, onScreenWindowsOnly: true)
-    try Task.checkCancellation()
-    let matches = content.windows.filter { window in
+    // WindowServer may publish a newly activated window a frame or two
+    // after Accessibility. Retry only the inventory, never widen capture.
+    func matches(_ window: SCWindow) -> Bool {
       guard window.isOnScreen, window.owningApplication?.processID == pid,
         pid != ProcessInfo.processInfo.processIdentifier,
         (window.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier)
@@ -24,7 +23,17 @@ actor DynamicWindowCapture {
         && abs(rect.minY - bounds.minY) <= 3 && abs(rect.width - bounds.width) <= 3
         && abs(rect.height - bounds.height) <= 3
     }
-    guard matches.count == 1, let window = matches.first,
+    var content = try await SCShareableContent.excludingDesktopWindows(
+      true, onScreenWindowsOnly: true)
+    var candidates = content.windows.filter(matches)
+    for delay in [45, 100] where candidates.isEmpty {
+      try await Task.sleep(for: .milliseconds(delay))
+      content = try await SCShareableContent.excludingDesktopWindows(
+        true, onScreenWindowsOnly: true)
+      candidates = content.windows.filter(matches)
+    }
+    try Task.checkCancellation()
+    guard candidates.count == 1, let window = candidates.first,
       let display = content.displays.max(by: {
         area($0.frame.intersection(bounds)) < area($1.frame.intersection(bounds))
       })

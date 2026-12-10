@@ -55,7 +55,7 @@ struct DynamicPlannerTests {
     ]
     for (raw, expected) in actions {
       #expect(try DynamicPlanner.decode(raw, hasScreen: true) == expected)
-      #expect(throws: ProviderError.self) { try DynamicPlanner.decode(raw, hasScreen: false) }
+      #expect(throws: InvalidTaskDecision.self) { try DynamicPlanner.decode(raw, hasScreen: false) }
     }
   }
 
@@ -83,14 +83,14 @@ struct DynamicPlannerTests {
       #"{"op":"inspect","id":0,"value":"","body":""}"#,
       String(repeating: "x", count: 16_385),
     ] {
-      #expect(throws: ProviderError.self) { try DynamicPlanner.decode(raw, hasScreen: true) }
+      #expect(throws: InvalidTaskDecision.self) { try DynamicPlanner.decode(raw, hasScreen: true) }
     }
   }
 
   @Test func noImplicitDecisionOrMultipleReplies() async throws {
     let reply = DynamicReply()
-    await #expect(throws: ProviderError.self) { try await reply.read() }
+    await #expect(throws: InvalidTaskDecision.self) { try await reply.read() }
     try await reply.accept("first")
-    await #expect(throws: ProviderError.self) { try await reply.accept("second") }
+    await #expect(throws: InvalidTaskDecision.self) { try await reply.accept("second") }
   }
 }

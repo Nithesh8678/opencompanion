@@ -17,6 +17,8 @@ private actor ScriptedDecisions: TaskDeciding {
   private let script: [DynamicDecision]
   private let onDecision: @MainActor @Sendable (Int) -> Void
   private(set) var inputs: [Input] = []
+  private var invalid: Set<Int> = []
+  func reject(_ indices: Set<Int>) { invalid = indices }
 
   init(_ script: [DynamicDecision], onDecision: @escaping @MainActor @Sendable (Int) -> Void) {
     self.script = script
@@ -33,6 +35,7 @@ private actor ScriptedDecisions: TaskDeciding {
     inputs.append(
       Input(goal: task, frame: screen?.frameID, controls: controls, historyCount: history.count))
     await onDecision(index)
+    if invalid.contains(index) { throw InvalidTaskDecision() }
     return script[index]
   }
 }
@@ -293,6 +296,43 @@ struct DynamicTaskRunnerTests {
     #expect(await task.desktop.effects == [.press(1)])
     #expect(await task.planner.inputs.allSatisfy { $0.frame != nil })
     #expect(task.runner.verifiedCompletion)
+  }
+
+  @Test func invalidProposalGetsOneFreshObservationWithoutAnEffect() async throws {
+    let task = PracticeTask([.press(1), .blocked("Need a different view")])
+    await task.planner.reject([0])
+    _ = try await task.run()
+    let inputs = await task.planner.inputs
+    #expect(Set(inputs.compactMap(\.frame)).count == 2)
+    #expect(await task.desktop.effects.isEmpty)
+    let repeated = PracticeTask([.press(1), .press(1), .press(1)])
+    await repeated.planner.reject([0, 1])
+    await #expect(throws: InvalidTaskDecision.self) { try await repeated.run() }
+    #expect(await repeated.planner.inputs.count == 2)
+    #expect(await repeated.desktop.effects.isEmpty)
+  }
+
+  @Test func mediaSearchUsesFreshFieldAndDoesNotReplayAnUnconfirmedPress() async throws {
+    let browse = DynamicControl(
+      id: 1, role: "AXButton", label: "Browse",
+      bounds: PracticeTask.button.bounds, canPress: true, canFill: false, selected: false)
+    let search = DynamicControl(
+      id: 2, role: "AXTextField", label: "Search",
+      bounds: PracticeTask.field.bounds, canPress: false, canFill: true, selected: false)
+    let play = DynamicControl(
+      id: 3, role: "AXButton", label: "Play",
+      bounds: PracticeTask.button.bounds, canPress: true, canFill: false, selected: false)
+    let task = PracticeTask(
+      [.press(1), .press(3), .press(1)],
+      steps: [[browse], [search], [play], [browse]])
+    do {
+      _ = try await task.runner.run(
+        goal: "Play Aurora by Moonrise", origin: practicePID,
+        initial: .inspect, afterLookup: true)
+      Issue.record("Unexpected success after a second press proposal.")
+    } catch is VoiceDesktopFailure {}
+    #expect(await task.desktop.effects == [.press(1), .fill(2, "Aurora"), .press(3)])
+    #expect(!task.runner.verifiedCompletion)
   }
 
   @Test func repeatedPressIsNotReplayed() async {

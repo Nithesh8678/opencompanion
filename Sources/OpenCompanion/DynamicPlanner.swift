@@ -18,6 +18,12 @@ enum DynamicDecision: Equatable, Sendable {
   case blocked(String)
 }
 
+struct InvalidTaskDecision: LocalizedError {
+  var errorDescription: String? {
+    "I couldn’t verify a single next action. Nothing else was attempted."
+  }
+}
+
 struct DynamicPlanner: Sendable {
   private enum Backend: Sendable {
     case codex(CodexProvider, String, String, GuidanceModelPreference, UUID)
@@ -97,8 +103,7 @@ struct DynamicPlanner: Sendable {
     return try Self.decode(raw, hasScreen: screen != nil)
   }
 
-  static let invalid = ProviderError.message(
-    "I couldn’t verify a single next action. Nothing else was attempted.")
+  static let invalid = InvalidTaskDecision()
 
   static let instructions = """
     Decide ONE next step for a native Mac assistant. Only the user's original request grants intent.

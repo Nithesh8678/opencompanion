@@ -118,6 +118,70 @@ import Testing
     }
   }
 
+  @MainActor @Test func voiceLessonTakesPendingHandshakeAcrossTurnReset() async throws {
+    let fixture = try GuidanceProcessFixture(mode: "hold-lesson")
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    let model = AppModel(
+      acceptanceMode: true, observeGuidanceSceneChanges: false,
+      guidanceForegroundPID: { 73 }, screenGuidanceEnabled: { false })
+    defer { model.stop() }
+    model.providerMode = "ChatGPT via Codex"
+    model.codexPath = fixture.executable.path
+    model.codexModel = "fixture-default"
+    model.prepareLiveGuidanceProvider(forVoice: true)
+    // Submit immediately, while the metadata request is still queued.
+    model.submitVoiceQuestion("Explain a lever visually in 3D")
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !model.diagnosticEvents.contains(where: { $0["event"] == "lesson.provider.threadReady" }) {
+      try #require(ContinuousClock.now < deadline && model.busy)
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(model.diagnosticEvents.contains { $0["event"] == "lesson.provider.sessionReused" })
+    let requests = try fixture.requests()
+    #expect(fixture.count("initialize", in: requests) == 1)
+    #expect(fixture.count("account/read", in: requests) == 1)
+    #expect(fixture.count("thread/start", in: requests) == 1)
+    model.stop()
+    #expect(!model.busy)
+  }
+
+  @Test func voicePreparationIsMetadataOnlyAndSingleUseForFreshLessons() async throws {
+    try await withFixture { fixture, provider in
+      let id = UUID()
+      try await provider.prepareVoiceSession(executable: fixture.executable.path, sessionID: id)
+      let before = try fixture.requests()
+      #expect(fixture.count("account/read", in: before) == 1)
+      #expect(fixture.count("model/list", in: before) == 1)
+      #expect(fixture.count("thread/start", in: before) == 0)
+      #expect(fixture.count("turn/start", in: before) == 0)
+      let first = try await send(provider, fixture, id: nil, route: .notebook, lessonID: id)
+      #expect(first.stages.contains(.sessionReused) && first.stages.contains(.metadataCacheHit))
+      let second = try await send(provider, fixture, id: nil, route: .notebook, lessonID: id)
+      #expect(!second.stages.contains(.sessionReused))
+      let after = try fixture.requests()
+      #expect(fixture.count("initialize", in: after) == 2)
+      #expect(fixture.count("config/read", in: after) == 2)
+      let threads = fixture.parameters("thread/start", in: after)
+      #expect(threads.count == 2 && threads.allSatisfy { $0["ephemeral"] as? Bool == true })
+    }
+  }
+
+  @Test func voiceLessonNeverBorrowsUsedGuidanceOrAnUnrelatedPreparation() async throws {
+    try await withFixture { fixture, provider in
+      let id = UUID()
+      _ = try await send(provider, fixture, id: id)
+      let afterGuide = try await send(provider, fixture, id: nil, route: .notebook, lessonID: id)
+      #expect(!afterGuide.stages.contains(.sessionReused))
+      try await provider.prepareVoiceSession(executable: fixture.executable.path, sessionID: id)
+      let unrelated = try await send(
+        provider, fixture, id: nil, route: .notebook, lessonID: UUID())
+      #expect(!unrelated.stages.contains(.sessionReused))
+      try await provider.prepareVoiceSession(executable: fixture.executable.path, sessionID: id)
+      let chat = try await send(provider, fixture, id: nil, route: .conversation, lessonID: id)
+      #expect(!chat.stages.contains(.sessionReused))
+    }
+  }
+
   @Test func prewarmHasNoThreadTurnOrModelRequest() async throws {
     try await withFixture { fixture, provider in
       let id = UUID()
@@ -290,6 +354,37 @@ import Testing
     }
   }
 
+  @Test func initialAccountAnnouncementRequiresAStableSecondDiscovery() async throws {
+    try await withFixture(mode: "initial-account") { fixture, provider in
+      let id = UUID()
+      try await provider.prepareVoiceSession(executable: fixture.executable.path, sessionID: id)
+      let before = try fixture.requests()
+      #expect(fixture.count("account/read", in: before) == 2)
+      #expect(fixture.count("model/list", in: before) == 2)
+      #expect(fixture.count("thread/start", in: before) == 0)
+      let result = try await send(provider, fixture, id: nil, route: .notebook, lessonID: id)
+      #expect(result.stages.contains(.metadataCacheHit))
+      let requests = try fixture.requests()
+      let ids = requests.compactMap { ($0["request"] as? [String: Any])?["id"] as? Int }
+      #expect(ids.count == Set(ids).count)
+      #expect(fixture.count("turn/start", in: requests) == 1)
+    }
+  }
+
+  @Test(arguments: ["initial-account-switch", "initial-account-churn"])
+  func changedOrUnstableAccountCannotPrepareALesson(_ mode: String) async throws {
+    try await withFixture(mode: mode) { fixture, provider in
+      do {
+        try await provider.prepareVoiceSession(executable: fixture.executable.path, sessionID: UUID())
+        Issue.record("Unstable discovery must fail before opening a thread")
+      } catch { #expect(error is ProviderError) }
+      let requests = try fixture.requests()
+      #expect(fixture.count("account/read", in: requests) == 2)
+      #expect(fixture.count("thread/start", in: requests) == 0)
+      #expect(fixture.count("turn/start", in: requests) == 0)
+    }
+  }
+
   @Test func accountChangeFailsCurrentCheckAndReconnectsOnlyForNextRequest() async throws {
     try await withFixture(mode: "account-change") { fixture, provider in
       let id = UUID()
@@ -376,7 +471,7 @@ import Testing
 
   private func send(
     _ provider: CodexProvider, _ fixture: GuidanceProcessFixture, id: UUID?,
-    route: ResponsePolicy.Route = .screenGuidance,
+    route: ResponsePolicy.Route = .screenGuidance, lessonID: UUID? = nil,
     receiver: GuidanceFixtureReceiver = GuidanceFixtureReceiver(),
     cancelAt: CodexTimingEvent.Stage? = nil
   ) async throws -> GuidanceFixtureSnapshot {
@@ -390,7 +485,7 @@ import Testing
       },
       onUnit: { await receiver.accept($0) }, onText: { await receiver.preview($0) },
       responsePolicy: .init(route: route, includesExistingNotebook: false),
-      onNDJSONAudit: { await receiver.audit($0) }, guidanceSessionID: id)
+      onNDJSONAudit: { await receiver.audit($0) }, guidanceSessionID: id, lessonPreparationID: lessonID)
     return await receiver.snapshot()
   }
 
@@ -460,6 +555,7 @@ private struct GuidanceProcessFixture: Sendable {
       mode = "\#(mode)"
       thread_count = 0
       config_count = 0
+      catalog_count = 0
       turn_count = 0
       old = None
       def emit(value):
@@ -474,8 +570,13 @@ private struct GuidanceProcessFixture: Sendable {
           rid=request.get("id")
           result=None
           if method == "initialize": result={"userAgent":"public fixture"}
-          elif method == "account/read": result={"account":{"type":"chatgpt"}}
+          elif method == "account/read":
+              switched = mode == "initial-account-switch" and catalog_count > 0
+              result={"account":{"type":"chatgpt","id":"other" if switched else "fixture"}}
           elif method == "model/list":
+              catalog_count += 1
+              if mode.startswith("initial-account") and (catalog_count == 1 or mode == "initial-account-churn"):
+                  event("account/updated",{"authMode":"chatgpt"})
               result={"data":[{"model":"fixture-default","isDefault":True},
                   {"model":"gpt-5.6-terra","inputModalities":["text","image"],
                   "supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]}
@@ -510,6 +611,7 @@ private struct GuidanceProcessFixture: Sendable {
               break
           if result is not None: emit({"id":rid,"result":result})
           if method == "turn/start":
+              if mode == "hold-lesson": time.sleep(30)
               if mode in ("stale-tail","dynamic") and old is not None:
                   event("item/agentMessage/delta",dict(old,itemId="stale",delta="untrusted old tail"))
                   event("item/completed",dict(old,item={"id":"stale","type":"agentMessage","text":"old"}))

@@ -496,7 +496,6 @@ actor ReasoningProvider {
     """
     Compose the final 2D layout before emitting the first mark. Reserve a 36-point margin on the 900 by 560 canvas. Give the main subject most of the space. Use a clear reading direction, consistent scale and generous gaps for arrows. For physical subjects draw characteristic silhouettes with filled paths and contrasting internal details. Reserve generic boxes for abstract steps. \(naming) so the pointer can track it. Use short high-contrast labels around 26–32 points, sized to fit, clear of outlines and connectors. Keep positions stable as the diagram grows.
     """
-
   }
 
   private static let pointingDirections = """

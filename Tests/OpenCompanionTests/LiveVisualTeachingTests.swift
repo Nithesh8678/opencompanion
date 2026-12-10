@@ -75,6 +75,12 @@ struct LiveVisualTeachingTests {
     let screen = try #require(NSScreen.main)
     let report = Report(prompt: example.prompt)
     let routing = Routing()
+    let adapter = CodexProvider()
+    let prepared = ProcessInfo.processInfo.environment["OPENCOMPANION_VISUAL_WARM"] == "1"
+      ? UUID() : nil
+    if let prepared {
+      try await adapter.prepareVoiceSession(executable: executable, sessionID: prepared)
+    }
     let model = AppModel(
       acceptanceMode: true, guidanceForegroundPID: { 42 }, screenGuidanceEnabled: { false },
       automaticGuidanceCapture: { _, _, _, _ in
@@ -89,36 +95,56 @@ struct LiveVisualTeachingTests {
           request.responsePolicy.requiredVisual == example.format
         else { throw ProviderError.message("Expected only the public visual prompt.") }
         report.attempts += 1
-        try await CodexProvider().stream(
-          executable: executable, model: "", messages: request.messages,
+        try await adapter.stream(
+          executable: executable,
+          model: ProcessInfo.processInfo.environment["OPENCOMPANION_VISUAL_MODEL"] ?? "",
+          messages: request.messages,
           context: "", image: nil, scene: nil,
           onRouting: { selection in await routing.record(selection.model) },
+          onTiming: { event in
+            print("Lesson timing", event.stage.rawValue, Int(event.elapsedMS))
+            if event.stage == .sessionReused { await routing.reused() }
+          },
           onUnit: unit, onText: preview, responsePolicy: request.responsePolicy,
           onRejectedLine: { data in
             try? data.write(to: root.appendingPathComponent("rejected-unit.txt"), options: .atomic)
-          })
+          }, lessonPreparationID: prepared)
       })
     let nativeSpeech = ProcessInfo.processInfo.environment["OPENCOMPANION_LIVE_SPEECH"] == "1"
     model.configuration.speechEnabled = nativeSpeech
-    let overlay = ExplanationOverlay(model: model, observeOrbitInput: false) { model.stop() }
+    let workspace = LessonWorkspace(observeOrbitInput: false)
+    let dock = CGRect(x: screen.frame.midX - 100, y: screen.frame.maxY - 36, width: 200, height: 36)
+    workspace.positionClear(below: dock)
     let cursor = CursorCompanionCoordinator(
-      model: model, observePointer: false, preferences: .init(), guidanceForegroundPID: { 42 })
+      model: model, observePointer: false, preferences: .init(), workspace: workspace,
+      exclusionFrames: { [dock] }, guidanceForegroundPID: { 42 })
     defer {
       model.stop()
-      overlay.dismiss()
+      workspace.clear()
       cursor.shutdown()
     }
-    cursor.pointerMoved(to: CGPoint(x: screen.frame.midX, y: screen.frame.midY))
+    cursor.pointerMoved(to: CGPoint(x: dock.midX, y: dock.midY))
     model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
     model.onCursorCancelled = { cursor.cancel(generation: $0) }
     var writingPoint: CGPoint?
-    cursor.lessonBoardFrames = { [weak overlay] in overlay?.lessonFrames ?? [] }
-    overlay.onWritingPoint = { [weak cursor] point, generation in
-      writingPoint = point
-      cursor?.writeLesson(at: point, generation: generation)
-    }
-    model.onSceneReady = { [weak model] in
-      if let doc = model?.explanationDisplayDocument { overlay.show(document: doc, on: screen) }
+    cursor.lessonBoardFrames = { [weak workspace] in workspace?.frames ?? [] }
+    model.onSceneReady = { [weak model, weak cursor] in
+      guard let model, let doc = model.explanationDisplayDocument else { return }
+      workspace.show(document: doc, on: screen, model: model) { overlay in
+        overlay.onWritingPoint = { [weak cursor] point, generation in
+          writingPoint = point
+          cursor?.writeLesson(at: point, generation: generation)
+        }
+        overlay.onSceneFocusPoint = { [weak cursor] authority, point in
+          let accepted = cursor?.visitSceneNode(authority: authority, point: point) == true
+          let event = "projection \(authority.focusID) \(accepted)"
+          if report.lastProjection != event {
+            report.events.append(event + " at \(report.elapsedSeconds)")
+            report.lastProjection = event
+          }
+        }
+        overlay.onSceneFocusEnded = { [weak cursor] in cursor?.cancelSceneNodeVisit(authority: $0) }
+      }
     }
     model.onNarrationCaptionStarted = {
       report.narration.append($0)
@@ -138,23 +164,14 @@ struct LiveVisualTeachingTests {
     model.onExplanationFocusStarted = { context, frame in
       if let id = frame.focusID { report.requested.append(id) }
       cursor.prepareSceneTransition(context: context, focusID: frame.focusID)
-      overlay.beginSceneFocus(context: context, presentation: frame)
+      workspace.current?.beginSceneFocus(context: context, presentation: frame)
     }
-    model.onExplanationFocusEnded = { overlay.endSceneFocus(context: $0) }
-    cursor.sceneNodeVisitBounds = { [weak overlay] in overlay?.sceneNodeVisitBounds(authority: $0) }
-    cursor.onSceneNodeVisitEnded = { [weak overlay] authority, reason in
+    model.onExplanationFocusEnded = { workspace.current?.endSceneFocus(context: $0) }
+    cursor.sceneNodeVisitBounds = { [weak workspace] in workspace?.current?.sceneNodeVisitBounds(authority: $0) }
+    cursor.onSceneNodeVisitEnded = { [weak workspace] authority, reason in
       report.events.append("end \(authority.focusID) \(reason) at \(report.elapsedSeconds)")
-      if reason == .hostBoundsUnavailable { overlay?.reconcileSceneFocus(authority: authority) }
+      if reason == .hostBoundsUnavailable { workspace?.current?.reconcileSceneFocus(authority: authority) }
     }
-    overlay.onSceneFocusPoint = { [weak cursor] authority, point in
-      let accepted = cursor?.visitSceneNode(authority: authority, point: point) == true
-      let event = "projection \(authority.focusID) \(accepted)"
-      if report.lastProjection != event {
-        report.events.append(event + " at \(report.elapsedSeconds)")
-        report.lastProjection = event
-      }
-    }
-    overlay.onSceneFocusEnded = { [weak cursor] in cursor?.cancelSceneNodeVisit(authority: $0) }
 
     let start = ProcessInfo.processInfo.systemUptime
     let encoder = JSONEncoder()
@@ -175,7 +192,7 @@ struct LiveVisualTeachingTests {
         report.labels = doc.nodes.filter { $0.kind == .text }.map(\.text)
         report.nodeCount = doc.nodes.count
       }
-      let prefixes = overlay.boards.visiblePrefixes
+      let prefixes = workspace.current?.boards.visiblePrefixes ?? []
       if prefixes != report.notes {
         report.prefixChanges += 1
         report.notes = prefixes
@@ -187,14 +204,14 @@ struct LiveVisualTeachingTests {
       {
         let actual = window.convertPoint(toScreen: view.convert(tip, to: nil))
         if hypot(actual.x - point.x, actual.y - point.y) < 12 {
-          if overlay.boards.isWriting {
+          if workspace.current?.boards.isWriting == true {
             report.boardContacts += 1
           } else {
             report.labelContacts += 1
           }
         }
       }
-      let finished = !model.busy && !model.presentingExplanation && !overlay.isWriting
+      let finished = !model.busy && !model.presentingExplanation && workspace.current?.isWriting != true
       let expired = report.elapsedSeconds >= 300
       if expired { report.failure = "Timed out after five minutes." }
       let canvas =
@@ -230,6 +247,7 @@ struct LiveVisualTeachingTests {
       }
       if finished || expired { break }
     } while true
+    let overlay = try #require(workspace.current)
     let frames = overlay.lessonFrames
     for (index, frame) in frames.enumerated() {
       #expect(screen.visibleFrame.contains(frame))
@@ -246,6 +264,7 @@ struct LiveVisualTeachingTests {
     }
     #expect(report.labelContacts > 1)
     #expect(report.failure == nil, "\(example.id): \(report.failure ?? "")")
+    if prepared != nil { #expect(routing.wasReused) }
     #expect(!report.model.isEmpty, "The prompt must actually reach Codex.")
     let document = try #require(model.scene)
     let drawable = try await example.format.hasDrawable(in: document)
@@ -258,6 +277,9 @@ struct LiveVisualTeachingTests {
     #expect(Set(report.landings.map(\.surface)).count >= 2)
     let missed = Set(report.rendered).subtracting(report.landings.map(\.revision))
     #expect(missed.isEmpty, "No verified cursor contact during revisions \(missed.sorted())")
+    #expect(cursor.snapshot.visible && workspace.clearFrame != nil)
+    workspace.clear()
+    #expect(!cursor.snapshot.visible && workspace.frames.isEmpty && workspace.clearFrame == nil)
     #expect(model.messages.contains { $0.drawing != nil })
   }
 
@@ -294,6 +316,8 @@ struct LiveVisualTeachingTests {
   }
 
   @MainActor private final class Routing {
+    private(set) var wasReused = false
+    func reused() { wasReused = true }
     private(set) var model = ""
     func record(_ model: String) { self.model = model }
   }

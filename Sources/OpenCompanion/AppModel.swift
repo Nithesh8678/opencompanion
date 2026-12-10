@@ -195,6 +195,39 @@ struct ResponseInputPlan: Sendable {
   private var warmGuidanceProvider = CodexProvider()
   private var guidanceWarmTask: Task<Void, Never>?
   private var preparedGuidanceID: UUID?
+
+  /// Exclusive transfer of a metadata-only connection. Once detached, cancelling
+  /// the old guidance runtime cannot tear down the new owner's stream.
+  private struct VoicePreparation: Sendable {
+    let id: UUID
+    let provider: CodexProvider
+    let ready: Task<Void, Never>
+
+    func wait() async throws {
+      await withTaskCancellationHandler {
+        await ready.value
+      } onCancel: {
+        ready.cancel()
+      }
+      try Task.checkCancellation()
+    }
+
+    func close() {
+      ready.cancel()
+      Task { await provider.endGuidanceSession(id: id) }
+    }
+  }
+
+  private func takeVoicePreparation() -> VoicePreparation? {
+    guard !guidanceRuntime.isActive, let id = preparedGuidanceID, let ready = guidanceWarmTask
+    else { return nil }
+    let value = VoicePreparation(id: id, provider: warmGuidanceProvider, ready: ready)
+    warmGuidanceProvider = CodexProvider()
+    guidanceWarmTask = nil
+    preparedGuidanceID = nil
+    return value
+  }
+
   private var guidanceRefreshTask: Task<Void, Never>?
   private var liveObservationTask: Task<Void, Error>?
   private var liveObservationScope: GuidanceObservationScope?
@@ -862,6 +895,11 @@ struct ResponseInputPlan: Sendable {
     refreshHint = liveTurn && preview?.route != nil ? preview : nil
     let continuingScroll = automaticSceneRecheck && liveTurn && continuingWorkflow
       && scrollPreview.scope != nil && scrollPreview.scope == liveObservationScope
+    // Take the unused handshake before ordinary turn cancellation. Typed
+    // questions, edits, pictures and existing guides keep their own routing.
+    let lessonPreparation =
+      voiceOnly && policy.route == .notebook && !policy.includesExistingNotebook
+        && providerMode == "ChatGPT via Codex" ? takeVoicePreparation() : nil
     cancelActiveTurn(preservingLiveGuidance: liveTurn, preservingScrollPreview: continuingScroll)
     var workflowToken: GuidanceTurnToken?
     if let request = declaredGuidance {
@@ -941,6 +979,7 @@ struct ResponseInputPlan: Sendable {
     transferred = true
     turn = Task { [weak self] in
       defer {
+        lessonPreparation?.close()
         early?.cancel()
         if self?.activeEarly === early { self?.activeEarly = nil }
       }
@@ -1177,9 +1216,11 @@ struct ResponseInputPlan: Sendable {
             if let responseStream = self.responseStream {
               try await responseStream(reasoningInput, deliver, preview)
             } else if turnProviderMode == "ChatGPT via Codex" {
-              let adapter = liveTurn ? self.warmGuidanceProvider : CodexProvider()
+              let adapter = liveTurn ? self.warmGuidanceProvider
+                : (lessonPreparation?.provider ?? CodexProvider())
               self.codex = adapter
               if liveTurn { await self.guidanceWarmTask?.value }
+              if let lessonPreparation { try await lessonPreparation.wait() }
               try Task.checkCancellation()
               try await adapter.stream(
                 executable: turnCodexPath, model: turnCodexModel, messages: reasoningInput.messages,
@@ -1189,10 +1230,11 @@ struct ResponseInputPlan: Sendable {
                   await self?.acceptModelRouting(selection, generation: current, policy: policy)
                 },
                 onTiming: { [weak self] event in
-                  await self?.acceptGuidanceTiming(event, generation: current)
+                  await self?.acceptProviderTiming(event, generation: current)
                 }, onUnit: deliver, onText: preview,
                 responsePolicy: reasoningInput.responsePolicy,
-                guidanceSessionID: liveTurn ? self.guidanceRuntime.id : nil)
+                guidanceSessionID: liveTurn ? self.guidanceRuntime.id : nil,
+                lessonPreparationID: lessonPreparation?.id)
             } else {
               try await self.provider.stream(
                 configuration: config, key: key, messages: reasoningInput.messages,
@@ -1303,9 +1345,13 @@ struct ResponseInputPlan: Sendable {
     }
   }
 
-  private func acceptGuidanceTiming(_ event: CodexTimingEvent, generation: UInt64) {
-    guard generation == self.generation, responsePolicy.route == .screenGuidance else { return }
-    record("guidance.provider." + event.stage.rawValue)
+  private func acceptProviderTiming(_ event: CodexTimingEvent, generation: UInt64) {
+    guard generation == self.generation else { return }
+    switch responsePolicy.route {
+    case .screenGuidance: record("guidance.provider." + event.stage.rawValue)
+    case .notebook: record("lesson.provider." + event.stage.rawValue)
+    default: break
+    }
   }
 
   /// Slow model output may only advance after one real, same-scope capture
@@ -1932,7 +1978,7 @@ struct ResponseInputPlan: Sendable {
     record("guidance.live.suspended")
   }
 
-  func prepareLiveGuidanceProvider() {
+  func prepareLiveGuidanceProvider(forVoice: Bool = false) {
     guard providerMode == "ChatGPT via Codex", responseStream == nil, guidanceWarmTask == nil
     else { return }
     let id = guidanceRuntime.id ?? preparedGuidanceID ?? UUID()
@@ -1944,8 +1990,12 @@ struct ResponseInputPlan: Sendable {
     guidanceWarmTask = Task { [weak self] in
       guard let self else { return }
       do {
-        try await adapter.prepareGuidanceSession(
-          executable: executable, model: model, guidanceModel: preference, sessionID: id)
+        if forVoice {
+          try await adapter.prepareVoiceSession(executable: executable, sessionID: id)
+        } else {
+          try await adapter.prepareGuidanceSession(
+            executable: executable, model: model, guidanceModel: preference, sessionID: id)
+        }
         guard !Task.isCancelled else { return }
         self.record("guidance.provider.prepared")
       } catch {
@@ -3826,7 +3876,9 @@ struct ResponseInputPlan: Sendable {
       stop()
     }
     if mode == .pushToTalk, guidanceRuntime.isActive { guidanceRuntime.listen() }
-    if mode == .pushToTalk, guidanceModeArmed { prepareLiveGuidanceProvider() }
+    if mode == .pushToTalk, guidanceModeArmed || (automaticRouting && practice == nil) {
+      prepareLiveGuidanceProvider(forVoice: !guidanceRuntime.isActive)
+    }
     if let manualStep {
       voiceGuidanceContinuation = ManualGuidanceVoiceContinuation(
         step: manualStep, inputGeneration: generation)
@@ -3841,7 +3893,9 @@ struct ResponseInputPlan: Sendable {
     record(mode == .pushToTalk ? "keyDown.ptt" : "manualVoice.started")
     if mode == .pushToTalk && automaticRouting {
       beginAutomaticInput()
-      if earlyVoiceConsent(), screenGuidanceEnabled(), !guidanceRuntime.isActive {
+      if earlyVoiceConsent(), screenGuidanceEnabled(), !guidanceRuntime.isActive,
+        preparedGuidanceID == nil
+      {
         _ = prepareAutomatic()
       }
     }
@@ -3882,7 +3936,12 @@ struct ResponseInputPlan: Sendable {
         TaskWebsite.known(name: name, goal: text) == nil {
         taskRunner?.discardPreview()
         prepareAutomatic().consider(text, missingApp: name)
-      } else if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled() {
+      } else if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled(),
+        preparation != nil || canInspectWorkspace(text) || text.split(separator: " ").count >= 4
+      {
+        // Keep the shared handshake available while short speech fragments
+        // are still ambiguous. Only start a separate speculative planner
+        // when it actually has enough information to inspect or decide.
         let prepared = prepareAutomatic()
         if canInspectWorkspace(text), let pid = taskOrigin, guidanceForegroundPID() == pid {
           prepared.consider(nil)
@@ -3928,6 +3987,9 @@ struct ResponseInputPlan: Sendable {
 
   private func completeVoiceInput(_ completion: VoiceInputCompletion) {
     guard voiceSessionID == completion.sessionID else { return }
+    // Any unclaimed voice handshake (local shortcut, empty input, or an
+    // abandoned route) has no reason to linger after the final transcript.
+    defer { takeVoicePreparation()?.close() }
     let indexedField = canAnalyzeDuringSpeech && earlyPID == guidanceForegroundPID()
       ? heldIndex.flatMap { frame, index in
         index.target(for: VoiceGoal.core(completion.transcript, partial: false)).map { (frame, $0) }
@@ -3973,15 +4035,15 @@ struct ResponseInputPlan: Sendable {
       let route = automaticRouting ? automaticRoute(completion.transcript) : .ordinary
       if automaticRouting, route != .ordinary, route != .guide {
         early?.cancel()
+        if route != .restricted, preparation == nil, preparedGuidanceID != nil {
+          _ = prepareAutomatic(consumeVoicePreparation: true)
+        }
         performAutomatic(completion.transcript, route: route, final: completion.isFinal, voiceOnly: true)
         return
       }
-      resetAutomaticTask()
-      // Keep the typed draft and ordinary conversation. Screen help uses one
-      // fresh capture; ordinary voice questions omit selected file/memory/image evidence.
-      send(
-        textOverride: completion.transcript, voiceOnly: true, speakAloud: true, early: early,
-        preparedText: preparedText, indexedField: indexedField, forceGuide: route == .guide)
+      submitVoiceQuestion(
+        completion.transcript, early: early, preparedText: preparedText,
+        indexedField: indexedField, forceGuide: route == .guide)
       if let release, activeGuidanceRequest != nil {
         firstMarkClock = (generation, release)
       }
@@ -3989,6 +4051,19 @@ struct ResponseInputPlan: Sendable {
       notice = "Transcript ready. Review the draft and send when ready."
       updateBadge()
     }
+  }
+
+  /// Preserve the typed draft. Ordinary voice questions omit selected files,
+  /// memory and screen evidence. Screen help requests a fresh capture.
+  func submitVoiceQuestion(
+    _ transcript: String, early: EarlyVoiceGuidance? = nil,
+    preparedText: GuidanceNavigationText? = nil,
+    indexedField: (ScreenEvidence, ProviderTarget)? = nil, forceGuide: Bool = false
+  ) {
+    resetAutomaticTask()
+    send(
+      textOverride: transcript, voiceOnly: true, speakAloud: true, early: early,
+      preparedText: preparedText, indexedField: indexedField, forceGuide: forceGuide)
   }
 
   /// Returns true when an exact spoken continuation was handled, including a
@@ -4823,13 +4898,15 @@ extension AppModel {
     spokenActions.begin()
   }
 
-  private func prepareAutomatic() -> AutomaticPreparation {
+  private func prepareAutomatic(consumeVoicePreparation: Bool = false) -> AutomaticPreparation {
     if let preparation { return preparation }
+    let prepared = consumeVoicePreparation && providerMode == "ChatGPT via Codex"
+      ? takeVoicePreparation() : nil
     let planner = providerMode == "ChatGPT via Codex"
-      ? DynamicPlanner(codex: CodexProvider(), executable: codexPath, model: codexModel,
-          guidanceModel: guidanceModelPreference, sessionID: UUID())
+      ? DynamicPlanner(codex: prepared?.provider ?? CodexProvider(), executable: codexPath,
+          model: codexModel, guidanceModel: guidanceModelPreference, sessionID: prepared?.id ?? UUID())
       : DynamicPlanner(provider: provider, configuration: configuration, key: apiKey)
-    let value = AutomaticPreparation(practice?.planner ?? planner)
+    let value = AutomaticPreparation(practice?.planner ?? planner, prepared: prepared?.ready)
     preparation = value
     return value
   }

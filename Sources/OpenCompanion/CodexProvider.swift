@@ -69,10 +69,29 @@ actor CodexProvider {
     }
   }
 
+  /// Voice intent is unknown at key-down. Delay model choice and thread creation
+  /// until the final route, without sending any speech, scene, or screenshot.
+  func prepareVoiceSession(
+    executable: String, sessionID: UUID,
+    onTiming: (@Sendable (CodexTimingEvent) async -> Void)? = nil
+  ) async throws {
+    try await prepareSession(executable: executable, sessionID: sessionID, onTiming: onTiming)
+  }
+
   /// Handshake/account/catalog only. No thread, turn or model request is sent.
   func prepareGuidanceSession(
     executable: String, model: String, guidanceModel: GuidanceModelPreference = .terra,
     sessionID: UUID, onTiming: (@Sendable (CodexTimingEvent) async -> Void)? = nil
+  ) async throws {
+    try await prepareSession(
+      executable: executable, sessionID: sessionID, onTiming: onTiming,
+      guidance: (model, guidanceModel))
+  }
+
+  private func prepareSession(
+    executable: String, sessionID: UUID,
+    onTiming: (@Sendable (CodexTimingEvent) async -> Void)?,
+    guidance: (model: String, preference: GuidanceModelPreference)? = nil
   ) async throws {
     let requestID = UUID()
     let acquired = try acquire(
@@ -90,11 +109,12 @@ actor CodexProvider {
         session: session, requestID: requestID, snapshot: bootstrapSnapshot(session: session),
         rpcBase: acquired.rpcBase, needsCatalog: true, timing: timing, iterator: &iterator)
       try commitBootstrap(bootstrapped, session: session, requestID: requestID)
-      let catalog = bootstrapped.models
-      _ = try CodexModelRouting.select(
-        configuredModel: model,
-        policy: .init(route: .screenGuidance, includesExistingNotebook: false),
-        preference: guidanceModel, catalog: catalog)
+      if let guidance {
+        _ = try CodexModelRouting.select(
+          configuredModel: guidance.model,
+          policy: .init(route: .screenGuidance, includesExistingNotebook: false),
+          preference: guidance.preference, catalog: bootstrapped.models)
+      }
       try requireActive(session: session, requestID: requestID)
       succeeded = true
     } onCancel: {
@@ -173,6 +193,7 @@ actor CodexProvider {
     onRejectedLine: (@Sendable (Data) async -> Void)? = nil,
     onNDJSONAudit: (@Sendable (CodexNDJSONAudit) async -> Void)? = nil,
     guidanceSessionID: UUID? = nil,
+    lessonPreparationID: UUID? = nil,
     dynamicReply: DynamicReply? = nil
   ) async throws {
     let requestPolicy =
@@ -194,8 +215,22 @@ actor CodexProvider {
       ? guidanceSessionID : nil
     let requestID = UUID()
     let timing = CodexTimingReporter(onEvent: onTiming)
+    // A standalone lesson can consume one unused handshake. A connection that
+    // already hosted a thread (including a guide or action) is never eligible.
+    // Keep warmID nil for lessons so release always closes this transport.
+    let lessonID: UUID?
+    if requestPolicy.route == .notebook, !requestPolicy.includesExistingNotebook,
+      outputMode == .ndjson, scene == nil, image == nil, context.isEmpty,
+      guidanceSessionID == nil, let lessonPreparationID,
+      let connection = guidanceConnection, connection.id == lessonPreparationID,
+      connection.initialized, connection.turnCount == 0, connection.threadIDs.isEmpty
+    {
+      lessonID = lessonPreparationID
+    } else {
+      lessonID = nil
+    }
     let acquired = try acquire(
-      executable: executable, guidanceSessionID: warmID,
+      executable: executable, guidanceSessionID: warmID ?? lessonID,
       requestID: requestID)
     let session = acquired.session
     let rpcBase = acquired.rpcBase
@@ -886,32 +921,46 @@ actor CodexProvider {
       }
       return .init(models: cachedModels, metadataEpoch: epoch)
     }
-    try session.send(
-      method: "account/read", id: rpcBase + 2,
-      params: .object(["refreshToken": .bool(false)]))
-    let account = try await Self.response(id: rpcBase + 2, iterator: &iterator, session: session)
-    try requireLease()
-    guard account["account"]?["type"]?.string == "chatgpt" else {
-      throw ProviderError.message(
-        "Sign in to the Codex CLI with ChatGPT before using subscription mode.")
+    // Some app-server versions announce the initial account while model/list
+    // is in flight. Never ignore that notification. On a brand-new connection
+    // only, discard the whole snapshot and read both values again once. The
+    // complete account object must match and the second epoch must stay stable.
+    // Account details remain local variables and are never cached or logged.
+    let changed = ProviderError.message("The managed Codex account changed during discovery.")
+    var initialAccount: JSONValue?
+    for attempt in 0...1 {
+      try requireLease()
+      let epoch = session.metadataEpoch
+      // Distinct IDs inside the reserved block of 20, including up to four
+      // catalog pages per attempt and the separate thread/turn requests.
+      let accountID = rpcBase + (attempt == 0 ? 2 : 8)
+      try session.send(
+        method: "account/read", id: accountID,
+        params: .object(["refreshToken": .bool(false)]))
+      let result = try await Self.response(id: accountID, iterator: &iterator, session: session)
+      try requireLease()
+      guard let account = result["account"], account["type"]?.string == "chatgpt" else {
+        throw ProviderError.message(
+          "Sign in to the Codex CLI with ChatGPT before using subscription mode.")
+      }
+      if let initialAccount, initialAccount != account { throw changed }
+      initialAccount = account
+      await timing.mark(.accountVerified)
+      try requireLease()
+      let models: [CodexRoutingModel]
+      if needsCatalog {
+        let catalog = try await Self.modelCatalog(
+          session: session, firstRequestID: rpcBase + 10 + 4 * attempt, iterator: &iterator)
+        models = Self.routingModels(catalog)
+      } else {
+        models = []
+      }
+      try requireLease()
+      let current = session.metadataEpoch
+      if epoch == current { return .init(models: models, metadataEpoch: epoch) }
+      guard !snapshot.initialized, attempt == 0, epoch == 0, current == 1 else { throw changed }
     }
-    let accountEpoch = session.metadataEpoch
-    await timing.mark(.accountVerified)
-    try requireLease()
-    let models: [CodexRoutingModel]
-    if needsCatalog {
-      let catalog = try await Self.modelCatalog(
-        session: session,
-        firstRequestID: rpcBase + 10, iterator: &iterator)
-      models = Self.routingModels(catalog)
-    } else {
-      models = []
-    }
-    try requireLease()
-    guard accountEpoch == session.metadataEpoch else {
-      throw ProviderError.message("The managed Codex account changed during discovery.")
-    }
-    return .init(models: models, metadataEpoch: accountEpoch)
+    throw changed
   }
 
   private static func hardenedConfiguration(_ result: JSONValue, bounded: Bool, imageGeneration: Bool = false) throws -> JSONValue

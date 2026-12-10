@@ -2,6 +2,10 @@
 
 Hold **Control + Option** and ask for a visual explanation. For example, try “Explain how a pulley trades force for distance. Draw it, then work through an example on another canvas.”
 
+With the floating companion enabled, asking a question brings it out of the notch even when the mouse stays there. The answer stays available after narration. A new question takes over the pointer. **Clear** dismisses it even for a text-only reply. Stop, locking the Mac and disabling the companion can also end a presentation.
+
+Illustrations, notes and pictures sit on dark translucent macOS material. Text and drawings keep their own opacity. Increase Contrast deepens the tint. Reduce Transparency uses a solid surface. An exported drawing never includes the underlying desktop.
+
 ## Working with the canvases
 
 - Drag the title strip to move a canvas, including to another display. Drag the lower-right grip to resize it.
@@ -24,6 +28,14 @@ A new request can use the pointer while previous canvases stay available. Earlie
 3. The local renderer projects the named part into the actual window. For eligible 2D strokes the pen and ink use the same path length. The cursor approaches before drawing, then writes labels and board text progressively. In 3D the focused new part appears first and related details follow. Camera movement updates projected targets. Reduce Motion shortens or skips motion.
 4. A single pen takes turns between the illustration and supporting boards. Completion waits for writing and a brief settling interval, with a bounded timeout. Closing a note suppresses its slot for that lesson. Starting a new lesson releases old narration and pointer ownership while preserving readable windows.
 5. The workspace owns the windows independently of chat generation and page scrolling. Clear releases the workspace. Window controls are local AppKit actions and require no model round trip.
+
+### Drawing quality and startup
+
+For fresh diagrams the model streams compact arrays of absolute coordinates. The host expands each complete line into ordinary validated scene nodes before display. Filled shapes receive subtle local shading. Short labels can shift away from crossing strokes in simple static diagrams. Organic 3D profiles can request bounded contour smoothing, while mechanical corners stay sharp. The host reuses computed profiles for repeated features. The model still determines the subject, proportions, placement and teaching order. Check important dimensions and relationships against a reference.
+
+With automatic voice routing and a managed ChatGPT connection, key-down can start account and model discovery. A fresh visual request can consume that unused connection once. It still starts a new ephemeral thread after routing. Preparation itself sends no question or screen. Separate opt-in early guidance analysis is unchanged. Typed prompts, expired preparations and busy guidance sessions can take the cold path.
+
+The live test accepts `OPENCOMPANION_VISUAL_MODEL` to benchmark an explicit catalog model. Set `OPENCOMPANION_VISUAL_WARM=1` to prepare before starting the lesson timer and assert reuse. The timer measures submission to the first mounted revision. It excludes dictation, preparation and physical display scanout. Each run uses a new generated lesson. Neither timing nor visual correctness is guaranteed.
 
 ### Checks
 

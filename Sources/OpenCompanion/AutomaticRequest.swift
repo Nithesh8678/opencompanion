@@ -70,9 +70,9 @@ final class AutomaticPreparation {
   private let warm: Task<Void, Never>
   private var preview: (String, Task<DynamicDecision, Error>)?
   private var attempts = 0
-  init(_ planner: DynamicPlanner) {
+  init(_ planner: DynamicPlanner, prepared: Task<Void, Never>? = nil) {
     self.planner = planner
-    warm = Task { try? await planner.prepare() }
+    warm = prepared ?? Task { try? await planner.prepare() }
   }
   func ready() async { await warm.value }
   func consider(_ text: String?, missingApp: String? = nil) {

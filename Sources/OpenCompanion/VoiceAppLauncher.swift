@@ -167,9 +167,11 @@ final class VoiceAppLauncher {
 
   /// A web fallback is only available after a final request. A missing
   /// installation and an ambiguous installation are deliberately distinct.
-  func openWebsite(_ destination: WebDestination) async throws -> pid_t {
+  func openWebsite(_ destination: WebDestination, explicitlyRequested: Bool = false) async throws
+    -> pid_t
+  {
     guard launchedURL == nil else { throw VoiceLaunchError.changed }
-    guard try await installedApplication(named: destination.name) == nil else {
+    if !explicitlyRequested, try await installedApplication(named: destination.name) != nil {
       throw WebsiteFailure.installed
     }
     return try await websites.open(destination)

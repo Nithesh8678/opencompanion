@@ -23,14 +23,29 @@ enum VoiceActionIntent: Equatable, Sendable {
     return text.matches(openPrefix)
   }
 
-  static func applicationName(_ text: String) -> String? { command(text)?.app }
+  private static let browserSuffix =
+    #"\s+(?:in|using|on)\s+(?:(?:my|the)\s+)?(?:default\s+)?(?:web\s+)?browser[.!? ]*$"#
+
+  static func prefersWebsite(_ text: String) -> Bool {
+    hasExplicitOpen(text) && text.matches(browserSuffix)
+  }
+
+  static func applicationName(_ text: String) -> String? {
+    command(prefersWebsite(text) ? text.removing(browserSuffix) : text)?.app
+  }
 
   /// A partial may authorize app lookup only. Never execute a follow-up from it.
   static func partialApplicationName(_ text: String) -> String? {
-    guard let text = prepared(text), let parts = appParts(text) else { return nil }
+    guard !prefersWebsite(text), let text = prepared(text), let parts = appParts(text) else {
+      return nil
+    }
     if let tail = parts.tail, !tail.isEmpty,
-      !tail.matches(#"^(?:play|type|dictate|write|search|look up|find|go(?: to)?|select|show|message|text|send|open)\b"#)
-    { return nil }
+      !tail.matches(
+        #"^(?:play|type|dictate|write|search|look up|find|go(?: to)?|select|show|message|text|send|open)\b"#
+      )
+    {
+      return nil
+    }
     return parts.name
   }
 
@@ -45,8 +60,12 @@ enum VoiceActionIntent: Equatable, Sendable {
     let text = raw.trimmed.removing(
       #"^(?:(?:can|could|would|will)\s+you\s+)?(?:please[, ]+)?(?:go ahead and\s+)?"#)
     guard !text.isEmpty,
-      !text.matches(#"\b(?:don['’]?t|do not|not|never|instead|actually|cancel|wait|stop|undo|scratch that|i meant?|only explain|explain how|show me|guide me|walk me through|how (?:do|to|can)|unless|if|without|or rather)\b|(?:^|[,; ]+)no[,; ]"#),
-      !text.matches(#"\b(?:and(?: then)?|then|also|afterwards)\s+(?:delete|remove|buy|pay|transfer|run|execute|close|quit|post|publish|submit|forward|share|install|download)\b"#)
+      !text.matches(
+        #"\b(?:don['’]?t|do not|not|never|instead|actually|cancel|wait|stop|undo|scratch that|i meant?|only explain|explain how|show me|guide me|walk me through|how (?:do|to|can)|unless|if|without|or rather)\b|(?:^|[,; ]+)no[,; ]"#
+      ),
+      !text.matches(
+        #"\b(?:and(?: then)?|then|also|afterwards)\s+(?:delete|remove|buy|pay|transfer|run|execute|close|quit|post|publish|submit|forward|share|install|download)\b"#
+      )
     else { return nil }
     return text
   }
@@ -59,7 +78,9 @@ enum VoiceActionIntent: Equatable, Sendable {
       .removing(#"^the\s+"#).removing(#"[,.!? ]+$"#)
       .removing(#"\s+(?:app(?:lication)?|please)$"#)
     guard let name = literal(raw), name.count <= 96,
-      !name.matches(#"[/\\:;@]|\.\.|\b(?:or|not|except|but|before|after|then|delete|remove|run|execute|install|download|send|and)\b"#)
+      !name.matches(
+        #"[/\\:;@]|\.\.|\b(?:or|not|except|but|before|after|then|delete|remove|run|execute|install|download|send|and)\b"#
+      )
     else { return nil }
     return (name, split.map { String(rest[$0.upperBound...]).trimmed.removing(#"^please\s+"#) })
   }
@@ -111,7 +132,9 @@ enum VoiceActionIntent: Equatable, Sendable {
       if playing, value.matches(#"\s+(?:on|using|via|in)\s+\S"#),
         !(value.hasPrefix("“") && value.hasSuffix("”")),
         !(value.hasPrefix("\"") && value.hasSuffix("\""))
-      { return nil }
+      {
+        return nil
+      }
       // Parse the media framing before validating the payload so separately
       // quoted titles and performers are ordinary words, never extra actions.
       let candidate = playing ? VoiceMediaRequest(value).query : value
@@ -121,8 +144,12 @@ enum VoiceActionIntent: Equatable, Sendable {
       return playing ? .play(query) : .search(query)
     }
     if text.matches(type) {
-      let value = text.removing(type).removing(#"^(?:a |the )?(?:message|text|note) (?:saying|that says)\s+"#)
-      guard !value.matches(#"^(?:of\b|(?:a |the )?(?:message|text|note|document)[.?!]?$|(?:a |the )?(?:message|text) to\b)"#),
+      let value = text.removing(type).removing(
+        #"^(?:a |the )?(?:message|text|note) (?:saying|that says)\s+"#)
+      guard
+        !value.matches(
+          #"^(?:of\b|(?:a |the )?(?:message|text|note|document)[.?!]?$|(?:a |the )?(?:message|text) to\b)"#
+        ),
         let body = payload(value)
       else { return nil }
       return .type(body)
@@ -131,7 +158,9 @@ enum VoiceActionIntent: Equatable, Sendable {
       let label = text.removing(select).removing(#"[.!?]+$"#)
         .removing(#"^the\s+"#).removing(#"\s+tab$"#)
       guard let target = payload(label), target.count <= 120,
-        !target.matches(#"\b(?:and|then|or|delete|remove|send|buy|pay|install|submit|save|confirm|allow|approve|quit|sign out|log out|all)\b"#)
+        !target.matches(
+          #"\b(?:and|then|or|delete|remove|send|buy|pay|install|submit|save|confirm|allow|approve|quit|sign out|log out|all)\b"#
+        )
       else { return nil }
       return .select(target)
     }
@@ -140,12 +169,15 @@ enum VoiceActionIntent: Equatable, Sendable {
     if text.matches(route) || text.matches(addressed) {
       let routed = text.matches(route)
       let rest = text.removing(routed ? route : addressed)
-      let divider = routed
+      let divider =
+        routed
         ? #"[, ]+(?:(?:and(?: then)?|then) )?(?:send|message|text)\s+"#
         : #"(?:[, ]+(?:saying|that says|with the message)\s+|:\s+)"#
       guard let pair = rest.splitOnce(divider) else { return nil }
-      return addressedMessage(pair.0, pair.1.removing(
-        #"^(?:(?:a |the )?(?:message|text) (?:saying |that says )|saying )"#))
+      return addressedMessage(
+        pair.0,
+        pair.1.removing(
+          #"^(?:(?:a |the )?(?:message|text) (?:saying |that says )|saying )"#))
     }
     if text.matches(#"^send\s+"#),
       let pair = text.removing(#"^send\s+"#).splitOnce(#"\s+to\s+"#)
@@ -171,7 +203,9 @@ enum VoiceActionIntent: Equatable, Sendable {
     guard let value = literal(raw), value.utf8.count <= 1_024 else { return nil }
     if raw.hasPrefix("\"") || raw.hasPrefix("“") { return value }
     guard
-      !value.matches(#"\b(?:and(?: then)?|then|also)\s+(?:open|launch|start|play|type|write|search|find|go to|select|show|message|text|send|press|click|save)\b"#)
+      !value.matches(
+        #"\b(?:and(?: then)?|then|also)\s+(?:open|launch|start|play|type|write|search|find|go to|select|show|message|text|send|press|click|save)\b"#
+      )
     else { return nil }
     return value
   }
@@ -206,7 +240,8 @@ struct VoiceMediaRequest: Equatable, Sendable {
       .removing(#"[, ]+please$"#)
     let divider =
       text.range(of: #"\s+by\s+"#, options: [.regularExpression, .caseInsensitive, .backwards])
-      ?? text.range(of: #"\s+from\s+"#, options: [.regularExpression, .caseInsensitive, .backwards])
+      ?? text.range(
+        of: #"\s+from\s+"#, options: [.regularExpression, .caseInsensitive, .backwards])
     guard let divider else {
       title = Self.unquote(text)
       artist = nil
@@ -219,7 +254,8 @@ struct VoiceMediaRequest: Equatable, Sendable {
       name = name.removing(#"^the\s+"#).removing(#"\s+(?:song|track)$"#)
     }
     title = Self.unquote(name)
-    artist = Self.unquote(String(text[divider.upperBound...]).removing(#"^the\s+(?:artist|band)\s+"#))
+    artist = Self.unquote(
+      String(text[divider.upperBound...]).removing(#"^the\s+(?:artist|band)\s+"#))
   }
 
   private static func unquote(_ value: String) -> String {
@@ -230,19 +266,19 @@ struct VoiceMediaRequest: Equatable, Sendable {
   }
 }
 
-private extension String {
-  var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+extension String {
+  fileprivate var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 
-  func matches(_ pattern: String) -> Bool {
+  fileprivate func matches(_ pattern: String) -> Bool {
     range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
   }
 
-  func removing(_ pattern: String) -> String {
+  fileprivate func removing(_ pattern: String) -> String {
     replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
       .trimmed
   }
 
-  func splitOnce(_ pattern: String) -> (String, String)? {
+  fileprivate func splitOnce(_ pattern: String) -> (String, String)? {
     guard let match = range(of: pattern, options: [.regularExpression, .caseInsensitive]) else {
       return nil
     }

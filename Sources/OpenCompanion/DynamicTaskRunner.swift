@@ -314,6 +314,7 @@ final class DynamicTaskRunner {
         guard screen.foregroundPID == target, screen.windowID != nil, !screen.image.isEmpty else {
           throw VoiceDesktopFailure("I couldn’t verify the focused window.")
         }
+        if let website { try await launcher.waitForWebsite(website, pid: target) }
         observation = (frame, screen)
         if let next = hint?.resolve(frame, screen: screen, goal: goal) {
           decision = next
@@ -353,7 +354,8 @@ final class DynamicTaskRunner {
           throw VoiceDesktopFailure("I couldn't find the requested control in the current app.")
         }
         launcher.cancel()
-        let installed = try await launcher.installedApplication(named: name)
+        let explicitWeb = VoiceActionIntent.prefersWebsite(goal)
+        let installed = explicitWeb ? nil : try await launcher.installedApplication(named: name)
         let launchOnly = VoiceActionIntent.parse(goal) == .open
         if installed == nil {
           let destination = try WebDestination(name: name, homepage: homepage, goal: goal)
@@ -365,7 +367,8 @@ final class DynamicTaskRunner {
           }
           try check(nil)
           status?("Opening " + destination.url.absoluteString)
-          let browser = try await launcher.openWebsite(destination)
+          let browser = try await launcher.openWebsite(
+            destination, explicitlyRequested: explicitWeb)
           try check(browser)
           TaskWebsite.remember(name: name, destination: destination)
           if launchOnly {
@@ -375,7 +378,8 @@ final class DynamicTaskRunner {
           website = destination
           pid = browser
           history.append(
-            "Opened the requested website in the browser. Continue from the visible page.")
+            "Opened the requested website in the browser. Use visible control IDs for each step, including finding and playing media. Do not use the native play operation."
+          )
           continue
         }
         guard let url = installed, !Self.restricted(url.lastPathComponent) else {
@@ -395,6 +399,10 @@ final class DynamicTaskRunner {
         if launchOnly { return .finished("Opened the app.") }
         history.append("Opened " + name + ". Check its current state.")
       case .message(let recipient, let body):
+        guard website == nil else {
+          throw VoiceDesktopFailure(
+            "Verify the conversation in the browser and send the message yourself.")
+        }
         guard allowedPID == nil, let target = pid else {
           throw VoiceDesktopFailure("No message destination is available.")
         }
@@ -407,7 +415,7 @@ final class DynamicTaskRunner {
         return .finished(
           try await voice.execute(.message(recipient: recipient, body: body), pid: target))
       case .play(let query):
-        if nativeLookupMissed {
+        if nativeLookupMissed || website != nil {
           guard !redirectedPlayback else {
             throw VoiceDesktopFailure("I couldn't identify a matching Play control on this screen.")
           }
@@ -443,6 +451,7 @@ final class DynamicTaskRunner {
           continue
         }
         try check(frame.pid)
+        if let website { try await launcher.waitForWebsite(website, pid: frame.pid) }
         verifiedCompletion = true
         return .finished(proof)
       case .press, .pressThen, .pressToFill, .fill, .fillFinal, .scroll:
@@ -518,6 +527,7 @@ final class DynamicTaskRunner {
           try check(frame.pid)
           let after = try await capture(frame.pid, frame.windowBounds)
           try check(frame.pid)
+          if let website { try await launcher.waitForWebsite(website, pid: frame.pid) }
           if after.foregroundPID == frame.pid, after.windowID == screen.windowID,
             after.screenRect == screen.screenRect,
             await DynamicFieldProof.visible(

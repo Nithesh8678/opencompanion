@@ -6,6 +6,13 @@ struct DynamicPractice {
   let pid: pid_t
   let planner: DynamicPlanner
   let runner: DynamicTaskRunner
+
+  @MainActor func permitsMedia(_ text: String) -> Bool {
+    guard DynamicTaskAcceptance.music, !VoiceActionIntent.hasExplicitOpen(text),
+      case .play = VoiceActionIntent.parse(text)
+    else { return false }
+    return true
+  }
 }
 
 /// Real planner and native execution against one synthetic child window. Only a
@@ -15,6 +22,7 @@ struct DynamicPractice {
 enum DynamicTaskAcceptance {
   static let flag = "--owned-dynamic-task-acceptance"
   private static let childFlag = "--practice-window"
+  static let music = ProcessInfo.processInfo.environment["OPENCOMPANION_PRACTICE_MUSIC"] == "1"
   static let library = ProcessInfo.processInfo.environment["OPENCOMPANION_PRACTICE_LIBRARY"] == "1"
   private static var requestedName: String { library ? "Coastal Maps" : "Amber Lantern" }
 
@@ -125,10 +133,14 @@ enum DynamicTaskAcceptance {
         state = 0
       } else if fixture.openCount == 1 && fixture.name.superview != nil {
         let value = fixture.name.currentEditor()?.string ?? fixture.name.stringValue
-        guard value.isEmpty || value == requestedName else {
+        guard value.isEmpty || value == (music ? "Blue Harbor" : requestedName) else {
           throw VoiceDesktopFailure("The field contained an unexpected value.")
         }
-        state = value.isEmpty ? 1 : 2
+        if music && !value.isEmpty {
+          state = try fixture.musicState()
+        } else {
+          state = value.isEmpty ? 1 : 2
+        }
       } else {
         throw VoiceDesktopFailure("Unexpected navigation in the practice window.")
       }
@@ -213,12 +225,14 @@ enum DynamicTaskAcceptance {
       report("Verified target after release \(targets.count)", since: released)
     }
     let goal =
-      library
-      ? "In this window, get the library ready with Coastal Maps in its search box for me. Leave the query visible."
-      : "Could you take care of naming this project \(requestedName) for me? Leave the name visible when you're done."
+      music
+      ? "Play Blue Harbor by Winter Pines"
+      : library
+        ? "In this window, get the library ready with Coastal Maps in its search box for me. Leave the query visible."
+        : "Could you take care of naming this project \(requestedName) for me? Leave the name visible when you're done."
     guard
       AutomaticRequest.route(goal, policy: .resolve(text: goal, screenGuidanceEnabled: true))
-        == .interpret
+        == (music ? .local : .interpret)
     else {
       throw VoiceDesktopFailure("Expected an automatic task.")
     }
@@ -250,12 +264,16 @@ enum DynamicTaskAcceptance {
     guard runner.verifiedCompletion else {
       throw VoiceDesktopFailure("The planner did not confirm success on a fresh screen.")
     }
-    guard targets.count == 2, targets.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
-      throw VoiceDesktopFailure("Expected two verified cursor targets.")
+    let expected: [UInt8] = music ? [0, 1, 2, 3] : [0, 1, 2]
+    guard targets.count == expected.count - 1,
+      targets.allSatisfy({ $0.x.isFinite && $0.y.isFinite })
+    else {
+      throw VoiceDesktopFailure("Expected a verified cursor target for each action.")
     }
-    guard try await state() == 2, phases == [0, 1, 2], images.count == 3 else {
+    guard try await state() == expected.last, phases == expected, images.count == expected.count
+    else {
       throw VoiceDesktopFailure(
-        "Expected three distinct verified screens and the exact requested name.")
+        "Expected distinct verified screens and the exact requested result.")
     }
     report("Natural request through verified result", since: start)
   }
@@ -268,19 +286,24 @@ private final class ProjectWindow: NSObject {
     styleMask: [.titled], backing: .buffered, defer: false)
   let name = NSTextField(frame: NSRect(x: 28, y: 72, width: 444, height: 30))
   private(set) var openCount = 0
+  private var musicButtons: [NSButton] = []
+  private var selections: [Int] = []
   private let heading = NSTextField(labelWithString: "Untitled project")
 
   override init() {
     super.init()
-    let library = DynamicTaskAcceptance.library
-    window.title = library ? "Collection browser" : "Project workspace"
-    heading.stringValue = library ? "My collection" : "Untitled project"
+    let music = DynamicTaskAcceptance.music
+    let library = DynamicTaskAcceptance.library || music
+    window.title = music ? "Music player" : library ? "Collection browser" : "Project workspace"
+    heading.stringValue =
+      music ? "Browse to find music" : library ? "My collection" : "Untitled project"
     window.isRestorable = false
     window.isReleasedWhenClosed = false
     heading.font = .systemFont(ofSize: 22, weight: .semibold)
     heading.frame = NSRect(x: 28, y: 161, width: 444, height: 34)
     let button = NSButton(
-      title: library ? "Library" : "Show details", target: self, action: #selector(reveal(_:)))
+      title: music ? "Browse" : library ? "Library" : "Show details", target: self,
+      action: #selector(reveal(_:)))
     button.frame = NSRect(x: 23, y: 88, width: 150, height: 36)
     let caption = NSTextField(labelWithString: "Practice workspace · Changes stay in this window")
     caption.frame = NSRect(x: 28, y: 20, width: 444, height: 22)
@@ -295,12 +318,46 @@ private final class ProjectWindow: NSObject {
       && NSApp.keyWindow === window && window.isVisible
   }
 
+  // Deliberately expose two identically named buttons. Only the fresh image
+  // and the corresponding control bounds distinguish the requested artist.
+  func musicState() throws -> UInt8 {
+    if musicButtons.isEmpty {
+      name.frame.origin.y = 128
+      for (index, artist) in ["Glass Lake", "Winter Pines"].enumerated() {
+        let y = CGFloat(83 - index * 36)
+        let title = NSTextField(labelWithString: "Blue Harbor    ·    " + artist)
+        title.frame = NSRect(x: 28, y: y, width: 300, height: 22)
+        let button = NSButton(title: "Play", target: self, action: #selector(play(_:)))
+        button.frame = NSRect(x: 348, y: y - 6, width: 108, height: 32)
+        button.tag = index
+        musicButtons.append(button)
+        window.contentView?.addSubview(title)
+        window.contentView?.addSubview(button)
+      }
+    }
+    if selections.isEmpty { return 2 }
+    guard selections == [1], musicButtons[1].title == "Pause" else {
+      throw VoiceDesktopFailure("The wrong result was chosen or playback was repeated.")
+    }
+    return 3
+  }
+
+  @objc private func play(_ sender: NSButton) {
+    selections.append(sender.tag)
+    sender.title = "Pause"
+    heading.stringValue =
+      "Playing Blue Harbor · " + (sender.tag == 1 ? "Winter Pines" : "Glass Lake")
+  }
+
   @objc private func reveal(_ sender: NSButton) {
     openCount += 1
     sender.removeFromSuperview()
-    heading.stringValue = DynamicTaskAcceptance.library ? "Library" : "Project details"
+    heading.stringValue =
+      DynamicTaskAcceptance.music
+      ? "Find a song" : DynamicTaskAcceptance.library ? "Library" : "Project details"
     let label = NSTextField(
-      labelWithString: DynamicTaskAcceptance.library ? "Search" : "Project name")
+      labelWithString: (DynamicTaskAcceptance.music || DynamicTaskAcceptance.library)
+        ? "Search" : "Project name")
     label.frame = NSRect(x: 28, y: 109, width: 444, height: 22)
     window.contentView?.addSubview(label)
     window.contentView?.addSubview(name)

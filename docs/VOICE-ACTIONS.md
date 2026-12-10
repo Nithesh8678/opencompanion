@@ -6,6 +6,18 @@ Hold **Control + Option**, describe your goal and release. You can also type a f
 - **Learn** “Show me how to name this project” for a walkthrough. You operate the app while the cursor points. See [guidance](GUIDANCE-WORKFLOW.md).
 - **Delegate** “Could you name this project Amber Lantern for me?” to request direct action. Keep the app in front. Hover over the notch for progress and **Stop**. Stopping cannot undo earlier actions.
 
+## Continue in an app
+
+After opening a player, keep it in front and ask for a song. Each hold identifies the current app again. The native path separates the title and artist, looks for a matching result, reveals Search if necessary and searches by title. It checks the artist before pressing Play. It can replace its own recent media query in the same unchanged search field. It leaves other existing text alone. A Pause control is evidence of player state. Audible output depends on the player and audio device.
+
+If native lookup misses before playback, the screen planner can continue from the current results. It receives the original goal and a fresh focused-window screenshot. It can choose among visible controls using their positions. It stops when it cannot establish a safe next step. A Play press with an uncertain result does not trigger another native attempt.
+
+## Open a service without installing it
+
+An installed exact match wins by default. For a missing service, the model can suggest a public HTTPS homepage. Say “open GitHub” or give the domain directly. Adding “in my default browser” requests the website explicitly. A matching foreground homepage can be reused. Otherwise macOS receives a request to open the URL in the default browser, which may create a new tab. The assistant does not enumerate background tabs or read browser history.
+
+The app checks the proposed address against the spoken name. Unusual domains can require review or a more specific address. A name match cannot establish ownership. Verify the address before entering sensitive information. Successful destinations can be reused in memory for 15 minutes. A plain launch sends no screenshot to resolve the site. A compound request needs a verifiable active website before further screen actions. Cross-domain redirects or missing browser accessibility information can stop the task.
+
 ## How the Mac decides
 
 OpenCompanion recognizes common requests locally. Unfamiliar wording can go to your configured model for interpretation. Intent detection can make mistakes. Say clearly whether you want an explanation or changes.
@@ -40,7 +52,9 @@ open -n -W --env "OPENCOMPANION_FIXTURE_CODEX_PATH=$(command -v codex)" \
 
 Inspect both logs for `OWNED_DYNAMIC_TASK_PASSED` or a failure reason. This sends synthetic window screenshots to the configured model. The check requires two targets, three distinct screens, an independently verified field value and completion evidence. Repeat with an additional `--env OPENCOMPANION_PRACTICE_LIBRARY=1` before `--stdout` to exercise a library search field. Both tests inject partial speech 1.2 seconds before release and supply the final transcript. Preparation is timed separately. Neither measures physical speech recognition.
 
-For the older local action check, use `--owned-voice-actions-acceptance` instead. It injects recognition callbacks and a disposable app launch. Play changes a title and Send writes only to memory.
+For an extra visual playback check, add `--env OPENCOMPANION_PRACTICE_MUSIC=1` instead of the library flag. It uses a disposable player with a Browse button and two artists. The website variant uses `--env OPENCOMPANION_PRACTICE_WEBSITE=GitHub`. It exercises real text inference with an empty installed catalog and a simulated browser dispatch. Check the reported address.
+
+For the local action check, use `--owned-voice-actions-acceptance` instead. It injects recognition callbacks and a disposable app launch. Play changes a title and Send writes only to memory.
 
 ## Earlier local action timings
 

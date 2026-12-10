@@ -117,6 +117,18 @@ struct WebDestinationTests {
     }
   }
 
+  @Test func explicitBrowserChoiceOverridesInstalledMatch() async throws {
+    let goal = "Open GitHub in my default browser"
+    #expect(VoiceActionIntent.prefersWebsite(goal))
+    #expect(VoiceActionIntent.applicationName(goal) == "GitHub")
+    #expect(VoiceActionIntent.partialApplicationName(goal) == nil)
+    let fixture = Fixture()
+    let launcher = fixture.launcher(apps: [URL(fileURLWithPath: "/Applications/GitHub.app")])
+    let destination = try WebDestination(name: "GitHub", homepage: "https://github.com", goal: goal)
+    _ = try await launcher.openWebsite(destination, explicitlyRequested: true)
+    #expect(fixture.opened == [destination.url])
+  }
+
   @Test func installedAndAmbiguousMatchesNeverFallThroughToBrowser() async throws {
     let fixture = Fixture()
     let one = URL(fileURLWithPath: "/Applications/GitHub.app")

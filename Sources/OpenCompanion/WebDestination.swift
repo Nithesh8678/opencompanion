@@ -120,8 +120,7 @@ private actor FocusedBrowserDocument {
 
   func read(_ pid: pid_t) -> URL? {
     guard pid > 0, AXIsProcessTrusted(), !Task.isCancelled else { return nil }
-    let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, 0.12)
+    guard let window = try? VoiceAX.window(pid) else { return nil }
     func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
       var result: CFTypeRef?
       guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success
@@ -133,10 +132,6 @@ private actor FocusedBrowserDocument {
       guard let text = raw as? String, text.utf8.count <= 8192 else { return nil }
       return URL(string: text)
     }
-    guard let raw = value(app, kAXFocusedWindowAttribute),
-      CFGetTypeID(raw) == AXUIElementGetTypeID()
-    else { return nil }
-    let window = raw as! AXUIElement
     if let document = address(value(window, kAXDocumentAttribute)) { return document }
 
     // Some browsers expose the URL only on their web area. Never descend

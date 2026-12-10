@@ -422,7 +422,14 @@ struct ResponseInputPlan: Sendable {
   ) {
     self.practice = acceptanceMode ? practice : nil
     automaticRouting = !acceptanceMode || practice != nil
-    spokenActions = VoiceActionSession()
+    if acceptanceMode, let practice {
+      let pid = practice.pid
+      spokenActions = VoiceActionSession(foreground: {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? pid : nil
+      })
+    } else {
+      spokenActions = VoiceActionSession()
+    }
     nextStepDefaults = acceptanceMode ? nil : .standard
     checkingPanel = GuidanceCheckingPanel(present: presentGuidancePanel)
     overlay = OverlayHost(foregroundPID: guidanceForegroundPID, presentPanel: presentGuidancePanel)
@@ -4863,12 +4870,13 @@ extension AppModel {
           return
         }
         if let practice = self.practice {
-          guard route == .interpret, origin == practice.pid, self.canInspectWorkspace(text) else {
+          let media = practice.permitsMedia(text) && (route == .local || (route == .interpret && inspectAfterLookup))
+          guard origin == practice.pid, media || (route == .interpret && self.canInspectWorkspace(text)) else {
             throw VoiceDesktopFailure("The practice request left its permitted route.")
           }
         }
         let local = route == .local
-        if local, final, try await self.spokenActions.canResolve(text) {
+        if local, final, !VoiceActionIntent.prefersWebsite(text), try await self.spokenActions.canResolve(text) {
           try Task.checkCancellation()
           guard self.generation == owner else { return }
           if !VoiceActionIntent.hasExplicitOpen(text) && VoiceShortcutAction.name(text) == nil {
@@ -4899,7 +4907,7 @@ extension AppModel {
           guard case .open(_, let homepage) = first, !homepage.isEmpty else {
             throw VoiceDesktopFailure("I couldn't find an installed app or identify its official website. Say the website address.")
           }
-          guard self.spokenActions.launchedURL == nil else {
+          guard self.spokenActions.launchedURL == nil || VoiceActionIntent.prefersWebsite(text) else {
             throw VoiceDesktopFailure("The app name changed while you spoke. Repeat the request.")
           }
           // Bind the name to the transcript even if the model expands a brand or corrects spelling.

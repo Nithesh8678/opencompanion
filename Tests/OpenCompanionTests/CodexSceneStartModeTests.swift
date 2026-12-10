@@ -25,16 +25,21 @@ struct CodexSceneStartModeTests {
       ),
       (
         .init(route: .notebook, includesExistingNotebook: false),
-        "daf3a4a05d692f60c418f31962a3730396dfbdbe8aa1b6c7ba981187d19d3cbf"
+        "91ba334885664b86d7b371cee93c7f470c2671c677cdfe740d7b3379aab8c29e"
       ),
       (
         .init(route: .notebook, includesExistingNotebook: true),
-        "3368bfbb0de8627ba7704af50707b9bfc58b5035f4f56e79d438ed3b3f7984a4"
+        "62d6a5d42ffc9242d0011c81c8e69897cc3e35e42b0140e062679b8d42a1e1e5"
       ),
     ]
     for (policy, expected) in cases {
       let implicit = ReasoningProvider.baseInstructions(for: policy)
       let explicit = ReasoningProvider.baseInstructions(for: policy, sceneStart: .introductionFirst)
+      if policy.allowsNotebook && !policy.includesExistingNotebook {
+        #expect(implicit.contains("Build while explaining."))
+        #expect(ReasoningProvider.productionInstructions(for: policy).contains(
+          "Introduce boards only when their idea is reached."))
+      }
       #expect(implicit.utf8.elementsEqual(explicit.utf8))
       #expect(
         SHA256.hash(data: Data(implicit.utf8)).map { String(format: "%02x", $0) }.joined()

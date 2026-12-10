@@ -94,6 +94,12 @@ import Testing
     let shown = workspace.present(image: image, title: "Light source", on: screen)
     #expect(shown)
     let picture = try #require(visible("picture").first)
+    let imageHeader = try #require(
+      picture.contentView?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
+    let imageView = try #require(
+      picture.contentView?.subviews.compactMap { $0 as? NSImageView }.first)
+    #expect(imageHeader.title == "Light source")
+    #expect(!imageHeader.frame.intersects(imageView.frame))
     let previous = model.taskGeneration
     model.stop()
     let circuit = BuiltInLessons.circuit()

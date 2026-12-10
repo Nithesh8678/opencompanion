@@ -94,17 +94,15 @@ enum VoiceNativeFixtureAcceptance {
     let results = Pipe()
     child.standardInput = commands
     child.standardOutput = results
-    try child.run()
     defer {
       try? commands.fileHandleForWriting.close()
-      child.waitUntilExit()
+      if child.isRunning { child.waitUntilExit() }
     }
-    let pid = child.processIdentifier
     func check(_ assertion: Check) async throws {
       guard child.isRunning else { throw VoiceDesktopFailure("The practice window exited.") }
       try commands.fileHandleForWriting.write(contentsOf: Data([assertion.rawValue]))
       guard try await readByte(results.fileHandleForReading) == 1, child.isRunning,
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == child.processIdentifier
       else { throw VoiceDesktopFailure("Owned window check failed at \(assertion).") }
     }
     let executor = VoiceDesktopExecutor()
@@ -114,23 +112,61 @@ enum VoiceNativeFixtureAcceptance {
     func report(_ name: String, _ start: TimeInterval) {
       print("\(name) \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms")
     }
-    // Transfer activation only to the disposable child we just launched.
-    let deadline = ContinuousClock.now + .seconds(5)
-    while child.isRunning, ContinuousClock.now < deadline {
-      if let practice = NSRunningApplication(processIdentifier: pid),
-        practice.bundleURL == Bundle.main.bundleURL
-      {
-        if practice.isActive { break }
-        NSApp.yieldActivation(to: practice)
-        _ = practice.activate(options: [.activateAllWindows])
-      }
-      try await Task.sleep(for: .milliseconds(80))
+    // Supply a single synthetic catalog entry and a private child launch transport.
+    // The production parser, stability interval, session, foreground and AX checks run unchanged.
+    let app = URL(fileURLWithPath: "/Applications/Practice Editor.app")
+    let started = ProcessInfo.processInfo.systemUptime
+    let launcher = VoiceAppLauncher(
+      catalog: { [app] },
+      launch: { url in
+        guard url == app, !child.isRunning else { throw VoiceDesktopFailure("Unexpected launch.") }
+        try child.run()
+        report("Partial to practice process start", started)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while child.isRunning, ContinuousClock.now < deadline {
+          if let practice = NSRunningApplication(processIdentifier: child.processIdentifier),
+            practice.bundleURL == Bundle.main.bundleURL
+          {
+            if practice.isActive { break }
+            NSApp.yieldActivation(to: practice)
+            _ = practice.activate(options: [.activateAllWindows])
+          }
+          try await Task.sleep(for: .milliseconds(80))
+        }
+        return child.processIdentifier
+      },
+      foreground: { url, pid in
+        url == app && child.isRunning && pid == child.processIdentifier
+          && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+      })
+    let session = VoiceActionSession(launcher: launcher, desktop: executor)
+    defer { session.cancel() }
+    var reply: String?
+    session.finished = { reply = $0 }
+    session.begin()
+    session.partial("Open Practice Editor")
+    session.partial("Open Practice Editor and type")
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !child.isRunning
+      || NSWorkspace.shared.frontmostApplication?.processIdentifier != child.processIdentifier,
+      ContinuousClock.now < deadline
+    {
+      try await Task.sleep(for: .milliseconds(15))
     }
     try await check(.front)
+    report("Partial to verified practice window", started)
+    let pid = child.processIdentifier
     var start = ProcessInfo.processInfo.systemUptime
-    _ = try await executor.type(pid: pid, text: "Public test note")
+    session.released()
+    session.finish("Open Practice Editor and type Public test note", final: true)
+    let end = ContinuousClock.now + .seconds(5)
+    while reply == nil && ContinuousClock.now < end {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard let reply else { throw VoiceDesktopFailure("No action result.") }
+    print(reply)
     try await check(.note)
-    report("Verified editor", start)
+    report("Synthetic final transcript to verified editor", start)
     do {
       _ = try await executor.type(pid: pid, text: "Must not replace the note")
       throw FixtureFailure.unexpectedWrite

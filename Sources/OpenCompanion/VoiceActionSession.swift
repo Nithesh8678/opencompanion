@@ -31,6 +31,8 @@ final class VoiceActionSession {
   private let desktop: any SpokenDesktop
   private let foreground: () -> pid_t?
   private let review: (@MainActor (VoiceSendReview) async -> Bool)?
+  private let approveShortcut: ((String) -> Bool)?
+  private let runShortcut: @MainActor (String) async throws -> String
   private var origin: pid_t?
   private var token: UUID?
   private var finishing = false
@@ -44,11 +46,15 @@ final class VoiceActionSession {
     foreground: @escaping () -> pid_t? = {
       NSWorkspace.shared.frontmostApplication?.processIdentifier
     },
+    approveShortcut: ((String) -> Bool)? = nil,
+    runShortcut: @escaping @MainActor (String) async throws -> String = VoiceShortcutAction.run,
     review: (@MainActor (VoiceSendReview) async -> Bool)? = nil
   ) {
     self.launcher = launcher
     self.desktop = desktop
     self.foreground = foreground
+    self.approveShortcut = approveShortcut
+    self.runShortcut = runShortcut
     self.review = review
   }
 
@@ -92,12 +98,20 @@ final class VoiceActionSession {
   }
 
   private func perform(_ text: String, final: Bool) async throws -> String {
-    guard let plan = VoiceActionIntent.plan(text), let intent = plan.last else {
-      return
-        "I couldn’t match that action. Try open, type, search, play or message. Use Guide for other tasks."
-    }
     guard final else {
       return "Speech ended without a final transcript. Repeat the command before making changes."
+    }
+    if let name = VoiceShortcutAction.name(text) {
+      guard launcher.launchedURL == nil else {
+        return "The instruction changed. Repeat the command."
+      }
+      guard approveShortcut?(name) ?? confirmShortcut(name) else { return "Shortcut cancelled." }
+      try Task.checkCancellation()
+      return try await runShortcut(name)
+    }
+    guard let plan = VoiceActionIntent.plan(text), let intent = plan.last else {
+      return
+        "Try open, type, search, play, message or run shortcut. Switch to Guide for step-by-step help."
     }
     let pid: pid_t
     if VoiceActionIntent.hasExplicitOpen(text) {
@@ -150,6 +164,19 @@ final class VoiceActionSession {
       guard foreground() == pid else { return "The app changed. Check the draft before sending." }
       return try await desktop.send(draft)
     }
+  }
+
+  private func confirmShortcut(_ name: String) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "Run “\(name)” in Shortcuts?"
+    alert.informativeText =
+      "Only run a shortcut you know and trust. It can change files, send messages or perform other actions without further review. Stopping may leave changes in place."
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Run Shortcut")
+    dialog = alert
+    defer { dialog = nil }
+    NSApp.activate()
+    return alert.runModal() == .alertSecondButtonReturn
   }
 
   private func confirm(_ draft: VoiceSendReview) async throws -> Bool {

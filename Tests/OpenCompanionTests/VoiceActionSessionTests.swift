@@ -118,6 +118,34 @@ struct VoiceActionSessionTests {
     }
   }
 
+  @Test func shortcutRequiresExplicitFinalNameAndApproval() async throws {
+    for invalid in [
+      "How do I run shortcut Focus", "Run shortcut --help", "Run shortcut A; open B",
+      "Run shortcut A then B", "Run shortcut A\nB", "Cancel run shortcut Focus",
+    ] {
+      #expect(VoiceShortcutAction.name(invalid) == nil)
+    }
+    for (final, approved) in [(false, true), (true, false), (true, true)] {
+      let f = PracticeHold()
+      var runs: [String] = []
+      var done = false
+      let session = VoiceActionSession(
+        desktop: f.desktop, foreground: { 42 },
+        approveShortcut: { $0 == "Morning Focus" && approved },
+        runShortcut: {
+          runs.append($0)
+          return "fixture only"
+        })
+      session.finished = { _ in done = true }
+      session.begin()
+      session.partial("Run shortcut Morning Focus")
+      #expect(runs.isEmpty)
+      session.finish("Run shortcut Morning Focus.", final: final)
+      try await f.wait { done }
+      #expect(runs == (final && approved ? ["Morning Focus"] : []))
+    }
+  }
+
   @Test func chainedNavigationPrecedesTheFinalSearch() async throws {
     let f = PracticeHold()
     f.session.begin()

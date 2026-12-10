@@ -78,6 +78,7 @@ final class DynamicTaskRunner {
   }
 
   func cancel() {
+    discardPreview()
     cancelled = true
     voice.cancel()
     if let dialog, NSApp.modalWindow === dialog.window { NSApp.abortModal() }
@@ -195,6 +196,48 @@ final class DynamicTaskRunner {
     }.value
   }
 
+  private struct Draft {
+    let frame: DynamicFrame
+    let screen: ScreenEvidence
+    let step: DynamicDecision
+  }
+  private var preview: (goal: String, pid: pid_t, work: Task<Draft, Error>)?
+  private var previewAttempts = 0
+
+  func discardPreview() {
+    preview?.work.cancel()
+    preview = nil
+  }
+
+  /// The speculative task can only observe and reason. A matching final turn
+  /// still goes through the same pixel, identity, approval and cancellation gates.
+  func prepare(goal: String, pid: pid_t, ready: @escaping @MainActor () async -> Void) {
+    if preview?.goal == goal && preview?.pid == pid { return }
+    discardPreview()
+    guard previewAttempts < 2 else { return }
+    let work = Task { [weak self] () throws -> Draft in
+      try await Task.sleep(for: .milliseconds(220))
+      await ready()
+      guard let self else { throw CancellationError() }
+      try self.check(pid)
+      self.previewAttempts += 1
+      let frame = try await self.desktop.observe(pid: pid)
+      guard frame.pid == pid else { throw CancellationError() }
+      try self.check(pid)
+      let screen = try await self.capture(pid, frame.windowBounds)
+      try self.check(pid)
+      guard screen.foregroundPID == pid, screen.windowID != nil, !screen.image.isEmpty else {
+        throw CancellationError()
+      }
+      let step = try await self.planner.decide(
+        task: goal, app: screen.foregroundName, history: [], screen: screen,
+        controls: self.describe(frame))
+      try self.check(pid)
+      return Draft(frame: frame, screen: screen, step: step)
+    }
+    preview = (goal, pid, work)
+  }
+
   func run(goal: String, origin: pid_t?, initial: DynamicDecision? = nil) async throws
     -> DynamicOutcome
   {
@@ -202,6 +245,11 @@ final class DynamicTaskRunner {
     var pid = origin
     var history: [String] = []
     var decision = initial
+    var prepared: Draft?
+    if initial == .inspect, let preview, preview.goal == goal, preview.pid == origin {
+      prepared = try? await preview.work.value
+    }
+    discardPreview()
     var hint: Hint?
     var seen = Set<String>()
     var waits = 0
@@ -219,6 +267,22 @@ final class DynamicTaskRunner {
       }
       try check(nil)
       var observation: (DynamicFrame, ScreenEvidence)?
+      if let draft = prepared {
+        prepared = nil
+        try check(draft.frame.pid)
+        switch draft.step {
+        case .press, .pressThen, .fill, .scroll, .done:
+          observation = (draft.frame, draft.screen)
+          decision = draft.step
+        default:
+          if try await fresh(draft.screen, frame: draft.frame) {
+            observation = (draft.frame, draft.screen)
+            decision = draft.step
+          } else {
+            decision = .inspect
+          }
+        }
+      }
       if decision == nil || decision == .inspect {
         guard let target = pid else {
           throw VoiceDesktopFailure("Bring the app you want me to use to the front.")

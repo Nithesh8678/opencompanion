@@ -816,7 +816,7 @@ private enum SettingsColors {
   static let accent = Color(red: 0.65, green: 0.81, blue: 0.96)
 }
 
-private struct CompanionPermissionSnapshot {
+struct CompanionPermissionSnapshot {
   let microphone: String
   let microphoneAllowed: Bool
   let canRequestMicrophone: Bool

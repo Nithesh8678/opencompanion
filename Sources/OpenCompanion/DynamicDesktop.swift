@@ -149,8 +149,6 @@ actor DynamicDesktop {
     let expires: ContinuousClock.Instant
   }
   private var latest: Snapshot?
-  private static let stale = VoiceDesktopFailure(
-    "The window or control changed. I stopped before acting.")
   private static let keys = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXPosition",
     "AXSize", "AXEnabled", "AXHidden", "AXProtectedContent", "AXSelected",
@@ -249,7 +247,7 @@ actor DynamicDesktop {
       let label = labels.first ?? (scroll ? "Scroll area" : field ? "Text field" : "")
       guard DynamicPolicy.allowed(label) else { continue }
       var canFill = false
-      if field && writable(item, "AXValue") {
+      if field, writable(item, "AXValue") {
         if let value = VoiceAX.attribute(item, "AXValue") as? String, value.utf8.count <= 65_536 {
           canFill = value.isEmpty
           form?.append(SHA256.hash(data: Data(value.utf8)))
@@ -260,9 +258,11 @@ actor DynamicDesktop {
       var actions: CFArray?
       if DynamicPolicy.interactive.contains(role) { AXUIElementCopyActionNames(item, &actions) }
       let press = (actions as? [String] ?? []).contains("AXPress")
-      let select = !press && ["AXRow", "AXListItem"].contains(role) && writable(item, "AXSelected")
+      var select = false
+      if !press, ["AXRow", "AXListItem"].contains(role) { select = writable(item, "AXSelected") }
       let bar = scroll ? VoiceAX.element(item, "AXVerticalScrollBar") : nil
-      let canScroll = bar.map { writable($0, "AXValue") } ?? false
+      var canScroll = false
+      if let bar { canScroll = writable(bar, "AXValue") }
       guard press || select || canFill || canScroll else { continue }
       var selected = values[10] as? Bool ?? false
       if ["AXCheckBox", "AXRadioButton", "AXTab", "AXSwitch"].contains(role) {
@@ -275,8 +275,11 @@ actor DynamicDesktop {
           canPress: press || select, canFill: canFill, selected: selected, canScroll: canScroll))
       bindings[id] = Binding(element: item, scrollBar: bar, selectRow: select)
     }
-    guard DynamicPolicy.validBounds(windowBounds), CFEqual(try VoiceAX.window(pid), window) else {
-      throw Self.stale
+    guard DynamicPolicy.validBounds(windowBounds) else {
+      throw VoiceDesktopFailure("I couldn’t read the focused window bounds.")
+    }
+    guard CFEqual(try VoiceAX.window(pid), window) else {
+      throw VoiceDesktopFailure("The focused window changed during the accessibility scan.")
     }
     return Snapshot(
       frame: DynamicFrame(id: UUID(), pid: pid, controls: controls, windowBounds: windowBounds),
@@ -303,16 +306,69 @@ actor DynamicDesktop {
     return false
   }
 
-  private func fresh(_ previous: Snapshot, target: DynamicControl) throws -> Binding {
+  private func fresh(_ previous: Snapshot, target: DynamicControl, afterFocus: Bool = false) throws
+    -> Binding
+  {
     let now = try scan(previous.frame.pid)
-    guard ContinuousClock.now < previous.expires, CFEqual(now.window, previous.window),
-      now.title == previous.title, now.frame.windowBounds == previous.frame.windowBounds,
-      now.frame.controls == previous.frame.controls, now.form == previous.form,
-      let old = previous.bindings[target.id], let binding = now.bindings[target.id],
-      CFEqual(old.element, binding.element), old.selectRow == binding.selectRow,
-      exposed(binding.element, at: target.bounds),
-      CFEqual(try VoiceAX.window(previous.frame.pid), previous.window)
-    else { throw Self.stale }
+    let phase = afterFocus ? "after focusing the field" : "before acting"
+    guard ContinuousClock.now < previous.expires else {
+      throw VoiceDesktopFailure("The control observation expired.")
+    }
+    guard CFEqual(now.window, previous.window) else {
+      throw VoiceDesktopFailure("The window identity changed \(phase).")
+    }
+    guard now.title == previous.title else {
+      throw VoiceDesktopFailure("The window title changed \(phase).")
+    }
+    guard now.frame.windowBounds == previous.frame.windowBounds else {
+      throw VoiceDesktopFailure("The window moved or resized \(phase).")
+    }
+    guard now.form == previous.form else {
+      throw VoiceDesktopFailure("The form contents changed \(phase).")
+    }
+    guard let old = previous.bindings[target.id] else {
+      throw VoiceDesktopFailure("The original control is no longer bound.")
+    }
+    let binding: Binding
+    if afterFocus {
+      // AppKit can insert a field editor into the accessibility tree while it
+      // handles focus. Its hit-test leaf and the order of siblings can change.
+      // Bind by exact native identity instead. The caller also checks the
+      // system focused element and reads the blank value again before writing.
+      var matched: (DynamicControl, Binding)?
+      for candidate in now.frame.controls {
+        if let found = now.bindings[candidate.id], CFEqual(old.element, found.element) {
+          matched = (candidate, found)
+          break
+        }
+      }
+      guard let (current, found) = matched else {
+        throw VoiceDesktopFailure("The original field is unavailable after focus.")
+      }
+      guard current.canFill, current.role == target.role, current.label == target.label,
+        current.bounds == target.bounds
+      else {
+        throw VoiceDesktopFailure("The field label, bounds or editability changed after focus.")
+      }
+      binding = found
+    } else {
+      guard now.frame.controls == previous.frame.controls else {
+        throw VoiceDesktopFailure("The visible controls changed before acting.")
+      }
+      guard let found = now.bindings[target.id], CFEqual(old.element, found.element),
+        old.selectRow == found.selectRow
+      else {
+        throw VoiceDesktopFailure("The native target was replaced before acting.")
+      }
+      guard exposed(found.element, at: target.bounds) else {
+        throw VoiceDesktopFailure(
+          "The target center did not hit the requested control before acting.")
+      }
+      binding = found
+    }
+    guard CFEqual(try VoiceAX.window(previous.frame.pid), previous.window) else {
+      throw VoiceDesktopFailure("The focused window changed at dispatch.")
+    }
     try Task.checkCancellation()
     return binding
   }
@@ -321,7 +377,9 @@ actor DynamicDesktop {
   func perform(_ action: DynamicAction, in frame: DynamicFrame, approved: Bool = false) throws
     -> String
   {
-    guard let snapshot = latest, snapshot.frame == frame else { throw Self.stale }
+    guard let snapshot = latest, snapshot.frame == frame else {
+      throw VoiceDesktopFailure("This observation was replaced, cancelled or already used.")
+    }
     latest = nil
     let target = try frame.validate(action, approved: approved)
     if case .press = action, frame.requiresApproval(action), snapshot.form == nil {
@@ -342,13 +400,23 @@ actor DynamicDesktop {
       }
       return "The app accepted the control action. Check the next screen."
     case .fill(_, let text):
-      guard
-        AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
-      else { throw Self.stale }
-      let focused = try fresh(snapshot, target: target).element
+      AXUIElementSetMessagingTimeout(element, 0.4)
+      let status = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+      guard status == .success else {
+        throw VoiceDesktopFailure("The app refused field focus (AX \(status.rawValue)).")
+      }
+      let focused = try fresh(snapshot, target: target, afterFocus: true).element
       guard let actual = VoiceAX.element(AXUIElementCreateSystemWide(), "AXFocusedUIElement"),
-        CFEqual(actual, focused), VoiceAX.attribute(focused, "AXValue") as? String == ""
-      else { throw Self.stale }
+        CFEqual(actual, focused)
+      else {
+        throw VoiceDesktopFailure("The system focus does not match the original text field.")
+      }
+      guard VoiceAX.attribute(focused, "AXValue") as? String == "" else {
+        throw VoiceDesktopFailure("The focused field is no longer blank or readable.")
+      }
+      guard CFEqual(try VoiceAX.window(frame.pid), snapshot.window) else {
+        throw VoiceDesktopFailure("The window changed before writing.")
+      }
       try Task.checkCancellation()
       guard
         AXUIElementSetAttributeValue(focused, "AXValue" as CFString, text as CFString) == .success,
@@ -362,7 +430,7 @@ actor DynamicDesktop {
       guard let bar = binding.scrollBar, let old = snapshot.bindings[target.id]?.scrollBar,
         CFEqual(bar, old), let before = VoiceAX.attribute(bar, "AXValue") as? Double,
         (0...1).contains(before)
-      else { throw Self.stale }
+      else { throw VoiceDesktopFailure("The scrollbar changed or its position is unavailable.") }
       let next = min(1, max(0, before + (down ? 0.2 : -0.2)))
       guard next != before else { throw VoiceDesktopFailure("The scroll area is at its limit.") }
       try Task.checkCancellation()

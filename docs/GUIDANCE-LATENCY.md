@@ -1,19 +1,21 @@
 # How quickly the guide moves
 
+Ask how to do something and the guide can point while you act. Ask OpenCompanion to do it for you and it can use a separate [desktop task loop](VOICE-ACTIONS.md). The guidance timings below measure cursor marks. Desktop execution includes additional checks and can require several model turns.
+
 ## What HeyClicky documents
 
 The [publisher's changelog](https://www.heyclicky.com/changelog) describes warming voice sessions before speech, routing simple and complex questions differently, detecting clicks, checking the current screen before continuing and fixing cursor lag caused by blocking accessibility queries. Our [earlier motion study](HEYCLICKY-REFERENCE-2026-12.md) describes visible movement and its limits. Neither source establishes the vendor's exact inference times, prediction protocol or animation constants.
 
 ## Confirming the next control across pages
 
-With Screen guidance armed, the existing local observation stream watches the chosen area for changes. OpenCompanion can now ask the model for up to four likely follow-up steps alongside its current target. Including them in the same response can add time to the first mark, but keeps an immediate click from cancelling a separate planning request. The predictions contain possible labels, nearby page text and optional requested values. They have no future coordinates.
+During a walkthrough, the local observation stream watches the chosen area for changes. OpenCompanion can now ask the model for up to four likely follow-up steps alongside its current target. Including them in the same response can add time to the first mark, but keeps an immediate click from cancelling a separate planning request. The predictions contain possible labels, nearby page text and optional requested values. They have no future coordinates.
 
 While the user reads or acts, the Mac indexes the source image. After a click or relevant change it checks a fresh capture. On the automatic display path, text recognition for predicted transitions overlaps Accessibility inspection. The same recognized lines can feed a model fallback and the next comparison. Continuous monitoring stays local. The app sends scoped images for model checks under the existing guidance settings.
 
 - Navigation needs matching capture scope, continuity with the prior page, a new nearby landmark and a unique new control. The Mac locates a native action, a distinct filled button or a labelled empty field in the fresh image.
 - When an exact requested field value is expected, checking can begin after 300 ms of quiet. The field must match and the destination must still be visible. A mismatch keeps the ordinary 550 ms typing delay before model fallback.
 - A verified step uses the normal generation, visibility, expiry, cursor and input checks. A prediction cannot click, declare completion or appear as a confirmed mark on its own.
-- Unpredicted pages, duplicate labels, icons without readable names, unfamiliar styling, slow loading and ambiguous edits can still require a model turn. Timing depends on capture, recognition, device load and the app being guided. Closing or disarming guidance ends observation.
+- Unpredicted pages, duplicate labels, icons without readable names, unfamiliar styling, slow loading and ambiguous edits can still require a model turn. Timing depends on capture, recognition, device load and the app being guided. Stop ends observation.
 
 ### Measure navigation
 
@@ -25,13 +27,13 @@ The clock starts before the page click or final field edit. `triggerToConfirmedO
 
 The earlier dashboard timing started at Send. It did not measure key release. For the voice path, use the release checks below. **Settings → Cursor** now shows the last measured release-to-visible-outline time on this Mac and whether the mark used local verification, a model request started during speech or a model check after release. This volatile reading samples native presentation. The stricter fixture also requires an active interaction lease.
 
-Enable **Settings → Cursor → Analyze while I speak** and arm screen guidance with **Guide on** in notch Home after each launch. This is optional because the signed-in provider can receive the display and partial speech before key release. See [privacy](PRIVACY.md). The shortcut and the Listening → Thinking sequence are unchanged.
+With automatic screen context allowed, optionally enable **Settings → Cursor → Analyze while I speak**. The provider may receive screenshots and partial speech before key release. There is no per-launch switch. See [privacy](PRIVACY.md). The sequence below describes eligible walkthrough requests.
 
 1. After the first meaningful words, the Mac privately captures the display under the pointer. It reads native controls, visible text and empty labelled fields. Lead-in phrases such as “How do I create a new” can start local indexing without spending a speculative model request. The held snapshot cannot draw, speak, advance the workflow or authorize clicks.
 2. A stable request can start on the prepared model connection while speech continues. A 420 ms debounce (70 ms for a recognized trailing phrase) and a two-request limit avoid sending each recognition update. A trailing request for step-by-step presentation can keep the same inference alive.
 3. Release finishes recognition and requests a fresh frame. The Mac reuses held text recognition only for identical image bytes and dimensions. It still checks fresh native controls. For supported creation and navigation requests it can use a unique visible action or a corroborated navigation row without waiting for a model response. It derives possible next labels from the requested object and checks each against a new image. Ambiguous, unsupported or indirect requests can still need inference. A unique literal control can use current Accessibility and visible text. A clear entry request can use a labelled blank field found during the hold. For that field the model can still prepare later steps if its proposed first field overlaps the confirmed one.
 4. Reusing model coordinates requires matching final intent, app, display, geometry, actionable controls, surrounding image and target pixels. Candidate IDs are resolved in the new frame. Ambiguity or a changed scene returns to ordinary guidance. The normal interaction checks still apply.
-5. Stop, disarming and replacement cancel pending work. Selected captures, active follow-ups, the review microphone and unarmed chat skip early analysis. No idle screenshot loop runs for this feature.
+5. Stop and replacement cancel pending work. The review microphone skips this early guidance path. No idle screenshot loop runs for this feature.
 
 Subsecond timing depends on what the Mac can verify and how much of inference overlaps speech. If the last word determines the target, a remote request may still take several seconds. The recognition tail can itself take up to 800 ms. A preview never counts.
 
@@ -88,7 +90,7 @@ In the previous signed public-form run the model took 5.65, 3.52 and 3.76 second
 
 ### What changed
 
-1. Arming guidance in the Mac UI starts preparing the managed account and model catalog. This step sends no screenshot. The session is bounded and may expire. The selected model stays in use. Guidance chooses the least reasoning effort it advertises among none, minimal and low.
+1. OpenCompanion can prepare the managed account and model catalog as it recognizes a guidance request. This step sends no screenshot. The session is bounded and may expire. The selected model stays in use. Guidance chooses the least reasoning effort it advertises among none, minimal and low.
 2. After a click or Continue, allow 90 ms for the interface to update, down from 300 ms. Later scene changes still invalidate stale evidence. A fresh scoped image goes to the model.
 3. The previous answer may suggest one more already visible control. While the next request runs, compare both frames off the main thread. Require matching scope, a change at the preceding control, stable destination pixels, surrounding scene similarity and matching native identity when available. This comparison reuses the current capture. A plausible match gets a dotted **Checking…** outline. It cannot authorize a click, advance the task, speak or claim success.
 4. Without a match, the cursor can start approaching when the first complete coordinates or candidate ID arrive in the compact response. Partial text cannot become an instruction. The complete target must still pass the normal ownership, geometry, freshness and visibility checks.

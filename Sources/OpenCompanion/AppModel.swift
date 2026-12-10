@@ -101,6 +101,7 @@ struct ResponseInputPlan: Sendable {
   @Published var voiceNotice: String?
   @Published private(set) var automaticTaskStatus: String?
   private let automaticRouting: Bool
+  private let practice: DynamicPractice?
   private let spokenActions: VoiceActionSession
   private let taskCapture = DynamicWindowCapture()
   private var taskRunner: DynamicTaskRunner?
@@ -399,7 +400,7 @@ struct ResponseInputPlan: Sendable {
   var isScenePresentationVisible: ((String) -> Bool)?
   private var trace: [[String: String]] = []
   init(
-    acceptanceMode: Bool = false, store: LocalStore? = nil,
+    acceptanceMode: Bool = false, store: LocalStore? = nil, practice: DynamicPractice? = nil,
     voice suppliedVoice: VoiceService? = nil,
     observeGuidanceSceneChanges: Bool? = nil,
     guidanceForegroundPID: @escaping @MainActor () -> pid_t? = {
@@ -419,7 +420,8 @@ struct ResponseInputPlan: Sendable {
       GuidanceSelectedWindowCheck.permits(evidence: $0, targetRect: $1)
     }
   ) {
-    automaticRouting = !acceptanceMode
+    self.practice = acceptanceMode ? practice : nil
+    automaticRouting = !acceptanceMode || practice != nil
     spokenActions = VoiceActionSession()
     nextStepDefaults = acceptanceMode ? nil : .standard
     checkingPanel = GuidanceCheckingPanel(present: presentGuidancePanel)
@@ -3855,10 +3857,20 @@ struct ResponseInputPlan: Sendable {
     voiceTranscript = text
     if mode == .pushToTalk, pushToTalkActive, automaticRouting {
       let route = automaticRoute(text)
-      spokenActions.partial(route == .local || route == .interpret ? text : "")
+      if practice == nil { spokenActions.partial(route == .local || route == .interpret ? text : "") }
       if earlyVoiceConsent(), route == .interpret, screenGuidanceEnabled() {
-        prepareAutomatic().consider(text)
-      } else { preparation?.consider(nil) }
+        let prepared = prepareAutomatic()
+        if canInspectWorkspace(text), let pid = taskOrigin, guidanceForegroundPID() == pid {
+          prepared.consider(nil)
+          automaticRunner(prepared).prepare(goal: text, pid: pid) { await prepared.ready() }
+        } else {
+          taskRunner?.discardPreview()
+          prepared.consider(text)
+        }
+      } else {
+        taskRunner?.discardPreview()
+        preparation?.consider(nil)
+      }
       guard route == .guide else {
         if earlyFrame != nil { discardEarlyVoice() }
         return
@@ -4580,6 +4592,7 @@ extension AppModel {
 
 extension AppModel {
   func revokeEarlyVoice() {
+    taskRunner?.discardPreview()
     preparation?.consider(nil)
     discardEarlyVoice()
     activeEarly?.cancel()
@@ -4792,9 +4805,28 @@ extension AppModel {
       ? DynamicPlanner(codex: CodexProvider(), executable: codexPath, model: codexModel,
           guidanceModel: guidanceModelPreference, sessionID: UUID())
       : DynamicPlanner(provider: provider, configuration: configuration, key: apiKey)
-    let value = AutomaticPreparation(planner)
+    let value = AutomaticPreparation(practice?.planner ?? planner)
     preparation = value
     return value
+  }
+
+  private func canInspectWorkspace(_ text: String) -> Bool {
+    AutomaticRequest.referencesWorkspace(text) && screenGuidanceEnabled()
+      && explicitManualEvidence == nil && !invalidatedManualGuidanceScope
+      && selectedCaptureSelectionID == nil && selectedContext.isEmpty
+  }
+
+  private func automaticRunner(_ preparation: AutomaticPreparation) -> DynamicTaskRunner {
+    if let taskRunner { return taskRunner }
+    let owner = generation
+    let runner = practice?.runner ?? DynamicTaskRunner(planner: preparation.planner, capture: { [weak self] pid, bounds in
+      guard let self, self.generation == owner, self.screenGuidanceEnabled() else {
+        throw CancellationError()
+      }
+      return try await self.taskCapture.capture(pid: pid, bounds: bounds)
+    })
+    taskRunner = runner
+    return runner
   }
 
   private func performAutomatic(
@@ -4815,6 +4847,11 @@ extension AppModel {
           self.finishSpokenAction("I can explain this, but I won’t delete items, run commands or change security permissions.")
           return
         }
+        if let practice = self.practice {
+          guard route == .interpret, origin == practice.pid, self.canInspectWorkspace(text) else {
+            throw VoiceDesktopFailure("The practice request left its permitted route.")
+          }
+        }
         let local = route == .local
         if local, final, try await self.spokenActions.canResolve(text) {
           try Task.checkCancellation()
@@ -4829,7 +4866,15 @@ extension AppModel {
           return
         }
         let preparation = self.prepareAutomatic()
-        let first = try await preparation.initial(text, permitPreview: self.earlyVoiceConsent())
+        let first: DynamicDecision
+        if self.canInspectWorkspace(text) {
+          if !self.earlyVoiceConsent() { self.taskRunner?.discardPreview() }
+          await preparation.ready()
+          first = .inspect
+        } else {
+          self.taskRunner?.discardPreview()
+          first = try await preparation.initial(text, permitPreview: self.earlyVoiceConsent())
+        }
         try Task.checkCancellation()
         guard self.generation == owner else { return }
         let outcome: DynamicOutcome
@@ -4859,13 +4904,7 @@ extension AppModel {
           }
           try Task.checkCancellation()
           guard self.generation == owner else { return }
-          let runner = DynamicTaskRunner(planner: preparation.planner, capture: { [weak self] pid,bounds in
-            guard let self, self.generation == owner, self.screenGuidanceEnabled() else {
-              throw CancellationError()
-            }
-            return try await self.taskCapture.capture(pid: pid, bounds: bounds)
-          })
-          self.taskRunner = runner
+          let runner = self.automaticRunner(preparation)
           runner.status = { [weak self] status in
             guard let self, self.generation == owner else { return }
             self.automaticTaskStatus = status
@@ -4881,6 +4920,7 @@ extension AppModel {
         switch outcome {
         case .finished(let result): self.finishSpokenAction(result)
         case .chat, .guide:
+          guard self.practice == nil else { throw VoiceDesktopFailure("The practice task did not request execution.") }
           self.resetAutomaticTask()
           self.turn = nil
           self.busy = false

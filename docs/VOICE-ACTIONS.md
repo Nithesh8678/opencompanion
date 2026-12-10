@@ -1,35 +1,50 @@
-# Voice actions
+# Automatic requests
 
-Hover over the notch and choose **Act**. When **Act on** is visible, hold Control + Option, speak, then release. Choose Act again for ordinary questions, or choose Guide to get markings. Act and Guide are mutually exclusive. Act resets on sleep, session suspension and relaunch. The manual microphone still creates a reviewable draft.
+Hold **Control + Option**, describe your goal and release. You can also type a fresh request in Chat. The microphone button produces a draft for review. No command list, mode selection or custom shortcut is required.
 
-| Try saying | What the Mac checks |
-| --- | --- |
-| Open Music | One matching installed app |
-| Open my editor and type Hello team | An empty, accessible document editor. Substitute the actual app name. Notepad falls back to TextEdit if Notepad is absent. |
-| Open Spotify and play Yellow by Coldplay | A matching Play control, with a matching title and artist when supplied. An observed Pause control is evidence of UI state. Audio output is unverified. |
-| Open Sound Box and select the Library tab then search for Rain | The named tab becomes selected before search. Substitute an installed app with these controls. |
-| Open WhatsApp, go to I Am Solo group and send hello | A matching conversation, empty composer and Send control. Check the destination and exact draft in the app before choosing Send. |
+- **Ask** “What does this setting do?” for an explanation.
+- **Learn** “Show me how to name this project” for a walkthrough. You operate the app while the cursor points. See [guidance](GUIDANCE-WORKFLOW.md).
+- **Delegate** “Could you name this project Amber Lantern for me?” to request direct action. Keep the app in front. Hover over the notch for progress and **Stop**. Stopping cannot undo earlier actions.
 
-For a custom workflow you already have in Apple Shortcuts, say **Run shortcut Morning Focus**, substituting its name. Review the name and click **Run Shortcut**. This uses [Apple’s Shortcuts command](https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac) with one literal name. OpenCompanion does not inspect the library, supply input or interpret the output. Only approve a trusted workflow. Its internal actions can send messages or change files without another prompt. Stopping the caller cannot undo changes or guarantee that the shortcut stops. Tests use an injected runner and never run a personal shortcut.
+## How the Mac decides
 
-A command can target the app already in front. Up to two explicit tab changes can precede the final action. Use quotes for names that literally end in “group”. A visible conversation name cannot prove account identity or group membership. Cancel leaves any inserted text in place. A confirmation expires after 60 seconds. The executor checks the active window, recipient, composer, body and Send control again, consumes the approval once and reports the button press. Delivery may still fail.
+OpenCompanion recognizes common requests locally. Unfamiliar wording can go to your configured model for interpretation. Intent detection can make mistakes. Say clearly whether you want an explanation or changes.
 
-## Why this path is fast
+For a screen task, the Mac inspects the focused window. The model receives the goal, a screenshot, visible control descriptions and recent outcomes. It can propose opening an app, pressing an identified control, filling a blank field or scrolling. The Mac checks the foreground window, screen and native target before acting, then observes the result. A predicted next action can skip a model round trip when a matching control appears on the changed screen and passes local checks. The model needs current visible evidence to report completion. Verify important outcomes independently.
 
-1. [Apple Speech partial results](https://developer.apple.com/documentation/Speech/SFSpeechRecognitionRequest/shouldReportPartialResults) let the launcher overlap app startup with the rest of the utterance. The first unambiguous app name must remain stable for 230 ms. This interval excludes recognition and app startup time. Changing your mind after launch may leave that app open.
-2. [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace) opens installed bundles. A short-lived index covers the system, machine and user Applications folders. An utterance joins any launch already in progress. It cannot supply a shell command, executable path or URL.
-3. Release cancels pending speculative starts. The final transcript selects a bounded sequence. The runner checks foreground identity and resolves current controls by role, label and hierarchy using [macOS Accessibility](https://developer.apple.com/documentation/applicationservices/1462091-axuielementperformaction). It polls for evidence after transitions and avoids replaying uncertain writes. Stop cancels outstanding work. Completed side effects remain.
-4. The direct command path follows [latency optimization guidance](https://developers.openai.com/api/docs/guides/latency-optimization) by removing model requests from common operations. It sends no screenshots, control tree or command to a chat provider. System speech recognition can still use Apple services according to the existing speech settings. A search, draft or playback action can communicate through its destination app.
+The loop has step and time limits. It can stop when an app hides controls, focus changes, evidence conflicts or a step needs your input. Custom canvases and controls missing from Accessibility can be visible in a screenshot yet unavailable for automation. Clear a manually selected capture before asking for a new desktop task.
 
-[App Intents](https://developer.apple.com/documentation/AppIntents) depend on actions exposed by each app. Dedicated services such as [Spotify playback](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) introduce separate authorization and device requirements. The current implementation uses local controls across apps. It has no universal action planner. Unrecognized phrasing, custom interfaces, ambiguous rows, occupied fields, missing permissions and slow app startup can stop a command. Try shorter instructions or switch to Guide. There is no fixed end-to-end latency guarantee.
+## Access and review
+
+Review **Settings → Privacy & memory** for macOS grants. The global listener needs Input Monitoring or equivalent access. Voice needs Microphone and Speech Recognition. Screen tasks need Screen Recording and Accessibility. **Settings → Cursor** controls automatic screen context and optional early analysis. Screenshots can contain private content. See [privacy](PRIVACY.md).
+
+Some verified navigation and edits proceed automatically. Other steps pause for review. The screen executor restricts destructive actions, credentials, shell execution and security changes. It cannot grant itself system permissions.
+
+The dedicated messaging path checks a matching conversation and blank composer, prepares a draft and asks you to review the destination and exact text. A visible name cannot prove identity or group membership. Cancel leaves the draft. Before pressing Send, the Mac rechecks the window, recipient, composer, text and button. Approval expires after 60 seconds and is single use. Verify delivery in the destination app. Playback similarly depends on accessible search and playback controls. A Pause button cannot prove audible output.
+
+If you explicitly name an existing [Mac Shortcut](https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac), OpenCompanion asks for approval before invoking it. Only approve a trusted workflow. Its internal actions can send messages or change files without further review. Stopping the caller may leave it running.
+
+## Latency
+
+[Partial speech results](https://developer.apple.com/documentation/Speech/SFSpeechRecognitionRequest/shouldReportPartialResults) let an unambiguous app name start a launch after 230 ms of stability. Correcting the transcript can leave that app open. Supported direct operations use native controls and can avoid inference. Optional early analysis can prepare a model decision while you speak. Reuse requires matching final words and fresh checks. Recognition, model calls, application startup and repeated verification can each add delay. Subsecond completion is not guaranteed.
 
 ## Reproduce the checks
 
-Run `swift test --filter 'Voice(Action|AppLauncher|Desktop|Input|Shortcut)'`. With the signed build and its existing Accessibility grant, run `open -n -W --stdout "$PWD/voice-check.log" --stderr "$PWD/voice-check-errors.log" /Applications/OpenCompanion.app --args --owned-voice-actions-acceptance` and check both logs. The acceptance command injects partial and final speech callbacks and substitutes a one-entry app catalog and a disposable child process for normal app launch. It measures the production stability timer, foreground checks, final command dispatch and native control operations. The final transcript arrives immediately at simulated release, so add actual recognition time when interpreting the results. Play changes a title and Send appends to an in-memory list. These checks do not measure physical speech, streaming audio or real delivery.
+Run `swift test --filter 'Voice(Action|AppLauncher|Desktop|Input|Shortcut)|Dynamic|AutomaticRequest'`. To test the signed build with a signed-in Codex CLI and existing Accessibility and Screen Recording grants, keep the disposable practice window in front during the following run.
 
-## Installed practice measurements
+```sh
+open -n -W --env "OPENCOMPANION_FIXTURE_CODEX_PATH=$(command -v codex)" \
+  --stdout "$PWD/dynamic-check.log" --stderr "$PWD/dynamic-errors.log" \
+  /Applications/OpenCompanion.app --args --owned-dynamic-task-acceptance
+```
 
-On 10 December 2026, three runs of signed revision `35dfe2f` on one Mac all passed. These intervals measure separate operations. They exclude real microphone recognition, ordinary Launch Services discovery, network playback, account lookup, human review and delivery.
+Inspect both logs for `OWNED_DYNAMIC_TASK_PASSED` or a failure reason. This sends synthetic window screenshots to the configured model. The check requires two targets, three distinct screens, an independently verified field value and model confirmation. It supplies the request as text and reports preparation separately. It exercises one bounded workflow.
+
+For the older local action check, use `--owned-voice-actions-acceptance` instead. It injects recognition callbacks and a disposable app launch. Play changes a title and Send writes only to memory.
+
+## Earlier local action timings
+
+These numbers cover the earlier local path only. On 10 December 2026, three runs of signed revision `35dfe2f` on one Mac all passed. These intervals measure separate operations. They exclude real microphone recognition, ordinary Launch Services discovery, network playback, account lookup, human review and delivery.
 
 | Interval | Observed range |
 | --- | ---: |

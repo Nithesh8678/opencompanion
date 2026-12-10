@@ -1,6 +1,6 @@
 # OpenCompanion
 
-An independent, open-source **notch companion for macOS**. Idle blends into the physical notch. Hover reveals a compact peek; open the conversation when you need it. Hold **Control + Option** to talk, then release to send and hear the answer.
+An independent, open-source **notch companion for macOS**. Idle blends into the physical notch. Hover reveals a compact peek; open the conversation when you need it. Hold **Control + Option** to speak, then release. Ask for an answer, a walkthrough or help doing a task.
 
 **Active engineering alpha. The complete research specification is not yet fully implemented or acceptance-tested.** See [feature status](docs/FEATURE-STATUS.md) for the exact boundary.
 
@@ -10,7 +10,15 @@ An independent, open-source **notch companion for macOS**. Idle blends into the 
 
 ## Try it
 
-For hands-free app control, choose **Act** in notch Home and hold **Control + Option**. An app can open while you speak. Messages pause for review. See [supported voice actions and limits](docs/VOICE-ACTIONS.md).
+Describe the result you want. OpenCompanion chooses how to help from your request. You can speak or type in Chat.
+
+| Example | Expected behavior |
+| --- | --- |
+| “What is a database table?” | Explain the concept. |
+| “How do I make a table here?” | Point to controls and guide you as you click and type. |
+| “Could you name this project Amber Lantern for me?” | Inspect the active window, try the available actions and check the result. |
+
+No mode switch or custom shortcut is required. An explicitly named app can start opening as you speak. Review prompts protect some actions, including sending a message. See [automatic tasks, permissions and limits](docs/VOICE-ACTIONS.md).
 
 Apple Silicon; macOS14.2+; Xcode with Swift6. Current local verification uses macOS26.6.2. Older OS releases and Intel have not been exercised.
 
@@ -22,15 +30,13 @@ scripts/install.sh
 
 Open **OpenCompanion** from `/Applications/OpenCompanion.app`. Every update replaces that same app. Quit OpenCompanion before installing; the installer preserves your library and settings, verifies the new bundle, and moves verified older copies to Trash. Build copies stay in temporary, unindexed staging and are removed after installation. `dist/OpenCompanion-latest.zip` is the latest distributable archive.
 
-Hover over the camera notch for a quick peek; move away to tuck it without losing your draft. Click **Open chat** or press **⌘⇧Space** for the full conversation. Hold **Control + Option**, wait for Listening, speak, and release either key to submit. The reply is spoken for that turn. **Escape** stops output. A notchless display gets a compact capsule below its menu bar.
+Hover over the notch to see progress and **Stop**. Move away to tuck the panel. Click **Open chat** or press **⌘⇧Space** for the conversation. For voice, hold **Control + Option**, wait for Listening, speak and release either key. **Escape** stops pending work. Completed changes remain. A notchless display gets a compact capsule.
 
-Global voice observation needs macOS Input Monitoring or Accessibility access. Voice input also needs Microphone and Speech Recognition permission. Settings reports the installed monitor status and provides repair controls. Ordinary voice conversation does not capture the desktop. Requested screen guidance uses a fresh frame; other selected context follows its explicit scope.
+In **Settings → Privacy & memory**, review the macOS permissions. Voice uses Microphone, Speech Recognition and a global key listener. Screen work uses Screen Recording. Clicking and typing in another app require Accessibility. macOS controls each grant and may require a relaunch.
 
-For a walkthrough, hover over the notch and click **Guide off** so it reads **Guide on**. Arm it again after each launch. Hold **Control + Option**, ask for a task or a tour and release. The cursor traces the relevant control and explains it. Try “Walk me through the controls on this page” or “Guide me through creating a table and check that it was saved.” You click and type in the app. The cursor draws coral dashes around the current control. Leave the screen visible and the guide checks what changed, then points to the next step automatically. Active guidance needs no separate Continue click. While you work, the Mac watches for changes and prepares likely next steps. It can verify supported page transitions, fields and checkboxes in under a second. Unfamiliar screens and final results can still need model time. **Settings → Cursor** shows the last measured time from shortcut release to a visible mark. [How tracking and completion work](docs/GUIDANCE-WORKFLOW.md) · [Measured timings](docs/GUIDANCE-LATENCY.md).
+**Settings → Cursor** controls automatic screen context. Your provider may receive screenshots and control labels as a task progresses. With optional **Analyze while I speak**, partial speech and screen information may be sent before release. See [privacy](docs/PRIVACY.md).
 
-For faster first marks, enable **Settings → Cursor → Analyze while I speak**. With screen guidance armed, the Mac can inspect the display under the pointer and send a screenshot and partial speech to the signed-in model during the hold. Release still triggers a fresh check. Leave this off if you need to finish speaking before sharing. See [privacy](docs/PRIVACY.md).
-
-If the shortcut is unavailable, choose **Set up voice** in the peek, then **Allow global voice shortcut…** in Settings. Enable the installed OpenCompanion in macOS Input Monitoring and quit/reopen it. Allow the first Microphone/Speech prompts, release the keys to interact with the prompt, then start a fresh hold.
+During a walkthrough, the cursor traces the next control and checks your progress. Settings → Cursor shows the latest time from release to a visible mark. Model decisions and external apps can take several seconds. [How guidance works](docs/GUIDANCE-WORKFLOW.md) · [Measured timings](docs/GUIDANCE-LATENCY.md).
 
 Visual lessons start with a diagram or a rotatable 3D model. The assistant can add up to two small canvases for key ideas, equations or worked examples. The cursor points to parts, writes labels and notes progressively, then returns to the illustration. Replay follows the saved teaching order. Reduce Motion shows the text immediately.
 

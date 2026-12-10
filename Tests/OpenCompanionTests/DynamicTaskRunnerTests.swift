@@ -140,6 +140,34 @@ private final class PracticeTask {
 
 @MainActor
 struct DynamicTaskRunnerTests {
+  @Test func heldObservationCannotActBeforeMatchingRelease() async throws {
+    let task = PracticeTask(
+      [.press(1), .done("Details are visible")],
+      steps: [[PracticeTask.button], [PracticeTask.field]])
+    task.runner.prepare(goal: task.goal, pid: practicePID, ready: {})
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await task.planner.inputs.isEmpty, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await task.desktop.effects.isEmpty)
+    _ = try await task.run()
+    #expect(task.runner.verifiedCompletion)
+    #expect(await task.desktop.effects == [.press(1)])
+    #expect(await task.planner.inputs.count == 2)
+  }
+
+  @Test func changedFinalWordsDiscardPreparedAction() async throws {
+    let task = PracticeTask([.press(1), .blocked("Changed request")])
+    task.runner.prepare(goal: "An earlier request", pid: practicePID, ready: {})
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await task.planner.inputs.isEmpty, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    _ = try await task.run()
+    #expect(await task.desktop.effects.isEmpty)
+    #expect(!task.runner.verifiedCompletion)
+  }
+
   @Test func verifiedNewFieldSkipsOneRoundTripButStillChecksCompletion() async throws {
     let task = PracticeTask(
       [.pressThen(1, label: "Project name", text: "Amber Lantern"), .done("Name is visible")],

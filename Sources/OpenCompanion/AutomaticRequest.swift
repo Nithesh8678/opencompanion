@@ -5,6 +5,18 @@ import Foundation
 enum AutomaticRequest: Equatable {
   case ordinary, guide, local, interpret, restricted
 
+  /// An explicit reference to the visible workspace lets one multimodal turn
+  /// decide intent and the first target together. It never grants action authority.
+  static func referencesWorkspace(_ text: String) -> Bool {
+    text.range(
+      of: #"\b(this|current|here|on screen|in front of me)\b"#,
+      options: [.regularExpression, .caseInsensitive]) != nil
+      && text.range(
+        of:
+          #"\b(screen|window|page|app|form|project|dashboard|document|tab|button|field|table|file|folder|menu|workspace|settings|dialog|panel|spreadsheet|browser|editor|website)\b"#,
+        options: [.regularExpression, .caseInsensitive]) != nil
+  }
+
   static func route(_ text: String, policy: ResponsePolicy) -> Self {
     let words = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     func matches(_ pattern: String) -> Bool {
@@ -62,6 +74,7 @@ final class AutomaticPreparation {
     self.planner = planner
     warm = Task { try? await planner.prepare() }
   }
+  func ready() async { await warm.value }
   func consider(_ text: String?) {
     if preview?.0 == text { return }
     preview?.1.cancel()

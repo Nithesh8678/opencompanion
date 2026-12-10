@@ -1947,7 +1947,11 @@ struct SceneCanvas: NSViewRepresentable {
     return leader.path
   }
 
-  var hasPendingSpatialLabels: Bool { labelReveal.hasRevealableText }
+  // Mounted teaching surfaces use the serial pen instead of SpatialLabelReveal.
+  // Both clocks must settle before inspecting final label pixels or orbiting.
+  var hasPendingSpatialLabels: Bool {
+    labelReveal.hasRevealableText || (spatialStage != nil && lessonWriter?.isWriting == true)
+  }
   var needsDisplayClock: Bool {
     nativePlaying || labelReveal.hasRevealableText || attachmentResolver.hasPendingWork
       || focusAwaitingVisibleFade || focusReconciliationPending || visibilityReconciliationPending

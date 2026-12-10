@@ -112,6 +112,19 @@ struct SpatialLabelRevealTests {
 }
 
 @Suite @MainActor struct SpatialLabelNativeTests {
+  @Test func teachingPenOwnsLabelCompletionUntilTheFinalGlyph() throws {
+    let view = RetainedCanvasView(
+      frame: CGRect(x: 0, y: 0, width: 620, height: 420), motionPolicy: .fullMotion)
+    view.presentation = .passiveOverlay
+    view.enableLessonWriting(paused: { false }, point: { _ in })
+    defer { view.stopDisplayLink() }
+    view.render(try fixture().validated(), time: 0, selectedID: nil, presentationGeneration: 1)
+    #expect(view.hasPendingSpatialLabels)
+    view.lessonWriter?.finishWriting()
+    #expect(!view.hasPendingSpatialLabels)
+    #expect(view.projectedLabelText(id: "label") == "Copper winding assembly")
+  }
+
   @Test(arguments: [false, true])
   func explicitMotionPolicyControlsRevealAndReplacementWithoutGlobalPreferences(
     _ reduceMotion: Bool

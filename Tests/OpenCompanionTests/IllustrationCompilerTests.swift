@@ -199,3 +199,38 @@ struct IllustrationCompilerTests {
     }
   }
 }
+
+extension IllustrationCompilerTests {
+  @Test func shortOrganicContoursKeepTheirBoundsAndMirroredAttachment() throws {
+    let unit = try compile(
+      """
+      {"id":"leaf","shape":"outline","curve":true,"color":"#36BE92","size":[0.1],
+       "points":[[1,0],[2,2],[3,0],[2,-1]],"mirrorX":0,"label":"Leaf"}
+      """)
+    let doc = try ProviderSceneBoundary.applying(unit, to: SceneDocument(), baseRevision: 0)
+    for id in ["leaf", "leaf-mirror"] {
+      let geometry = try #require(doc.nodes.first { $0.id == id }?.spatial3D?.geometry)
+      guard case .extrusion(let points, _, _) = geometry else {
+        Issue.record("Expected a retained contour")
+        return
+      }
+      #expect(points.count == 32)
+      #expect(points.map(\.x).min() == (id == "leaf" ? 1 : -3))
+      #expect(points.map(\.x).max() == (id == "leaf" ? 3 : -1))
+      #expect(points.map(\.y).min() == -1)
+      #expect(points.map(\.y).max() == 2)
+      let budget = try geometry.validatedBudget()
+      #expect(budget.vertices < 320)
+    }
+  }
+
+  @Test func smoothingCannotHideAnInvalidControlPolygon() {
+    #expect(throws: (any Error).self) {
+      try compile(
+        """
+        {"id":"cross","shape":"outline","curve":true,"color":"#36BE92","size":[0.1],
+         "points":[[0,0],[1,1],[0,1],[1,0]]}
+        """)
+    }
+  }
+}

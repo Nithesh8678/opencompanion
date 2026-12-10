@@ -488,7 +488,7 @@ enum ExplanationNarrationAcceptance {
       let window = NSApp.windows.first(where: {
         $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.explanation.visual"
       }), !window.ignoresMouseEvents, !window.canBecomeKey, window.sharingType == .none,
-      let canvas = window.contentView as? RetainedCanvasView,
+      let canvas = window.lessonContent as? RetainedCanvasView,
       canvas.renderedDocumentID == documentID, canvas.overlayTrayEnabled,
       canvas.overlaySurfaceInteractive
     else {

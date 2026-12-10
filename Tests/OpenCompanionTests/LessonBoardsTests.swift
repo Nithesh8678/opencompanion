@@ -157,7 +157,7 @@ import Testing
             && $0.isVisible && boards.frames.contains($0.frame)
         })
       return try #require(
-        panel.contentView?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
+        panel.lessonContent?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
     }
     let firstHeader = try chrome(1)
     let secondHeader = try chrome(2)

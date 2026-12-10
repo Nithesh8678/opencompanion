@@ -329,6 +329,7 @@ import SwiftUI
       cursor = CursorCompanionCoordinator(
         model: model, observePointer: !acceptanceMode,
         preferences: acceptanceMode ? CursorCompanionPreferences() : nil,
+        workspace: acceptanceMode ? nil : lessons,
         exclusionFrames: { [weak self] in
           guard let geometry = self?.shell?.geometry else { return [] }
           return [geometry.frame]

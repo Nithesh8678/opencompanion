@@ -60,6 +60,10 @@ struct CursorCompanionSnapshot: Codable {
   private let panel: CursorCompanionPanel
   private let view = CursorCompanionView(frame: CGRect(x: 0, y: 0, width: 80, height: 60))
   private weak var model: AppModel?
+  // With a workspace the notch owns the idle cursor. Standalone previews
+  // have no Clear control and use the short reading hold instead.
+  private weak var workspace: LessonWorkspace?
+  private var keepsReply: Bool { workspace != nil && stage == .response }
   private let exclusionFrames: () -> [CGRect]
   let observesPointer: Bool
   private let guidanceForegroundPID: () -> pid_t?
@@ -206,6 +210,7 @@ struct CursorCompanionSnapshot: Codable {
   init(
     model: AppModel, observePointer: Bool = true,
     preferences: CursorCompanionPreferences? = nil,
+    workspace: LessonWorkspace? = nil,
     fixture: (display: CGRect, foregroundPID: pid_t)? = nil,
     exclusionFrames: @escaping () -> [CGRect] = { [] },
     guidanceForegroundPID: @escaping () -> pid_t? = {
@@ -213,6 +218,7 @@ struct CursorCompanionSnapshot: Codable {
     }
   ) {
     precondition(fixture == nil || !observePointer)
+    self.workspace = workspace
     self.model = model
     fixtureDisplay = fixture?.display
     self.preferences = preferences ?? CursorCompanionPreferences.load()
@@ -242,6 +248,12 @@ struct CursorCompanionSnapshot: Codable {
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.isReleasedWhenClosed = false
     panel.contentView = view
+    workspace?.onClearReply = { [weak self] in self?.returnToDock() }
+    workspace?.onDockGeometryChanged = { [weak self] in
+      // A stationary mouse can be inside a resizing dashboard after the
+      // display link has gone to sleep. Re-evaluate placement on that frame.
+      self?.wake()
+    }
     model.onGuidancePreview = { [weak self] generation, bounds in
       self?.previewGuidance(generation: generation, bounds: bounds)
     }
@@ -258,6 +270,7 @@ struct CursorCompanionSnapshot: Codable {
       MainActor.assumeIsolated {
         guard let self else { return }
         self.preferences = .load()
+        self.workspace?.setCursorReplyVisible(self.keepsReply && self.preferences.enabled)
         if !self.preferences.enabled || !self.preferences.showReplies {
           self.endSceneNodeVisit(
             reason: self.preferences.enabled ? .repliesDisabled : .preferencesDisabled)
@@ -359,11 +372,36 @@ struct CursorCompanionSnapshot: Codable {
     self.generation = generation
     self.stage = stage
     self.phase = phase
+    workspace?.setCursorReplyVisible(keepsReply && preferences.enabled)
+    if workspace != nil, !mounted {
+      let target = followTarget
+      let dock = exclusionFrames().first
+      let origin = reduceMotion ? target : dock.map { CGPoint(x: $0.midX, y: $0.minY) } ?? target
+      x = NotchSpring(origin.x, frequency: 21)
+      y = NotchSpring(origin.y, frequency: 21)
+      x.target = target.x
+      y.target = target.y
+      initialized = true
+    }
     beganAt = ProcessInfo.processInfo.systemUptime
     // Reset layers synchronously: a new hold never inherits response dots/text.
     view.reset()
     renderNow()
     wake()
+  }
+
+  private func returnToDock() {
+    guard stage == .response, let owner = generation else { return }
+    // Reject delayed starts as well as queued preview/narration updates.
+    // The next real input has its own generation.
+    watermark = max(watermark, owner &+ 1)
+    clearPresentation(reason: .presentationCleared)
+    hidePanel()
+    guard let model, owner == model.taskGeneration, model.automaticTaskStatus == nil,
+      model.busy || model.presentingExplanation || model.voice.hasPendingSpeech
+        || model.presentingGuidance || model.guidanceRuntime.isActive
+    else { return }
+    model.stop()
   }
 
   func cancel(generation: UInt64) {
@@ -858,6 +896,9 @@ struct CursorCompanionSnapshot: Codable {
   func pointerMoved(to point: CGPoint) {
     guard point.x.isFinite, point.y.isFinite else { return }
     pointer = point
+    // Remember the latest mouse location for the next question without
+    // submitting hidden window updates on every idle mouse event.
+    if workspace != nil, stage == nil { return }
     handoff = nil
     resumeAfterBeat = 0
     let target = followTarget
@@ -868,8 +909,11 @@ struct CursorCompanionSnapshot: Codable {
     }
     x.target = target.x
     y.target = target.y
-    // Hide immediately when the user enters the notch, including while settled.
-    if sceneVisit == nil, pen?.tip == nil, exclusionFrames().contains(where: { $0.contains(pointer) }) {
+    // During an answer the pointer can stay in the dashboard while the pen
+    // writes elsewhere. Never tear down that flight on notch entry.
+    if !keepsReply, sceneVisit == nil, pen?.tip == nil,
+      exclusionFrames().contains(where: { $0.contains(pointer) })
+    {
       hidePanel()
     }
     // NSView's display link does not tick an offscreen window. Mount the first
@@ -878,7 +922,18 @@ struct CursorCompanionSnapshot: Codable {
     wake()
   }
 
-  private var followTarget: CGPoint { CGPoint(x: pointer.x + 17, y: pointer.y - 22) }
+  private var followTarget: CGPoint {
+    if keepsReply, let dock = exclusionFrames().first(where: { $0.contains(pointer) }) {
+      // Keep typing and narration alive when the mouse stays in the notch.
+      // A tall dashboard needs a side landing so the bubble has headroom.
+      if dock.height > 120 {
+        return CGPoint(x: dock.maxX + 42, y: dock.midY)
+      }
+      let clearBottom = workspace?.clearFrame?.minY ?? dock.minY
+      return CGPoint(x: dock.midX, y: min(dock.minY, clearBottom) - 48)
+    }
+    return CGPoint(x: pointer.x + 17, y: pointer.y - 22)
+  }
   private var reduceMotion: Bool {
     syntheticReduceMotion ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
   }
@@ -931,6 +986,9 @@ struct CursorCompanionSnapshot: Codable {
       !reveal.hasPending, guidance == nil, sceneVisit == nil, pen == nil, dismissal == nil
     else { return }
     phase = .idle
+    // The display link still sleeps once motion and word reveal settle.
+    // Keep the final painted caption until Clear or a replacement turn.
+    if keepsReply { return }
     if reveal.visibleText.isEmpty {
       clearPresentation(reason: .responseCompleted)
     } else {
@@ -965,6 +1023,7 @@ struct CursorCompanionSnapshot: Codable {
     }
     generation = nil
     stage = nil
+    workspace?.setCursorReplyVisible(false)
     isGuidance = false
     guidanceVisibilitySuspended = false
     showingGuidanceExplanation = false
@@ -1101,9 +1160,13 @@ struct CursorCompanionSnapshot: Codable {
       hidePanel()
       return
     }
+    if workspace != nil, stage == nil {
+      hidePanel()
+      return
+    }
     if generation != model?.taskGeneration || !preferences.showReplies { pen = nil }
     let visibilityPoint = pen?.tip ?? sceneVisit?.target ?? pointer
-    guard !exclusionFrames().contains(where: { $0.contains(visibilityPoint) }) else {
+    guard keepsReply || !exclusionFrames().contains(where: { $0.contains(visibilityPoint) }) else {
       // A hidden view has no display-link callbacks to finish local pacing.
       // Local fallback releases its gate; real speech retains its owned caption
       // until its native callback, even if the pointer is parked in the notch.
@@ -1212,9 +1275,14 @@ struct CursorCompanionSnapshot: Codable {
         placement, bounds: guidance.motion.target, display: display, visible: visibleFrame,
         boards: [guidance.motion.target, guidance.labelFrame].filter { !$0.isEmpty })
     } else if !visibleText.isEmpty, !isGuidance {
+      var obstacles = lessonBoardFrames()
+      if keepsReply, pen == nil {
+        obstacles += exclusionFrames()
+        if let clear = workspace?.clearFrame { obstacles.append(clear) }
+      }
       placement = SceneCursorVisit.avoidingScene(
         placement, bounds: sceneBounds ?? .zero, display: display, visible: visibleFrame,
-        boards: lessonBoardFrames(), writing: pen != nil)
+        boards: obstacles, writing: pen != nil)
     }
     if lastRequestedWindowFrame != placement.frame || lastPlacement?.frame != panel.frame {
       panel.setFrame(placement.frame, display: false)

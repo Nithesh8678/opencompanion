@@ -453,7 +453,7 @@ import Testing
       generation: old.generation, beatID: old.beatID,
       document: fixture.presentation.document, focusID: "body")
     let currentCanvas = try #require(
-      NSApp.windows.lazy.compactMap { $0.contentView as? RetainedCanvasView }.first {
+      NSApp.windows.lazy.compactMap { $0.lessonContent as? RetainedCanvasView }.first {
         $0.window?.isVisible == true && $0.renderedDocumentID == replacement.documentID
       })
     currentCanvas.spatialNode(id: "body")?.removeAllAnimations()
@@ -642,7 +642,7 @@ import Testing
       self.presentation = presentation
       overlay.show(document: presentation.document, on: screen)
       let canvas = try #require(
-        NSApp.windows.lazy.compactMap { $0.contentView as? RetainedCanvasView }.first {
+        NSApp.windows.lazy.compactMap { $0.lessonContent as? RetainedCanvasView }.first {
           $0.window?.isVisible == true && $0.renderedDocumentID == presentation.document.id
         })
       self.canvas = canvas

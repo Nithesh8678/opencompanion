@@ -13,6 +13,15 @@ import CompanionCore
   private weak var preferredScreen: NSScreen?
   private var notchFrame: CGRect?
   private var clearing = false
+  private var hasCursorReply = false
+  var onClearReply: (() -> Void)?
+  var onDockGeometryChanged: (() -> Void)?
+
+  func setCursorReplyVisible(_ visible: Bool) {
+    guard visible != hasCursorReply else { return }
+    hasCursorReply = visible
+    updateClear()
+  }
 
   var current: ExplanationOverlay? { lessons.last }
   var frames: [CGRect] { lessons.flatMap(\.lessonFrames) + pictures.compactMap(\.frame) }
@@ -99,13 +108,18 @@ import CompanionCore
   }
 
   func positionClear(below occupied: CGRect?) {
+    let changed = notchFrame != occupied
+    let previous = clearFrame
     notchFrame = occupied
-    if clearPanel != nil { updateClear() }
+    if clearPanel != nil {
+      updateClear()
+      if changed || previous != clearFrame { onDockGeometryChanged?() }
+    }
   }
 
   private func updateClear() {
     guard !clearing else { return }
-    guard lessons.contains(where: \.hasPanels) || !pictures.isEmpty else {
+    guard hasCursorReply || lessons.contains(where: \.hasPanels) || !pictures.isEmpty else {
       clearPanel?.close()
       clearPanel = nil
       return
@@ -136,6 +150,8 @@ import CompanionCore
     guard !clearing else { return }
     clearing = true
     defer { clearing = false }
+    hasCursorReply = false
+    onClearReply?()
     current?.stopOwnedLesson()
     for lesson in lessons { lesson.shutdown() }
     lessons.removeAll()

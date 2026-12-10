@@ -62,7 +62,9 @@ import simd
     guard !visual.ignoresMouseEvents, canvas.overlaySurfaceInteractive, !clear.ignoresMouseEvents,
       !visual.canBecomeKey, !clear.canBecomeKey, visual.sharingType == .none,
       clear.sharingType == .none, !visual.isOpaque,
-      canvas.overlayTrayEnabled, canvas.layer?.backgroundColor?.alpha == 1,
+      canvas.overlayTrayEnabled, let glass = visual.contentView as? LessonGlass,
+      glass.matchesDisplaySettings,
+      abs((canvas.layer?.backgroundColor?.alpha ?? 0) - LessonGlass.tint.alphaComponent) < 0.001,
       !visual.frame.intersects(clear.frame),
       canvas.spatialStage?.allowsCameraControl == false,
       NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground
@@ -157,7 +159,7 @@ import simd
     let composite = try canvas.explanationSnapshot()
     try write(composite, to: output.appendingPathComponent("explanation.png"))
     let finalCoverage = coverage(composite)
-    let backdropVisible = opaqueTrayBackdrop(composite, canvasSize: canvas.bounds.size)
+    let backdropVisible = matchesTrayTint(composite, canvasSize: canvas.bounds.size)
     let geometryPixels = matchingGeometryPixels(
       meshSnapshot, composite: baseline, stageFrame: stage.frame, canvasSize: canvas.bounds.size)
     let labelFrame = canvas.canvasFrame(forDocumentRect: initial)
@@ -220,7 +222,7 @@ import simd
         "Actual retained-font CoreText capacity and own-composite interior difference pixels; not OCR or physical scanout.",
       "predicates": [
         "finalVisibleOver500": finalCoverage.visible > 500,
-        "opaqueTrayBackdropVisible": backdropVisible,
+        "trayTintVisible": backdropVisible,
         "geometrySamplesAtLeast20": geometryPixels.samples >= 20,
         "geometryMatchFractionAtLeast0_65": geometryMatchFraction.map { $0 >= 0.65 } ?? false,
         "labelPixelsAtLeast12": labelPixels >= 12,
@@ -327,6 +329,8 @@ import simd
     }
     let result: [String: Any] = [
       "result": "passed", "nativeOwnWindowAndViewOnly": true,
+      "trayTintAlpha": LessonGlass.tint.alphaComponent,
+      "desktopMaterialRequested": LessonGlass.tint.alphaComponent < 1,
       "loadedSceneJSON": documentURL != nil,
       "typedMeshCount": document.nodes.filter {
         $0.spatial3D?.geometry != nil
@@ -339,7 +343,7 @@ import simd
       "labelGlyphIdentityOrPhysicalScanoutVerified": false,
       "overlappingLabelPairs": 0,
       "emptyFirstGroupRemainedHidden": true, "visualWindowEntirelyClickThrough": false,
-      "opaqueTrayBackdropVisible": backdropVisible,
+      "trayTintVisible": backdropVisible,
       "clearControlOutsideTray": !visual.frame.intersects(clear.frame),
       "visualWindowClickThroughScope":
         "The visible bounded tray owns local input; no global scrolling is captured.",
@@ -492,7 +496,7 @@ import simd
       canvas.projectedLabelText(id: "orbit-label") == "Orbit block",
       CGRect(x: 0, y: 0, width: document.width, height: document.height).contains(label),
       canvas.unresolvedLabelOverlapCount == 0, pixels >= 12,
-      orbitCoverage.visible > 500, opaqueTrayBackdrop(composite, canvasSize: canvas.bounds.size)
+      orbitCoverage.visible > 500, matchesTrayTint(composite, canvasSize: canvas.bounds.size)
     else {
       throw ProviderError.message("Synthetic orbit lost the native label, surface or alpha pixels.")
     }
@@ -925,7 +929,7 @@ import simd
       }),
       let clear = NSApp.windows.first(where: {
         $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.explanation.clear"
-      }), let canvas = visual.contentView as? RetainedCanvasView
+      }), let canvas = visual.lessonContent as? RetainedCanvasView
     else { throw ProviderError.message("The own explanation windows did not appear.") }
     return (visual, clear, canvas)
   }
@@ -945,11 +949,11 @@ import simd
     return first
   }
 
-  private static func opaqueTrayBackdrop(_ bitmap: NSBitmapImageRep, canvasSize: CGSize) -> Bool {
+  private static func matchesTrayTint(_ bitmap: NSBitmapImageRep, canvasSize: CGSize) -> Bool {
     guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0,
       canvasSize.width > 80, canvasSize.height > 40
     else { return false }
-    let expected = NSColor(sceneHex: "#101114").usingColorSpace(.deviceRGB)!
+    let expected = LessonGlass.tint.usingColorSpace(.deviceRGB)!
     var matches = 0
     for x in [CGFloat(30), canvasSize.width / 2, canvasSize.width - 30] {
       let px = min(bitmap.pixelsWide - 1, Int(x / canvasSize.width * CGFloat(bitmap.pixelsWide)))
@@ -957,7 +961,7 @@ import simd
         bitmap.pixelsHigh - 1,
         Int((canvasSize.height - 5) / canvasSize.height * CGFloat(bitmap.pixelsHigh)))
       guard let color = bitmap.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else { continue }
-      if color.alphaComponent >= 0.98,
+      if abs(color.alphaComponent - expected.alphaComponent) < 0.02,
         abs(color.redComponent - expected.redComponent) < 0.04,
         abs(color.greenComponent - expected.greenComponent) < 0.04,
         abs(color.blueComponent - expected.blueComponent) < 0.04

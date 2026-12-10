@@ -1,5 +1,87 @@
 import AppKit
 
+/// WindowServer composites the desktop material behind a separate ink
+/// surface. The diagram, text and controls retain their own full opacity.
+/// Own-view exports read only the ink surface and never sample the desktop.
+@MainActor final class LessonGlass: NSView {
+  let content: NSView
+  private let material = NSVisualEffectView()
+  private let drawsOwnTint: Bool
+  private(set) var surfaceTint = LessonGlass.tint
+
+  static func tint(reduced: Bool, increasedContrast: Bool) -> NSColor {
+    NSColor(sceneHex: "#101114").withAlphaComponent(
+      reduced ? 1 : (increasedContrast ? 0.85 : 0.54))
+  }
+
+  static var tint: NSColor {
+    tint(
+      reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+      increasedContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+  }
+
+  init(_ content: NSView, drawsOwnTint: Bool = false) {
+    self.content = content
+    self.drawsOwnTint = drawsOwnTint
+    super.init(frame: content.frame)
+    wantsLayer = true
+    layer?.cornerRadius = 18
+    layer?.cornerCurve = .continuous
+    layer?.masksToBounds = true
+    layer?.borderWidth = 0.5
+    layer?.borderColor = NSColor.white.withAlphaComponent(0.17).cgColor
+    material.frame = bounds
+    material.autoresizingMask = [.width, .height]
+    material.appearance = NSAppearance(named: .darkAqua)
+    material.material = .sidebar
+    material.blendingMode = .behindWindow
+    material.state = .active
+    material.setAccessibilityElement(false)
+    addSubview(material)
+    content.frame = bounds
+    content.autoresizingMask = [.width, .height]
+    content.wantsLayer = true
+    addSubview(content)
+    refresh()
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    let center = NSWorkspace.shared.notificationCenter
+    let change = NSWorkspace.accessibilityDisplayOptionsDidChangeNotification
+    center.removeObserver(self, name: change, object: nil)
+    guard window != nil else { return }
+    center.addObserver(self, selector: #selector(optionsChanged(_:)), name: change, object: nil)
+    refresh()
+  }
+
+  @objc private func optionsChanged(_ notification: Notification) { refresh() }
+
+  private func refresh() {
+    let tint = Self.tint
+    surfaceTint = tint
+    material.isHidden = tint.alphaComponent == 1
+    if drawsOwnTint {
+      content.needsDisplay = true
+    } else {
+      content.layer?.backgroundColor = tint.cgColor
+    }
+  }
+
+  var matchesDisplaySettings: Bool {
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    return material.isHidden == reduced && material.blendingMode == .behindWindow
+      && material.state == .active && material.frame == bounds && content.frame == bounds
+      && content.alphaValue == 1
+  }
+}
+
+extension NSWindow {
+  var lessonContent: NSView? { (contentView as? LessonGlass)?.content ?? contentView }
+}
+
 /// Borderless lesson panels stay nonactivating. Window operations are confined
 /// to the title strip and grip, leaving the diagram's gestures intact.
 @MainActor final class LessonWindowChrome: NSView {
@@ -23,7 +105,7 @@ import AppKit
     on panel: AnnotationPanel, title: String, minimumSize: CGSize,
     onClose: @escaping () -> Void, onGeometryChange: @escaping () -> Void
   ) -> LessonWindowChrome {
-    guard let content = panel.contentView else {
+    guard let content = panel.lessonContent else {
       preconditionFailure("Install the lesson content first")
     }
     let header = LessonWindowChrome(
@@ -233,7 +315,7 @@ import AppKit
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    NSColor(sceneHex: "#202124").setFill()
+    NSColor(sceneHex: "#303239").withAlphaComponent(0.42).setFill()
     bounds.fill()
     NSColor.white.withAlphaComponent(0.08).setFill()
     CGRect(x: 0, y: bounds.maxY - 0.5, width: bounds.width, height: 0.5).fill()
@@ -248,7 +330,7 @@ import AppKit
     label(
       title, y: hasHint ? 6 : 14, font: .systemFont(ofSize: 12.5, weight: .semibold), color: .white)
     if hasHint, let subtitle {
-      label(subtitle, y: 23, font: .systemFont(ofSize: 10.5), color: .init(white: 0.72, alpha: 1))
+      label(subtitle, y: 23, font: .systemFont(ofSize: 10.5), color: .init(white: 0.82, alpha: 1))
     }
   }
 }

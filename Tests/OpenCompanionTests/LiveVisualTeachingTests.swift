@@ -200,7 +200,7 @@ struct LiveVisualTeachingTests {
       let canvas =
         NSApp.windows.first {
           $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.explanation.visual"
-        }?.contentView as? RetainedCanvasView
+        }?.lessonContent as? RetainedCanvasView
       if let canvas, canvas.renderedDocumentID == model.scene?.id {
         let revision = canvas.renderedDocumentRevision
         if firstSeen[revision] == nil { firstSeen[revision] = report.elapsedSeconds }

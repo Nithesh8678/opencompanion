@@ -191,27 +191,60 @@ enum Spatial3DGeometryFactory {
     func point(_ index: Int, _ z: Double) -> SIMD3<Double> {
       .init(profile[index].x, profile[index].y, z)
     }
+    // Share the direction of neighbouring wall normals only across gentle
+    // bends. This removes the striped facets on smooth profiles while keeping
+    // a mechanical corner sharp. The cap and wall still have separate vertices.
+    let walls = profile.indices.map { index -> SIMD3<Double> in
+      let next = (index + 1) % profile.count
+      let dx = profile[next].x - profile[index].x
+      let dy = profile[next].y - profile[index].y
+      let length = hypot(dx, dy)
+      return SIMD3(direction * dy / length, -direction * dx / length, 0)
+    }
+    let joins = walls.indices.map { index -> SIMD3<Double>? in
+      let a = walls[(index + walls.count - 1) % walls.count]
+      let b = walls[index]
+      guard simd_dot(a, b) > 0.72 else { return nil }
+      return simd_normalize(a + b)
+    }
+    // A shallow crown in the lighting gives contoured inlays a soft highlight
+    // as the viewer orbits. Vary the normal linearly across the face to avoid
+    // seams along arbitrary triangulation diagonals. Keep positions, triangle
+    // counts, silhouettes and hit testing identical to the admitted geometry.
+    let soft = joins.compactMap { $0 }.count * 4 >= profile.count * 3
+    let xs = profile.map(\.x)
+    let ys = profile.map(\.y)
+    let low = SIMD2(xs.min() ?? 0, ys.min() ?? 0)
+    let high = SIMD2(xs.max() ?? 0, ys.max() ?? 0)
+    let centre = (low + high) * 0.5
+    let extent = high - low
+    func cap(_ index: Int, _ z: Double) -> SIMD3<Double> {
+      guard soft else { return .init(0, 0, z) }
+      let p = profile[index]
+      let direction = (SIMD2(p.x, p.y) - centre) / extent
+      return simd_normalize(.init(direction.x * 0.52, direction.y * 0.52, z))
+    }
     for index in stride(from: 0, to: triangles.count, by: 3) {
       let a = triangles[index]
       let b = triangles[index + 1]
       let c = triangles[index + 2]
       mesh.triangle(
-        [point(a, depth / 2), point(b, depth / 2), point(c, depth / 2)], normal: .init(0, 0, 1))
+        [point(a, depth / 2), point(b, depth / 2), point(c, depth / 2)],
+        normals: [cap(a, 1), cap(b, 1), cap(c, 1)])
       mesh.triangle(
-        [point(a, -depth / 2), point(c, -depth / 2), point(b, -depth / 2)], normal: .init(0, 0, -1))
+        [point(a, -depth / 2), point(c, -depth / 2), point(b, -depth / 2)],
+        normals: [cap(a, -1), cap(c, -1), cap(b, -1)])
     }
     for index in profile.indices {
       let next = (index + 1) % profile.count
-      let dx = profile[next].x - profile[index].x
-      let dy = profile[next].y - profile[index].y
-      let length = hypot(dx, dy)
-      let normal = SIMD3(direction * dy / length, -direction * dx / length, 0)
+      let a = joins[index] ?? walls[index]
+      let b = joins[next] ?? walls[index]
       mesh.quad(
         [
           point(index, -depth / 2), point(next, -depth / 2), point(next, depth / 2),
           point(index, depth / 2),
         ],
-        normals: [normal, normal, normal, normal])
+        normals: [a, b, b, a])
     }
     return try mesh.geometry()
   }
@@ -229,8 +262,8 @@ enum Spatial3DGeometryFactory {
       normals.reserveCapacity(budget.vertices)
       indices.reserveCapacity(budget.triangles * 3)
     }
-    mutating func triangle(_ points: [SIMD3<Double>], normal: SIMD3<Double>) {
-      quadOrTriangle(points, normals: Array(repeating: normal, count: 3))
+    mutating func triangle(_ points: [SIMD3<Double>], normals: [SIMD3<Double>]) {
+      quadOrTriangle(points, normals: normals)
     }
     mutating func quad(_ points: [SIMD3<Double>], normals: [SIMD3<Double>]) {
       quadOrTriangle(points, normals: normals)

@@ -94,6 +94,7 @@ struct ProviderUnit: Decodable, Sendable {
   var focusID: String? = nil
   var guidance: ProviderGuidanceAssessment? = nil
   var nextSteps: FollowUpQuestions? = nil
+  var ink: [DiagramInk]? = nil
   var parts: [IllustrationPart]? = nil
   var illustrationDecorations: IllustrationDecorations? = nil
   var note: LessonNote? = nil
@@ -401,16 +402,19 @@ actor ReasoningProvider {
     guard policy.route == .notebook, !policy.includesExistingNotebook else {
       return baseInstructions(for: policy)
     }
+    let diagram = [DiagramInk.instructions, composition(
+      naming: "Append the exact spoken label after the fill on the corresponding shape"
+    )].joined(separator: "\n")
     if policy.requiredVisual == .diagram2D {
-      return baseInstructions(for: policy) + "\n" + lessonCanvases
+      return [notebookIdentity, diagram, teachingSequence, policy.instructions, lessonCanvases].joined(separator: "\n")
     }
     let choice = policy.requiredVisual == .spatial3D
       ? "Use the 3D parts format below for this requested model."
       : """
         If the user requests a visual or specifies canvases, draw it. Otherwise illustrate only when it materially helps explain the topic. For a verbal answer emit only {"type":"text","text":"..."} units and skip all drawing instructions.
-        For a visual lesson choose one main illustration format. Prefer the 3D parts format for physical or spatial explanations. For a flat diagram use the separate nodes format below. Either format can include supporting canvases.
+        For a visual lesson choose one main illustration format. Prefer the 3D parts format for physical or spatial explanations. For a flat diagram use the separate ink format below. Either format can include supporting canvases.
         """
-    let flat = policy.requiredVisual == nil ? "\nAlternative flat format only. " + diagramInstructions : ""
+    let flat = policy.requiredVisual == nil ? "\nAlternative flat format only. " + diagram : ""
     let scope = policy.requiredVisual == nil
       ? "The native host displays 2D and 3D scenes and writes notes. Never deny these capabilities because an earlier answer used text. No retained notebook is authorized for editing. Do not output screen targets."
       : policy.instructions
@@ -485,9 +489,15 @@ actor ReasoningProvider {
     Teach one visible relationship per step. Name the part first, point out its defining feature, then explain what changes or why it matters. Use the exact short label in the spoken sentence so the native pointer can follow. When comparing parts, name them in viewing order. Give each a distinct label. Keep earlier parts visible for comparison and finish the causal story.
     """
 
-  private static let diagramComposition = """
-    Compose the final 2D layout before emitting the first mark. Reserve a 36-point margin on the 900 by 560 canvas. Give the main subject most of the space. Use a clear reading direction, consistent scale and generous gaps for arrows. For physical subjects draw characteristic silhouettes with filled paths and contrasting internal details. Reserve generic boxes for abstract steps. Put the exact spoken label in accessibilityLabel on the corresponding physical shape so the pointer can track it. Use short high-contrast labels around 26–32 points, sized to fit, clear of outlines and connectors. Keep positions stable as the diagram grows.
+  private static let diagramComposition = composition(
+    naming: "Put the exact spoken label in accessibilityLabel on the corresponding physical shape")
+
+  private static func composition(naming: String) -> String {
     """
+    Compose the final 2D layout before emitting the first mark. Reserve a 36-point margin on the 900 by 560 canvas. Give the main subject most of the space. Use a clear reading direction, consistent scale and generous gaps for arrows. For physical subjects draw characteristic silhouettes with filled paths and contrasting internal details. Reserve generic boxes for abstract steps. \(naming) so the pointer can track it. Use short high-contrast labels around 26–32 points, sized to fit, clear of outlines and connectors. Keep positions stable as the diagram grows.
+    """
+
+  }
 
   private static let pointingDirections = """
     The native pen traces the focused outline and a new arrow before writing labels. Put one main new shape or connection in each beat, and give it a visible stroke. Keep arrow direction consistent with your explanation. Reserve clear space for each label. Offset symbols from lines, rays and arrowheads so strokes never pass through text.

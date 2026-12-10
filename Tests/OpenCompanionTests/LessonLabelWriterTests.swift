@@ -116,3 +116,41 @@ import Testing
     #expect(last <= 0.431)
   }
 }
+
+extension LessonLabelWriterTests {
+  @Test func lightWashTracksOffsetGeometryAndFadesWithThePen() throws {
+    let shape = CAShapeLayer()
+    let box = CGRect(x: -21, y: 44, width: 50, height: 70)
+    shape.path = CGPath(ellipseIn: box, transform: nil)
+    shape.fillColor = NSColor.blue.cgColor
+    shape.strokeColor = NSColor.white.cgColor
+    LessonSurface.apply(to: shape, round: true, enabled: true)
+    let wash = try #require(LessonSurface.wash(in: shape))
+    #expect(wash.frame == box)
+    let mask = try #require(wash.mask as? CAShapeLayer)
+    #expect(mask.path?.boundingBoxOfPath == CGRect(origin: .zero, size: box.size))
+    LessonSurface.apply(to: shape, round: true, enabled: true)
+    #expect(LessonSurface.wash(in: shape) === wash)
+    let writer = LessonLabelWriter()
+    writer.trace(shape)
+    #expect(wash.opacity < 0.2)
+    writer.finishWriting()
+    #expect(wash.opacity == 1)
+    shape.fillColor = NSColor.clear.cgColor
+    LessonSurface.apply(to: shape, round: true, enabled: true)
+    #expect(LessonSurface.wash(in: shape) == nil)
+  }
+
+  @Test func captionMovesOnlyWhenCrossedAndAvoidsOtherLabels() {
+    let page = CGRect(x: 0, y: 0, width: 200, height: 200)
+    let ink = CGRect(x: 70, y: 90, width: 20, height: 20)
+    let line = CGPath(rect: CGRect(x: 0, y: 99, width: 200, height: 2), transform: nil)
+    let above = CGRect(x: 0, y: 0, width: 200, height: 90)
+    func place(_ lines: [CGPath], _ occupied: [CGRect]) -> CGPoint {
+      LessonCaptionPlacement.origin(for: ink, within: page, lines: lines, occupied: occupied)
+    }
+    #expect(place([], []) == ink.origin)
+    #expect(place([line], [above]).y > 101)
+    #expect(place([line], [page]) == ink.origin)
+  }
+}

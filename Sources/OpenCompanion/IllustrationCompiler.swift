@@ -15,6 +15,7 @@ struct IllustrationPart: Decodable, Sendable {
   let opacity: Double?
   let radial, spin: [Double]?
   let border: String?
+  let curve: Bool?
 }
 
 enum IllustrationCompiler {
@@ -29,8 +30,8 @@ enum IllustrationCompiler {
   }
 
   static func expand(_ unit: ProviderUnit) throws -> ProviderUnit {
-    guard let parts = unit.parts else { return unit }
-    guard unit.type == "scene", unit.nodes == nil, unit.operations == nil, unit.connectors == nil,
+    guard let parts = unit.parts else { return try DiagramInk.expand(unit) }
+    guard unit.type == "scene", unit.ink == nil, unit.nodes == nil, unit.operations == nil, unit.connectors == nil,
       (1...40).contains(parts.count)
     else { throw invalid }
     // Face the native initial camera. Users can orbit the entire assembly normally.
@@ -71,6 +72,10 @@ enum IllustrationCompiler {
         animations.append(
           SceneAnimation(id: part.id + "-spin", targetID: parent, speed: spin[2], axis3D: .z))
       }
+      guard part.curve != true || part.shape == "outline" else { throw invalid }
+      // Copies share their admitted profile. Subdivide and reflect only once per side.
+      let original = try geometry(part, reflection: 1)
+      let reflected = part.mirrorX == nil ? original : try geometry(part, reflection: -1)
       for (index, placement) in placements.enumerated() {
         let position = placement.position
         for mirrored in (part.mirrorX == nil ? [false] : [false, true]) {
@@ -83,7 +88,7 @@ enum IllustrationCompiler {
             position: V(x: x - pivot.x, y: position.y - pivot.y, z: position.z),
             rotationDegrees: V(x: turn.x, y: turn.y * sign, z: (turn.z + placement.angle) * sign),
             scale: scale)
-          let geometry = try geometry(part, reflection: sign)
+          let geometry = mirrored ? reflected : original
           nodes.append(
             SceneNode(
               id: id, kind: .mesh, fill: part.color, opacity: part.opacity ?? 1,
@@ -173,6 +178,39 @@ enum IllustrationCompiler {
     }
   }
 
+  /// Closed Chaikin subdivision gives organic outlines a continuous silhouette
+  /// from a short control polygon. Restore its bounds so mirrored details,
+  /// absolute copies and label anchors stay aligned. The ordinary extrusion
+  /// validator still checks the final contour and charges its actual mesh cost.
+  private static func softContour(_ points: [Point2D]) throws -> [Point2D] {
+    _ = try SpatialProfile3D.signedArea(of: points)
+    var contour = points
+    while contour.count * 2 <= SpatialProfile3D.maximumPoints {
+      var next: [Point2D] = []
+      next.reserveCapacity(contour.count * 2)
+      for i in contour.indices {
+        let a = contour[i]
+        let b = contour[(i + 1) % contour.count]
+        for t in [0.25, 0.75] {
+          next.append(.init(x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y)))
+        }
+      }
+      contour = next
+    }
+    func mapping(_ axis: KeyPath<Point2D, Double>) throws -> (Double) -> Double {
+      let before = points.map { $0[keyPath: axis] }
+      let after = contour.map { $0[keyPath: axis] }
+      guard let lo = before.min(), let hi = before.max(),
+        let start = after.min(), let end = after.max(), end > start
+      else { throw invalid }
+      let scale = (hi - lo) / (end - start)
+      return { lo + ($0 - start) * scale }
+    }
+    let x = try mapping(\.x)
+    let y = try mapping(\.y)
+    return contour.map { .init(x: x($0.x), y: y($0.y)) }
+  }
+
   private static func geometry(_ p: IllustrationPart, reflection sign: Double) throws -> Geometry3D
   {
     let d = p.size ?? []
@@ -206,7 +244,10 @@ enum IllustrationCompiler {
       return .lathe(profile: try profile(2).map { .init(radius: $0[0], y: $0[1]) }, segments: 18)
     case ("outline", 1), ("outline", 2):
       let points = try profile(2).map { Point2D(x: sign * $0[0], y: $0[1]) }
-      return .extrusion(profile: points, depth: d[0], cornerRounding: d.count == 2 ? d[1] : 0)
+      let curved = p.curve == true
+      return .extrusion(
+        profile: curved ? try softContour(points) : points, depth: d[0],
+        cornerRounding: d.count == 2 ? d[1] : 0)
     case ("sweep", 0):
       return .sweep(
         path: try profile(4).map { .init(x: sign * $0[0], y: $0[1], z: $0[2], radius: $0[3]) },
@@ -240,14 +281,14 @@ enum IllustrationCompiler {
 extension IllustrationCompiler {
   static let instructions = """
     Design a new interactive illustration from the actual question and relevant conversation. All artwork, part names, placement and spoken teaching are yours to generate. The host builds native rotatable solid meshes and projects a teaching cursor. Never ask for a viewer, return code, use tools or request external assets.
-    Output only valid NDJSON, one complete scene per line. Start drawing immediately. Send the first line quickly with just one or two small parts, a label and an explanation. Add fine details on later lines. Continue building the SAME picture in 3–7 narrated steps, adding only new parts with unique short IDs. Previous parts remain visible. Finish the whole subject in this response. No introduction, markdown, closing summary or repeated scene. Use the user's language.
+    Output only valid NDJSON, one complete scene per line. Start drawing immediately. Send one defining part, its focusID and one short observation on the first line. Defer notes and ornament. Then build a detailed illustration. Use a coherent palette with contrasting materials. Show how parts join, include characteristic internal structures and repeat fine features with copies or radial. Check proportions and anatomical or mechanical relationships before adding decoration. Continue building the SAME picture in 3–7 narrated steps, adding only new parts with unique short IDs. Previous parts remain visible. Finish the whole subject in this response. No introduction, markdown, closing summary or repeated scene. Use the user's language.
     Wire example for syntax only:
     {"type":"scene","title":"Short title","parts":[{"id":"rim","shape":"ring","size":[0.7,0.08],"turn":[90,0,0],"color":"#F8B755","label":"Rim"}],"focusID":"rim","narration":"The rim supports the outer edge."}
     Each part needs id, shape, color (#RRGGBB). Optional at:[x,y,z] center, turn:[x,y,z] degrees around local axes, scale:[sx,sy,sz] positive factors, opacity:0.1–1. Default origin, zero rotation, unit scale. Facing viewer, X right, Y up, Z toward viewer. Plan the whole picture in roughly x=-3..3 y=-2..2. Keep a coherent scale. Allow depth and a slight tilt for solids. Keep joins connected. Use small positive Z separation for inlaid details. No base, frame, title text or background.
     Shapes with size arrays:
     sphere [radius] (use scale for ellipsoids), box [width,height,depth,optional bevel no larger than half the smallest dimension], cylinder [radius,height], cone [topRadius,bottomRadius,height], capsule [radius,totalHeight>=diameter], ring [majorRadius,wireRadius strictly smaller than majorRadius], tube [innerRadius,outerRadius,height,optional startDegrees,sweepDegrees]. Axes are +Y. A ring faces the viewer with turn [90,0,0].
     Rich shapes use local points arrays, then at/turn/scale apply:
-    outline size [depth,rounding from 0 to 0.25] points [[x,y],...] simple polygon of 3–24 vertices around a distinctive silhouette. Closes automatically. No crossings or repeated first point. Use border:"#352B45" or another contrasting hex color for a raised perimeter. Layer smaller inset outlines, veins and markings to show surface detail. Use 8–16 contour points for organic forms.
+    outline size [depth,rounding from 0 to 0.25] points [[x,y],...] simple polygon of 3–24 vertices around a distinctive silhouette. Closes automatically. No crossings or repeated first point. Use border:"#352B45" or another contrasting hex color for a raised perimeter. Layer smaller inset outlines, veins and markings to show surface detail. For flowing organic silhouettes add curve:true with 4–12 control points and size [depth]. The host smooths the closed contour and preserves its bounding box. Omit curve for sharp corners.
     lathe points [[radius,y],...] turned contour around Y, ordered bottom to top, no size.
     sweep points [[x,y,z,radius],...] smooth tapered strand along 2–12 distinct knots, positive radii, no size. Use for branching, flexible or bent parts.
     dot size [radius] thin XY disc only for surface details. Place each spot just above a supporting solid in the same or an earlier step. Check every absolute copy and its reflection against the surface. Detached duplicates may be omitted. Use sphere or outline for independent objects.

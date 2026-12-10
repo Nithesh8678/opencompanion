@@ -67,6 +67,26 @@ struct ExplanationOverlayLayoutTests {
 /// Native objects are constructed without ordering windows on screen. The
 /// window-server pass-through flag is asserted in addition to NSView hitTest.
 @Suite @MainActor struct ExplanationOverlayNativeTests {
+  @Test func frostedSurfaceHonorsAccessibilityWithoutFadingInk() throws {
+    let regular = LessonGlass.tint(reduced: false, increasedContrast: false).alphaComponent
+    let stronger = LessonGlass.tint(reduced: false, increasedContrast: true).alphaComponent
+    #expect(regular > 0 && regular < stronger && stronger < 1)
+    for contrast in [false, true] {
+      #expect(LessonGlass.tint(reduced: true, increasedContrast: contrast).alphaComponent == 1)
+    }
+
+    let canvas = RetainedCanvasView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+    canvas.presentation = .passiveOverlay
+    canvas.overlayTrayEnabled = true
+    let glass = LessonGlass(canvas)
+    glass.setFrameSize(CGSize(width: 440, height: 210))
+    #expect(glass.matchesDisplaySettings)
+    let bitmap = try canvas.explanationSnapshot()
+    let center = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2))
+    #expect(abs(center.alphaComponent - LessonGlass.tint.alphaComponent) < 0.01)
+    #expect(bitmap.colorAt(x: 0, y: 0)?.alphaComponent == 0)
+  }
+
   @Test func passiveCanvasIsTransparentAndCannotStartAnEdit() {
     let canvas = RetainedCanvasView(frame: CGRect(x: 0, y: 0, width: 620, height: 420))
     canvas.drawing = true
@@ -94,7 +114,9 @@ struct ExplanationOverlayLayoutTests {
     }
     #expect(!visual.ignoresMouseEvents && !clear.ignoresMouseEvents)
     #expect(canvas.overlayTrayEnabled && canvas.overlayHeaderInset == 44)
-    #expect(canvas.layer?.backgroundColor?.alpha == 1)
+    #expect(abs((canvas.layer?.backgroundColor?.alpha ?? 0) - LessonGlass.tint.alphaComponent) < 0.001)
+    #expect((visual.contentView as? LessonGlass)?.matchesDisplaySettings == true)
+    #expect(visual.lessonContent === canvas)
     #expect(visual.frame.contains(clear.frame))
     #expect(clear.contentView?.acceptsFirstMouse(for: nil) == true)
     #expect(clear.contentView?.needsPanelToBecomeKey == false)

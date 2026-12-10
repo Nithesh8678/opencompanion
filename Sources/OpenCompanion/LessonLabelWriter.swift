@@ -171,6 +171,7 @@ import AppKit
     if let fill {
       let amount = 0.14 + 0.86 * max(0, (progress - 0.6) / 0.4)
       layer.fillColor = progress >= 1 ? fill : fill.copy(alpha: fill.alpha * amount)
+      LessonSurface.wash(in: layer)?.opacity = Float(amount)
     }
     CATransaction.commit()
   }
@@ -244,5 +245,75 @@ struct LessonInkPath {
     let segment = segments[low]
     return Self.mix(
       segment.from, segment.to, (distance - segment.start) / (segment.end - segment.start))
+  }
+}
+
+/// A retained light wash clipped to the original vector silhouette. There is
+/// no bitmap generation or model round trip, and the original fill remains
+/// authoritative for editing, contrast checks, pointer projection and export.
+@MainActor enum LessonSurface {
+  private static let name = "lesson.surface"
+
+  static func wash(in shape: CAShapeLayer) -> CAGradientLayer? {
+    shape.sublayers?.first { $0.name == name } as? CAGradientLayer
+  }
+
+  static func apply(to shape: CAShapeLayer, round: Bool, enabled: Bool) {
+    let old = wash(in: shape)
+    guard enabled, (shape.fillColor?.alpha ?? 0) >= 0.95, let path = shape.path else {
+      old?.removeFromSuperlayer()
+      return
+    }
+    let box = path.boundingBoxOfPath
+    guard box.width >= 14, box.height >= 14, box.width <= 1600, box.height <= 1200 else {
+      old?.removeFromSuperlayer()
+      return
+    }
+    let gradient = old ?? CAGradientLayer()
+    gradient.name = name
+    gradient.frame = box
+    gradient.type = round ? .radial : .axial
+    gradient.startPoint = round ? CGPoint(x: 0.29, y: 0.23) : CGPoint(x: 0.2, y: 0)
+    gradient.endPoint = round ? CGPoint(x: 1.04, y: 0.98) : CGPoint(x: 0.65, y: 1)
+    gradient.colors = [
+      NSColor.white.withAlphaComponent(round ? 0.38 : 0.16).cgColor,
+      NSColor.white.withAlphaComponent(0).cgColor,
+      NSColor(sceneHex: "#100F2D").withAlphaComponent(round ? 0.31 : 0.24).cgColor,
+    ]
+    gradient.locations = [0, 0.43, 1]
+    // Path coordinates can be offset far from the node's origin. Keep the
+    // backing local to the painted region and translate its mask exactly once.
+    let mask = (gradient.mask as? CAShapeLayer) ?? CAShapeLayer()
+    mask.frame = CGRect(origin: .zero, size: box.size)
+    mask.contentsScale = min(shape.contentsScale, 1024 / max(box.width, box.height))
+    var offset = CGAffineTransform(translationX: -box.minX, y: -box.minY)
+    mask.path = path.copy(using: &offset)
+    gradient.mask = mask
+    if old == nil { shape.addSublayer(gradient) }
+  }
+}
+
+/// Only move a short caption when a visible stroke actually intersects its
+/// lettering. Prefer the closest free location within one line of its anchor.
+enum LessonCaptionPlacement {
+  static func origin(
+    for ink: CGRect, within page: CGRect, lines: [CGPath], occupied: [CGRect]
+  ) -> CGPoint {
+    func crossed(_ box: CGRect) -> Bool {
+      let rect = CGPath(rect: box, transform: nil)
+      return lines.contains { $0.boundingBoxOfPath.intersects(box) && $0.intersects(rect) }
+    }
+    guard crossed(ink) else { return ink.origin }
+    for distance in [0.45, 0.8, 1.15] {
+      let step = ink.height * distance
+      for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let candidate = ink.offsetBy(dx: CGFloat(dx) * step, dy: CGFloat(dy) * step)
+        guard page.contains(candidate),
+          !occupied.contains(where: { $0.intersects(candidate) }), !crossed(candidate)
+        else { continue }
+        return candidate.origin
+      }
+    }
+    return ink.origin
   }
 }

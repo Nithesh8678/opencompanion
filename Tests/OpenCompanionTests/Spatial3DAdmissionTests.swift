@@ -137,3 +137,24 @@ struct Spatial3DAdmissionTests {
     try JSONDecoder().decode(ProviderUnit.self, from: Data(json.utf8))
   }
 }
+
+extension Spatial3DAdmissionTests {
+  @Test @MainActor func contourLightingPreservesSharpCornersAndSmoothsGentleJoins() throws {
+    func normals(_ count: Int) throws -> [SIMD3<Float>] {
+      let points = (0..<count).map { i -> Point2D in
+        let angle = 2 * Double.pi * Double(i) / Double(count)
+        return .init(x: cos(angle), y: sin(angle))
+      }
+      let shape = Geometry3D.extrusion(profile: points, depth: 0.1)
+      let geometry = try Spatial3DGeometryFactory.make(shape)
+      return try vectors(try #require(geometry.sources(for: .normal).first))
+    }
+    let sharp = try normals(4)
+    #expect(sharp.contains(SIMD3<Float>(0, 0, 1)))
+    let smooth = try normals(16)
+    #expect(smooth.contains { $0.z > 0.9 && abs($0.x) > 0.2 })
+    let wall = Array(smooth.suffix(64))
+    #expect(wall[0] != wall[1])
+    #expect(wall[1] == wall[4])
+  }
+}

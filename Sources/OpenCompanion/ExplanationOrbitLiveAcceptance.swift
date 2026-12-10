@@ -45,7 +45,7 @@ import simd
     guard
       let panel = NSApp.windows.first(where: {
         $0.identifier?.rawValue == "org.opencompanion.explanation.visual" && $0.isVisible
-      }), let canvas = panel.contentView as? RetainedCanvasView,
+      }), let canvas = panel.lessonContent as? RetainedCanvasView,
       let stage = canvas.spatialStage, let camera = stage.pointOfView
     else { throw ProviderError.message("The public orbit window did not mount.") }
     let deadline = ProcessInfo.processInfo.systemUptime + 3

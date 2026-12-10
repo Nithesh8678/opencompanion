@@ -22,12 +22,12 @@ import CoreText
   var frames: [CGRect] { ordered.map(\.frame) }
   var isWriting: Bool { writingSlot != nil }
   var visiblePrefixes: [String] {
-    ordered.compactMap { ($0.contentView as? BoardPaper)?.visiblePrefix }
+    ordered.compactMap { ($0.lessonContent as? BoardPaper)?.visiblePrefix }
   }
 
   func snapshots() -> [NSBitmapImageRep] {
     ordered.compactMap { panel in
-      guard let view = panel.contentView,
+      guard let view = panel.lessonContent,
         let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)
       else { return nil }
       view.cacheDisplay(in: view.bounds, to: image)
@@ -142,7 +142,7 @@ import CoreText
 
   private func advance(at now: TimeInterval) {
     guard let slot = writingSlot, let panel = panels[slot],
-      let paper = panel.contentView as? BoardPaper, let started
+      let paper = panel.lessonContent as? BoardPaper, let started
     else {
       stopClock()
       return
@@ -189,9 +189,11 @@ import CoreText
         panel.setFrame(target, display: false)
       }
       let paper =
-        panel.contentView as? BoardPaper
+        panel.lessonContent as? BoardPaper
         ?? BoardPaper(frame: CGRect(origin: .zero, size: panel.frame.size))
-      if panel.contentView !== paper { panel.contentView = paper }
+      if panel.lessonContent !== paper {
+        panel.contentView = LessonGlass(paper, drawsOwnTint: true)
+      }
       if fresh {
         chrome[slot] = LessonWindowChrome.install(
           on: panel,
@@ -499,7 +501,7 @@ import CoreText
 
   override func draw(_ dirtyRect: NSRect) {
     guard let page else { return }
-    NSColor(sceneHex: "#121416").setFill()
+    ((superview as? LessonGlass)?.surfaceTint ?? LessonGlass.tint).setFill()
     NSBezierPath(roundedRect: bounds, xRadius: 17, yRadius: 17).fill()
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }

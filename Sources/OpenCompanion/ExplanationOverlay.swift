@@ -47,7 +47,7 @@ enum ExplanationOverlayLayout {
   }
 }
 
-/// A compact opaque card owns only its bounded native window. Two-finger
+/// A compact frosted card owns only its bounded native window. Two-finger
 /// scrolling rotates the rendered model; Option-drag remains an alternative.
 /// No transparent-pixel mouse holes or event reposting are assumed.
 @MainActor final class ExplanationOverlay {
@@ -512,7 +512,7 @@ enum ExplanationOverlayLayout {
     panel.identifier = NSUserInterfaceItemIdentifier("org.opencompanion.explanation.visual")
     panel.ignoresMouseEvents = false
     panel.acceptsMouseMovedEvents = true
-    panel.contentView = canvas
+    panel.contentView = LessonGlass(canvas)
     return panel
   }
 

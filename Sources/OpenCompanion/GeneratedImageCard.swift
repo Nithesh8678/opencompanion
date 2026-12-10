@@ -19,7 +19,8 @@ import AppKit
     visual.identifier = .init("org.opencompanion.picture")
     visual.ignoresMouseEvents = false
     visual.setAccessibilityLabel("Generated image")
-    visual.contentView = Self.makeContent(image: image, title: title, size: frame.size)
+    visual.contentView = LessonGlass(
+      Self.makeContent(image: image, title: title, size: frame.size))
     _ = LessonWindowChrome.install(
       on: visual, title: title,
       minimumSize: CGSize(width: 240, height: 160),
@@ -43,7 +44,7 @@ import AppKit
   static func makeContent(image: NSImage, title: String, size: CGSize) -> NSView {
     let view = NSView(frame: CGRect(origin: .zero, size: size))
     view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(white: 0.045, alpha: 1).cgColor
+    view.layer?.backgroundColor = LessonGlass.tint.cgColor
     view.layer?.cornerRadius = 16
     view.layer?.cornerCurve = .continuous
     view.layer?.masksToBounds = true

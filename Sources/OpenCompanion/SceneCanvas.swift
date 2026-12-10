@@ -1044,9 +1044,66 @@ struct SceneCanvas: NSViewRepresentable {
     node.kind == .mesh || (node.kind == .group && node.spatial3D != nil)
   }
 
+  /// Layout once per revision, using complete text even while the pen is
+  /// writing. Restrict automatic nudges to simple static diagrams. Native
+  /// pointer projection reads these same layers, including the final offset.
+  private func placeLessonCaptions(enabled: Bool) {
+    // A later revision can add a group or an animation and leave this fast
+    // path. Restore its previous local offsets before re-evaluating eligibility.
+    for (id, node) in originals where node.kind == .text && node.spatial3D == nil {
+      nodeLayers[id]?.position = CGPoint(x: node.x, y: node.y)
+    }
+    guard enabled, document.animations.isEmpty, document.nodes.count <= 128,
+      document.nodes.allSatisfy({
+        $0.parentID == nil && $0.spatial3D == nil && $0.bindings.isEmpty
+          && $0.rotation == 0 && $0.scaleX == 1 && $0.scaleY == 1
+      })
+    else { return }
+    var lines: [CGPath] = []
+    var frames: [String: CGRect] = [:]
+    for node in document.nodes where node.opacity > 0 {
+      if let text = nodeLayers[node.id] as? CATextLayer {
+        let font = text.font as? NSFont ?? .systemFont(ofSize: text.fontSize)
+        let size = (node.text as NSString).size(withAttributes: [.font: font])
+        frames[node.id] = CGRect(
+          origin: text.position,
+          size: size.width <= text.bounds.width && !node.text.contains("\n")
+            ? size : text.bounds.size)
+      } else if let shape = nodeLayers[node.id] as? CAShapeLayer,
+        shape.lineWidth > 0, (shape.strokeColor?.alpha ?? 0) > 0, let path = shape.path
+      {
+        var translation = CGAffineTransform(translationX: node.x, y: node.y)
+        if let placed = path.copy(using: &translation) {
+          lines.append(placed.copy(
+            strokingWithWidth: shape.lineWidth + 5, lineCap: .round, lineJoin: .round, miterLimit: 10))
+        }
+      }
+    }
+    guard !lines.isEmpty, frames.count <= 24 else { return }
+    let page = CGRect(x: 0, y: 0, width: document.width, height: document.height)
+    for node in document.nodes {
+      guard var ink = frames[node.id], ink.height <= 1.5 * max(10, node.fontSize) else { continue }
+      let occupied = frames.compactMap { id, box in id == node.id ? nil : box.insetBy(dx: -3, dy: -3) }
+      ink.origin = LessonCaptionPlacement.origin(
+        for: ink, within: page, lines: lines, occupied: occupied)
+      nodeLayers[node.id]?.position = ink.origin
+      frames[node.id] = ink
+    }
+  }
+
   private func refreshFlatLabelInk() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+    let styling = presentation == .passiveOverlay && overlayTrayEnabled
+    var remaining = 32
+    for node in document.nodes {
+      guard let shape = nodeLayers[node.id] as? CAShapeLayer else { continue }
+      LessonSurface.apply(
+        to: shape, round: node.kind == .ellipse,
+        enabled: styling && remaining > 0 && node.bindings.isEmpty)
+      if LessonSurface.wash(in: shape) != nil { remaining -= 1 }
+    }
+    placeLessonCaptions(enabled: styling)
     for (id, node) in originals where node.kind == .text && node.spatial3D == nil {
       if let layer = nodeLayers[id] as? CATextLayer { applyFlatLabelInk(node, to: layer) }
     }
@@ -1113,10 +1170,14 @@ struct SceneCanvas: NSViewRepresentable {
   }
 
   private func updateCanvasBackground() {
-    layer?.backgroundColor =
-      presentation == .passiveOverlay
-      ? (overlayTrayEnabled ? NSColor(sceneHex: "#101114") : NSColor.clear).cgColor
-      : (hasTypedSpatialContent ? NSColor(white: 0.055, alpha: 1) : NSColor.white).cgColor
+    if presentation == .passiveOverlay {
+      let tint = overlayTrayEnabled
+        ? ((superview as? LessonGlass)?.surfaceTint ?? LessonGlass.tint) : NSColor.clear
+      layer?.backgroundColor = tint.cgColor
+    } else {
+      layer?.backgroundColor =
+        (hasTypedSpatialContent ? NSColor(white: 0.055, alpha: 1) : NSColor.white).cgColor
+    }
   }
 
   private func updateMaterial(node: SCNNode, source: SceneNode) {

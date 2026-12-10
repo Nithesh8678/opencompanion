@@ -7,6 +7,75 @@ import Testing
 /// Real, nonactivating AppKit windows with entirely local lesson content.
 /// Exercise native hit testing and control actions without posting system input.
 @MainActor @Suite(.serialized) struct LessonWorkspaceTests {
+  @Test(
+    .enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_MOUNTED_LESSON"] == "1"))
+  func dockedReplySurvivesNotchHoverUntilClearAndRejectsLateOutput() async throws {
+    _ = NSApplication.shared
+    let screen = try #require(NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main)
+    let area = screen.visibleFrame
+    let dock = CGRect(x: area.midX - 110, y: area.maxY - 34, width: 220, height: 34)
+    let workspace = LessonWorkspace(observeOrbitInput: false)
+    workspace.positionClear(below: dock)
+    let answer = "Light bends at the boundary."
+    var turns = 0
+    let model = AppModel(
+      acceptanceMode: true, guidanceForegroundPID: { 42 },
+      responseStream: { _, emit, preview in
+        turns += 1
+        if turns > 1 { try await Task.sleep(for: .seconds(5)) }
+        try await preview(.init(unitID: 0, text: answer, isComplete: true))
+        try await emit(.init(type: "text", text: answer))
+      })
+    let cursor = CursorCompanionCoordinator(
+      model: model, observePointer: false, preferences: .init(), workspace: workspace,
+      exclusionFrames: { [dock] })
+    defer {
+      workspace.clear()
+      cursor.shutdown()
+      model.stop()
+    }
+    model.configuration.speechEnabled = false
+    model.onCursorResponseStarted = { cursor.beginResponse(generation: $0, isGuidance: $1) }
+    model.onCursorTextPreview = { cursor.accept($1, generation: $0) }
+    model.onCursorCancelled = { cursor.cancel(generation: $0) }
+    cursor.setReduceMotionForAcceptance(false)
+    let parked = CGPoint(x: dock.midX, y: dock.midY)
+    cursor.pointerMoved(to: parked)
+    #expect(!cursor.snapshot.visible && workspace.clearFrame == nil)
+    model.input = "What is refraction?"
+    model.send()
+    let until = ContinuousClock.now + .seconds(4)
+    while (model.busy || cursor.snapshot.text != answer) && ContinuousClock.now < until {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let owner = model.taskGeneration
+    try #require(cursor.snapshot.visible && cursor.snapshot.text == answer)
+    cursor.pointerMoved(to: CGPoint(x: area.midX, y: area.midY))
+    cursor.pointerMoved(to: parked)
+    // Outlive the standalone preview's old 3.5 second dismissal timer.
+    try await Task.sleep(for: .seconds(4))
+    let clear = try #require(workspace.clearFrame)
+    #expect(workspace.frames.isEmpty && cursor.snapshot.visible)
+    #expect(cursor.snapshot.bodyCenter.y < clear.minY)
+    #expect(cursor.snapshot.text == answer && !cursor.snapshot.displayLinkRunning)
+    let panel = try #require(NSApp.windows.first {
+      $0.isVisible && $0.identifier?.rawValue == "org.opencompanion.explanation.clear"
+    })
+    let button = try #require(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+    let sent = button.sendAction(button.action, to: button.target)
+    #expect(sent && workspace.clearFrame == nil && !cursor.snapshot.visible)
+    cursor.beginResponse(generation: owner)
+    _ = cursor.accept(.init(unitID: 2, text: "Late", isComplete: true), generation: owner)
+    cursor.pointerMoved(to: CGPoint(x: area.midX, y: area.midY))
+    #expect(!cursor.snapshot.visible && workspace.clearFrame == nil)
+    #expect(model.messages.last?.text == answer)
+    model.input = "What is reflection?"
+    model.send()
+    try #require(model.busy && cursor.snapshot.visible && workspace.clearFrame != nil)
+    workspace.clear()
+    #expect(!model.busy && !cursor.snapshot.visible && workspace.clearFrame == nil)
+  }
+
   @Test func placesNewCardsInFreeSpaceOnTheRequestedDisplay() {
     let display = CGRect(x: -1440, y: -320, width: 1440, height: 900)
     let first = CGRect(x: -640, y: -296, width: 620, height: 420)
@@ -49,7 +118,7 @@ import Testing
     model.scene = lever
     let overlay = workspace.show(document: lever, on: screen, model: model)
     let diagram = try #require(visible("explanation.visual").first)
-    let canvas = try #require(diagram.contentView as? RetainedCanvasView)
+    let canvas = try #require(diagram.lessonContent as? RetainedCanvasView)
     let header = try #require(canvas.subviews.compactMap { $0 as? LessonWindowChrome }.first)
     let lights = header.subviews.compactMap { $0 as? NSButton }.sorted {
       $0.frame.minX < $1.frame.minX
@@ -95,9 +164,14 @@ import Testing
     #expect(shown)
     let picture = try #require(visible("picture").first)
     let imageHeader = try #require(
-      picture.contentView?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
+      picture.lessonContent?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
     let imageView = try #require(
-      picture.contentView?.subviews.compactMap { $0 as? NSImageView }.first)
+      picture.lessonContent?.subviews.compactMap { $0 as? NSImageView }.first)
+    for window in [diagram, firstNote, secondNote, picture] {
+      let glass = try #require(window.contentView as? LessonGlass)
+      #expect(glass.matchesDisplaySettings)
+      #expect(window.alphaValue == 1)
+    }
     #expect(imageHeader.title == "Light source")
     #expect(!imageHeader.frame.intersects(imageView.frame))
     let previous = model.taskGeneration

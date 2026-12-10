@@ -282,7 +282,7 @@ import SwiftUI
       Toggle(isOn: $cursorPreferences.enabled) {
         VStack(alignment: .leading, spacing: 5) {
           Text("Floating cursor").fontWeight(.medium)
-          detail("Keep a little companion beside your pointer.")
+          detail("The companion leaves the notch when you ask. Clear tucks it away again.")
         }
       }
       .toggleStyle(.switch).controlSize(.small)

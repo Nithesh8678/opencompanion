@@ -77,7 +77,7 @@ import Foundation
       guard
         let panel = NSApp.windows.first(where: {
           $0.identifier?.rawValue == "org.opencompanion.picture" && $0.isVisible
-        }), !panel.ignoresMouseEvents, let view = panel.contentView,
+        }), !panel.ignoresMouseEvents, let view = panel.lessonContent,
         let imageView = view.subviews.compactMap({ $0 as? NSImageView }).first,
         imageView.imageScaling == .scaleProportionallyUpOrDown,
         let image = imageView.image, image.size.width > 0, image.size.height > 0,

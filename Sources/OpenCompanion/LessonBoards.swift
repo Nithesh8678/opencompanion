@@ -1,10 +1,15 @@
 import AppKit
 import CoreText
 
-/// Companion canvases never become key or intercept the underlying application.
+/// Companion canvases accept local gestures without becoming key.
 /// The same measured lines drive text clipping and the floating cursor's nib.
 @MainActor final class LessonBoards: NSObject {
   var onWritingPoint: ((CGPoint?) -> Void)?
+  var onChange: (() -> Void)?
+  var otherFrames: () -> [CGRect] = { [] }
+  var hasPanels: Bool { !panels.isEmpty }
+  private var chrome: [Int: LessonWindowChrome] = [:]
+  private var closed = Set<Int>()
   private var requested: [LessonNote] = []
   private var completed = 0
   private var stage = CGRect.zero
@@ -52,7 +57,15 @@ import CoreText
     beginNext()
   }
 
+  func finishWriting() {
+    guard completed < requested.count || isWriting else { return }
+    completed = requested.count
+    stopClock()
+    mount(requested, animated: false, retainFrames: true)
+  }
+
   func dismiss() {
+    closed.removeAll()
     requested = []
     completed = 0
     closePanels()
@@ -66,6 +79,7 @@ import CoreText
       panel.close()
     }
     panels.removeAll()
+    chrome.removeAll()
   }
 
   private func stopClock() {
@@ -77,7 +91,29 @@ import CoreText
     if notify { onWritingPoint?(nil) }
   }
 
+  private func close(_ slot: Int) {
+    closed.insert(slot)
+    chrome[slot] = nil
+    if let panel = panels.removeValue(forKey: slot) {
+      panel.orderOut(nil)
+      panel.contentView = nil
+      panel.close()
+    }
+    if writingSlot == slot {
+      started = nil
+      onWritingPoint?(nil)
+      beginNext()
+    }
+    onChange?()
+  }
+
   private func beginNext() {
+    while completed < requested.count,
+      closed.contains(requested[completed].slot)
+        || chrome[requested[completed].slot]?.isCollapsed == true
+    {
+      completed += 1
+    }
     guard completed < requested.count else {
       mount(requested, animated: false)
       stopClock()
@@ -111,7 +147,8 @@ import CoreText
       stopClock()
       return
     }
-    if let point = paper.advance(elapsed: max(0, now - started)) {
+    if chrome[slot]?.isCollapsed != true, let point = paper.advance(elapsed: max(0, now - started))
+    {
       onWritingPoint?(panel.convertPoint(toScreen: paper.convert(point, to: nil)))
     } else {
       completed += 1
@@ -120,28 +157,58 @@ import CoreText
     }
   }
 
-  private func mount(_ notes: [LessonNote], animated: Bool) {
-    let slots = Array(Set(notes.map(\.slot))).sorted()
+  private func mount(_ notes: [LessonNote], animated: Bool, retainFrames: Bool = false) {
+    let slots = Array(Set(notes.map(\.slot))).sorted().filter { !closed.contains($0) }
+    guard !slots.isEmpty else { return }
     let groups = slots.map { slot in notes.filter { $0.slot == slot } }
-    let pages = BoardArrangement.layout(groups: groups, beside: stage, in: screen)
-    guard pages.count == slots.count else {
-      closePanels()
-      return
+    var pages = BoardArrangement.layout(groups: groups, beside: stage, in: screen)
+    // A user can enlarge or move the main canvas into the original board column.
+    // Keep existing panels and give any newly streamed board a reachable frame.
+    if pages.isEmpty {
+      let fallback = CGRect(x: screen.maxX - 1, y: screen.minY, width: 1, height: screen.height)
+      pages = BoardArrangement.layout(groups: groups, beside: fallback, in: screen)
     }
-    for (slot, item) in zip(slots, pages) {
+    for (index, slot) in slots.enumerated() {
+      guard pages.indices.contains(index) else { continue }
+      let item = pages[index]
       let fresh = panels[slot] == nil
-      let panel = panels[slot] ?? ExplanationOverlay.basePanel(frame: item.frame)
+      let obstacles =
+        otherFrames() + [stage]
+        + panels.compactMap { key, panel in
+          key != slot && (key < slot || chrome[key]?.manuallyPlaced == true) ? panel.frame : nil
+        }
+      let target =
+        obstacles.contains(where: { $0.intersects(item.frame) })
+        ? LessonWorkspace.place(item.frame, in: screen, avoiding: obstacles) : item.frame
+      let panel = panels[slot] ?? ExplanationOverlay.basePanel(frame: target)
       panels[slot] = panel
-      panel.ignoresMouseEvents = true
       panel.identifier = NSUserInterfaceItemIdentifier(
         "org.opencompanion.explanation.board.\(slot)")
       panel.title = "OpenCompanion teaching canvas"
-      if panel.frame != item.frame { panel.setFrame(item.frame, display: false) }
+      if !retainFrames, chrome[slot]?.manuallyPlaced != true, panel.frame != target {
+        panel.setFrame(target, display: false)
+      }
       let paper =
         panel.contentView as? BoardPaper
-        ?? BoardPaper(frame: CGRect(origin: .zero, size: item.frame.size))
+        ?? BoardPaper(frame: CGRect(origin: .zero, size: panel.frame.size))
       if panel.contentView !== paper { panel.contentView = paper }
-      paper.install(item.page, writing: animated && slot == writingSlot)
+      if fresh {
+        chrome[slot] = LessonWindowChrome.install(
+          on: panel,
+          title: "Notes  ·  " + String(slot), minimumSize: CGSize(width: 218, height: 144),
+          onClose: { [weak self] in self?.close(slot) },
+          onGeometryChange: { [weak self, weak paper] in
+            guard let self else { return }
+            paper?.reflow()
+            if self.writingSlot == slot { self.advance(at: CACurrentMediaTime()) }
+            self.onChange?()
+          })
+      }
+      let writing = animated && slot == writingSlot
+      paper.install(
+        groups[index],
+        elapsed: writing
+          ? max(0, CACurrentMediaTime() - (started ?? CACurrentMediaTime())) : .infinity)
       if fresh {
         if animated {
           let fade = CABasicAnimation(keyPath: "opacity")
@@ -151,6 +218,7 @@ import CoreText
           paper.layer?.add(fade, forKey: "enter")
         }
         panel.orderFrontRegardless()
+        onChange?()
       }
     }
   }
@@ -230,7 +298,7 @@ import CoreText
       ?? title
     let body = NSFont.systemFont(ofSize: compact ? 14 : 16, weight: .medium)
     var rows: [Line] = []
-    var y: CGFloat = compact ? 12 : 16
+    var y: CGFloat = LessonWindowChrome.height + (compact ? 12 : 16)
     func append(_ text: String, font: NSFont, heading: Bool) {
       let x: CGFloat = 34
       let attributed = NSAttributedString(string: text, attributes: [.font: font])
@@ -286,6 +354,17 @@ import CoreText
     let point: CGPoint
   }
 
+  func elapsed(forWrittenCount count: CGFloat) -> TimeInterval {
+    var remaining = count
+    var time = 0.24
+    for line in lines.dropFirst(firstNewLine) {
+      if remaining <= CGFloat(line.count) { return time + Double(remaining) / 30 }
+      remaining -= CGFloat(line.count)
+      time += Double(line.count) / 30 + 0.145
+    }
+    return time
+  }
+
   /// Use the same elapsed-time curve on 60 Hz and ProMotion displays.
   /// Move the nib to the next baseline before revealing its first character.
   func ink(at elapsed: TimeInterval) -> Ink? {
@@ -335,15 +414,55 @@ import CoreText
     page?.slot == 2 ? NSColor(sceneHex: "#D6B3FF") : NSColor(sceneHex: "#71DFC9")
   }
 
-  func install(_ page: BoardPage, writing: Bool) {
+  private var notes: [LessonNote] = []
+  private var elapsed: TimeInterval = .infinity
+  private var timeOffset: TimeInterval = 0
+  private var measuredSize = CGSize.zero
+
+  func install(_ notes: [LessonNote], elapsed: TimeInterval) {
     wantsLayer = true
     layer?.cornerRadius = 17
     layer?.cornerCurve = .continuous
     layer?.masksToBounds = true
-    self.page = page
+    if self.notes != notes {
+      self.notes = notes
+      timeOffset = 0
+      page = nil
+    }
+    self.elapsed = elapsed
     setAccessibilityElement(true)
-    setAccessibilityRole(.staticText)
-    _ = advance(elapsed: writing ? 0 : .infinity)
+    setAccessibilityRole(.group)
+    reflow()
+  }
+
+  func reflow() {
+    guard !notes.isEmpty, bounds.height > LessonWindowChrome.height else { return }
+    if page == nil || measuredSize != bounds.size {
+      let oldPage = page
+      measuredSize = bounds.size
+      let regular = BoardPage(notes: notes, width: bounds.width, compact: false)
+      let next =
+        regular.height <= bounds.height
+        ? regular
+        : BoardPage(notes: notes, width: bounds.width, compact: true)
+      // Preserve the written prefix across wraps. The number of inter-line
+      // flights changes when resizing, even though the grapheme count does not.
+      if let oldPage, let ink, elapsed.isFinite {
+        let count = oldPage.lines[oldPage.firstNewLine..<ink.row].reduce(ink.amount) {
+          $0 + CGFloat($1.count)
+        }
+        timeOffset = next.elapsed(forWrittenCount: count) - elapsed
+      }
+      page = next
+    }
+    _ = advance(elapsed: elapsed)
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    guard let page, ink == nil, page.height > bounds.height else { return }
+    let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 12)
+    shift = min(page.height - bounds.height, max(0, shift - delta))
+    needsDisplay = true
   }
 
   var visiblePrefix: String {
@@ -365,9 +484,10 @@ import CoreText
   }
 
   func advance(elapsed: TimeInterval) -> CGPoint? {
+    self.elapsed = elapsed
     guard let page else { return nil }
     let old = ink
-    ink = page.ink(at: elapsed)
+    ink = page.ink(at: elapsed + timeOffset)
     let y = ink?.point.y ?? page.height
     shift = min(max(0, page.height - bounds.height), max(0, y - bounds.height + 25))
     if old?.row != ink?.row || ceil(old?.amount ?? -1) != ceil(ink?.amount ?? -1) || ink == nil {
@@ -383,6 +503,11 @@ import CoreText
     NSBezierPath(roundedRect: bounds, xRadius: 17, yRadius: 17).fill()
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
+    NSBezierPath(
+      rect: CGRect(
+        x: 0, y: LessonWindowChrome.height, width: bounds.width,
+        height: max(0, bounds.height - LessonWindowChrome.height))
+    ).addClip()
     let scroll = NSAffineTransform()
     scroll.translateX(by: 0, yBy: -shift)
     scroll.concat()

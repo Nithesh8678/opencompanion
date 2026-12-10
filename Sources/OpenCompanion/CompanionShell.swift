@@ -96,6 +96,7 @@ private final class ResidentCompanionPanel: NSPanel {
   private let panel: ResidentCompanionPanel
   private let motion = ShellFrameMotion()
   private var wasCompactIsland = false
+  weak var lessonWorkspace: LessonWorkspace?
   private let nextStepPanel = NotchFollowUpPanel()
   private var activity = NotchActivityState()
   private var surfaceHost: ShellSurfaceHost?
@@ -156,6 +157,7 @@ private final class ResidentCompanionPanel: NSPanel {
     motion.onFrame = { [weak self] in
       guard let self else { return }
       self.nextStepPanel.position(below: self.panel)
+      self.positionLessonClear()
     }
     NSApp.dockTile.contentView = dockArt
     NSApp.dockTile.display()
@@ -322,8 +324,7 @@ private final class ResidentCompanionPanel: NSPanel {
       position(animated: false)
     }
     guard let layout else { return }
-    if !surface.isCompact, let row = nextStepPanel.visibleFrame,
-      row.insetBy(dx: -3, dy: -5).contains(location) {
+    if !surface.isCompact, [nextStepPanel.visibleFrame, lessonWorkspace?.clearFrame].compactMap({ $0 }).contains(where: { $0.insetBy(dx: -3, dy: -7).contains(location) }) {
       hoverTransition?.cancel()
       hoverTransitionID = nil
       hoverAction = .none
@@ -823,6 +824,12 @@ private final class ResidentCompanionPanel: NSPanel {
     nextStepPanel.update(
       model: model, anchor: panel, display: screen,
       visible: presentation.anchor == .notch && (surface == .tucked || surface == .peek))
+    positionLessonClear()
+  }
+
+  private func positionLessonClear() {
+    let occupied = nextStepPanel.visibleFrame ?? panel.frame
+    lessonWorkspace?.positionClear(below: presentation.anchor == .notch ? occupied : nil)
   }
 }
 

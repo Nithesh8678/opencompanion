@@ -31,8 +31,8 @@ import SwiftUI
   private var manualGuidanceControls: ManualGuidanceControls?
   private var utilityWindow: NSWindow?
   private var explanationPanel: NSPanel?
-  private var explanationOverlay: ExplanationOverlay?
-  private let generatedImageCard = GeneratedImageCard()
+  private let lessons = LessonWorkspace()
+  private var explanationOverlay: ExplanationOverlay? { lessons.current }
   private var explanationRequestDisplay: (generation: UInt64, displayID: CGDirectDisplayID)?
   private let hotkey = HotkeyService()
   private let captureHotkey = HotkeyService()
@@ -85,10 +85,8 @@ import SwiftUI
     model.onGeneratedImage = { [weak self] picture in
       guard let self, let screen = self.boundExplanationDisplay(),
         let image = NSImage(data: picture.pngData) else { return false }
-      self.explanationOverlay?.dismiss()
-      return self.generatedImageCard.present(image: image, title: picture.title, on: screen)
+      return self.lessons.present(image: image, title: picture.title, on: screen)
     }
-    model.onDismissGeneratedImage = { [weak self] in self?.generatedImageCard.dismiss() }
     model.isScenePresentationVisible = { [weak self] documentID in
       guard let self else { return false }
       return self.explanationOverlay?.isVisible(documentID: documentID) == true
@@ -310,6 +308,7 @@ import SwiftUI
     shell = CompanionShell(
       model: model, observePointer: !acceptanceMode,
       onOpenWorkspace: { [weak self] in self?.openRequestedSurface() })
+    shell?.lessonWorkspace = lessons
     model.onPrepareScreenGuidance = { [weak self] generation, expectedPID in
       try Task.checkCancellation()
       guard let self, let shell = self.shell, self.model.taskGeneration == generation else {
@@ -317,8 +316,6 @@ import SwiftUI
       }
       self.utilityWindow?.orderOut(nil)
       self.explanationPanel?.orderOut(nil)
-      self.explanationOverlay?.dismiss()
-      self.generatedImageCard.dismiss()
       try await shell.prepareScreenGuidance(generation: generation, expectedPID: expectedPID)
     }
     model.onVoiceResponseSubmitted = { [weak self] source, destination in
@@ -590,7 +587,6 @@ import SwiftUI
           MainActor.assumeIsolated {
             self?.voiceShortcut.cancelActive(reason: .sessionInactive)
             self?.model.suspendGuidance()
-            self?.generatedImageCard.dismiss()
           }
         }.store(in: &voiceLifecycleSubscriptions)
       }
@@ -829,7 +825,7 @@ import SwiftUI
           listening: model.listening,
           pendingSpeech: model.voice.hasPendingSpeech,
           explanationVisible: model.presentingExplanation || explanationPanel?.isVisible == true
-            || generatedImageCard.isVisible
+            || !lessons.frames.isEmpty
             || model.explanationDisplayDocument.map {
               explanationOverlay?.isVisible(documentID: $0.id) == true
             } == true,
@@ -882,22 +878,19 @@ import SwiftUI
       return
     }
     guard let screen = boundExplanationDisplay() else { return }
-    generatedImageCard.dismiss()
     if model.replayedDrawingID == nil { unmountNotebookEditor() }
-    if explanationOverlay == nil {
-      explanationOverlay = ExplanationOverlay(model: model) { [weak self] in self?.model.stop() }
-      cursor?.lessonBoardFrames = { [weak self] in self?.explanationOverlay?.lessonFrames ?? [] }
-      explanationOverlay?.onWritingPoint = { [weak self] point, generation in
+    lessons.show(document: document, on: screen, model: model) { overlay in
+      cursor?.lessonBoardFrames = { [weak self] in self?.lessons.frames ?? [] }
+      overlay.onWritingPoint = { [weak self] point, generation in
         self?.cursor?.writeLesson(at: point, generation: generation)
       }
-      explanationOverlay?.onSceneFocusPoint = { [weak self] authority, point in
+      overlay.onSceneFocusPoint = { [weak self] authority, point in
         _ = self?.cursor?.visitSceneNode(authority: authority, point: point)
       }
-      explanationOverlay?.onSceneFocusEnded = { [weak self] authority in
+      overlay.onSceneFocusEnded = { [weak self] authority in
         self?.cursor?.cancelSceneNodeVisit(authority: authority)
       }
     }
-    explanationOverlay?.show(document: document, on: screen)
   }
 
   private func unmountNotebookEditor() {
@@ -922,7 +915,7 @@ import SwiftUI
 
   private func showExplanation(focus: Bool) {
     model.endExplanationPlaybackForEditing()
-    explanationOverlay?.dismiss()
+    explanationOverlay?.retainPresentation()
     if explanationPanel == nil {
       let display = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
       let panel = ExplanationPanel(
@@ -991,8 +984,7 @@ import SwiftUI
     cursor?.shutdown()
     screenGuidance?.shutdown()
     manualGuidanceControls?.shutdown()
-    explanationOverlay?.shutdown()
-    generatedImageCard.dismiss()
+    lessons.clear()
     shell?.shutdown()
     model.stop()
     model.runner.stop()

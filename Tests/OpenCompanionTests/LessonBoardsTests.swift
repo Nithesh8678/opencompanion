@@ -103,11 +103,86 @@ import Testing
       $0.identifier?.rawValue.hasPrefix("org.opencompanion.explanation.board.") == true
     }
     #expect(windows.count >= 2)
-    #expect(windows.allSatisfy { $0.ignoresMouseEvents && !$0.isKeyWindow })
+    #expect(windows.allSatisfy { !$0.ignoresMouseEvents && !$0.canBecomeKey && !$0.isKeyWindow })
     present([first], animated: false)
     #expect(boards.visiblePrefixes == [full[0]])
     boards.dismiss()
     #expect(boards.frames.isEmpty)
+    #expect(!boards.isWriting)
+  }
+
+  @Test func resizingKeepsUpperLeftFixedAndTitleReachableAcrossDisplays() {
+    let display = CGRect(x: -1480, y: -900, width: 1440, height: 840)
+    let start = CGRect(x: -730, y: -500, width: 400, height: 240)
+    let minimum = CGSize(width: 210, height: 140)
+    let large = LessonWindowChrome.resized(
+      start, by: CGPoint(x: 900, y: -900),
+      minimum: minimum, in: display)
+    #expect(large.minX == start.minX && large.maxY == start.maxY)
+    #expect(large.maxX == display.maxX && large.minY == display.minY)
+    let small = LessonWindowChrome.resized(
+      start, by: CGPoint(x: -900, y: 900),
+      minimum: minimum, in: display)
+    #expect(small.size == minimum)
+    #expect(small.minX == start.minX && small.maxY == start.maxY)
+    let moved = LessonWindowChrome.fitted(start.offsetBy(dx: -2200, dy: 1400), in: display)
+    #expect(moved.minX == display.minX && moved.maxY == display.maxY)
+  }
+
+  @Test func rewrappingPreservesTheWrittenGraphemeCount() throws {
+    let text = "A 👩🏽‍🚀 observes cafe\u{301} lights through the window."
+    for width: CGFloat in [180, 310, 480] {
+      let page = BoardPage(
+        notes: [.init(slot: 1, title: first.title, text: text)], width: width, compact: false)
+      let written: CGFloat = 23.5
+      let ink = try #require(page.ink(at: page.elapsed(forWrittenCount: written)))
+      let visible = page.lines[..<ink.row].reduce(ink.amount) { $0 + CGFloat($1.count) }
+      #expect(abs(visible - written) < 0.001)
+    }
+  }
+
+  @Test(
+    .enabled(if: ProcessInfo.processInfo.environment["OPENCOMPANION_TEST_MOUNTED_LESSON"] == "1"))
+  func closedBoardsStayClosedAndMovedBoardsKeepTheirFrame() throws {
+    _ = NSApplication.shared
+    let screen = try #require(NSScreen.main).visibleFrame
+    let stage = CGRect(x: screen.maxX - 430, y: screen.minY + 24, width: 410, height: 348)
+    let boards = LessonBoards()
+    defer { boards.dismiss() }
+    boards.present([first, second], beside: stage, visibleFrame: screen, animated: false)
+    func chrome(_ slot: Int) throws -> LessonWindowChrome {
+      let panel = try #require(
+        NSApp.windows.first {
+          $0.identifier?.rawValue == "org.opencompanion.explanation.board.\(slot)"
+            && $0.isVisible && boards.frames.contains($0.frame)
+        })
+      return try #require(
+        panel.contentView?.subviews.compactMap { $0 as? LessonWindowChrome }.first)
+    }
+    let firstHeader = try chrome(1)
+    let secondHeader = try chrome(2)
+    firstHeader.closeCanvas()
+    #expect(boards.frames.count == 1)
+    secondHeader.move(to: CGRect(x: screen.minX + 30, y: screen.minY + 70, width: 280, height: 215))
+    let manual = try #require(boards.frames.first)
+    secondHeader.toggleCollapse()
+    #expect(secondHeader.isCollapsed)
+    #expect(boards.frames.first?.height == LessonWindowChrome.height)
+    secondHeader.toggleCollapse()
+    #expect(boards.frames.first == manual)
+    secondHeader.toggleZoom()
+    #expect(boards.frames.first != manual)
+    secondHeader.toggleZoom()
+    #expect(boards.frames.first == manual)
+    let more = LessonNote(slot: 1, title: first.title, text: "A second point.")
+    boards.present(
+      [first, second, more], beside: stage.offsetBy(dx: 5, dy: 5),
+      visibleFrame: screen, animated: true)
+    boards.finishWriting()
+    #expect(boards.frames == [manual])
+    #expect(boards.visiblePrefixes == [second.title + "\n" + second.text])
+    secondHeader.closeCanvas()
+    #expect(!boards.hasPanels)
     #expect(!boards.isWriting)
   }
 }

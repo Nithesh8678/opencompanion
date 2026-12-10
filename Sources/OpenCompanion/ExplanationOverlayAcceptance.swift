@@ -63,7 +63,7 @@ import simd
       !visual.canBecomeKey, !clear.canBecomeKey, visual.sharingType == .none,
       clear.sharingType == .none, !visual.isOpaque,
       canvas.overlayTrayEnabled, canvas.layer?.backgroundColor?.alpha == 1,
-      visual.frame.contains(clear.frame),
+      !visual.frame.intersects(clear.frame),
       canvas.spatialStage?.allowsCameraControl == false,
       NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground
     else {
@@ -340,7 +340,7 @@ import simd
       "overlappingLabelPairs": 0,
       "emptyFirstGroupRemainedHidden": true, "visualWindowEntirelyClickThrough": false,
       "opaqueTrayBackdropVisible": backdropVisible,
-      "clearControlInsideTray": visual.frame.contains(clear.frame),
+      "clearControlOutsideTray": !visual.frame.intersects(clear.frame),
       "visualWindowClickThroughScope":
         "The visible bounded tray owns local input; no global scrolling is captured.",
       "clearControlBounded": [clear.frame.width, clear.frame.height],
@@ -433,7 +433,7 @@ import simd
     }
     controller.reconcileForAcceptance(
       pointer: pointer, modifiers: [.control, .option], buttons: [])
-    guard visual.ignoresMouseEvents, controller.diagnostics.phase == "passive" else {
+    guard !visual.ignoresMouseEvents, !canvas.overlaySurfaceInteractive, controller.diagnostics.phase == "passive" else {
       throw ProviderError.message("The voice modifier chord armed orbit.")
     }
     controller.reconcileForAcceptance(pointer: pointer, modifiers: .option, buttons: [])
@@ -516,7 +516,7 @@ import simd
     let cancelledCamera = camera.simdWorldTransform
     let dragEvents = canvas.overlayCameraDragEventCount
     canvas.mouseDragged(with: try orbitMouse(.leftMouseDragged, at: moved, canvas: canvas))
-    guard !canvas.isOverlayCameraDragging, visual.ignoresMouseEvents,
+    guard !canvas.isOverlayCameraDragging, !visual.ignoresMouseEvents, !canvas.overlaySurfaceInteractive,
       !canvas.overlayCameraArmed, camera.simdWorldTransform == cancelledCamera,
       canvas.overlayCameraDragEventCount == dragEvents
     else { throw ProviderError.message("Voice-chord cancellation admitted a queued orbit event.") }

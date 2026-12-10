@@ -7,15 +7,42 @@ import AppKit
   private var prefixes: [String: String] = [:]
   private var queue: [String] = []
   private var task: Task<Void, Never>?
+  private var strokes: [LessonStroke] = []
+  var tracePoint: ((CAShapeLayer, CGPoint) -> Void)?
+
+  /// The same pen owns outlines and lettering, so they cannot compete for the cursor.
+  func trace(_ layer: CAShapeLayer) {
+    guard strokes.count < 2, let stroke = LessonStroke(layer) else { return }
+    strokes.append(stroke)
+    run()
+  }
+
+  private func finishStrokes() {
+    for stroke in strokes { stroke.finish() }
+    strokes.removeAll()
+  }
   var paused: () -> Bool = { false }
   var draw: ((String, String) -> Void)?
   var finished: (() -> Void)?
   var isWriting: Bool { task != nil }
   func visible(_ id: String) -> String? { prefixes[id] }
 
+  /// Freeze a retained canvas in a complete, readable state without replaying it.
+  func finishWriting() {
+    guard isWriting else { return }
+    task?.cancel()
+    task = nil
+    finishStrokes()
+    queue.removeAll()
+    prefixes = targets
+    for (id, text) in targets { draw?(id, text) }
+    finished?()
+  }
+
   func reset() {
     task?.cancel()
     task = nil
+    finishStrokes()
     targets = [:]
     prefixes = [:]
     queue = []
@@ -41,12 +68,16 @@ import AppKit
       if prefixes[id] != text { queue.append(id) }
     }
     targets = next
-    guard task == nil, !queue.isEmpty else { return }
+    run()
+  }
+
+  private func run() {
+    guard task == nil, !queue.isEmpty || !strokes.isEmpty else { return }
     task = Task { @MainActor [weak self] in
       var current: String?
       while !Task.isCancelled {
         guard let self else { return }
-        guard let id = self.queue.first, let text = self.targets[id] else {
+        if self.queue.isEmpty && self.strokes.isEmpty {
           self.task = nil
           self.finished?()
           return
@@ -56,6 +87,16 @@ import AppKit
           try? await Task.sleep(for: .milliseconds(32))
           continue
         }
+        if let stroke = self.strokes.first {
+          current = nil
+          let now = CACurrentMediaTime()
+          let sample = stroke.advance(at: now)
+          if sample.finished { self.strokes.removeFirst() }
+          self.tracePoint?(stroke.layer, sample.point)
+          try? await Task.sleep(for: .milliseconds(12))
+          continue
+        }
+        guard let id = self.queue.first, let text = self.targets[id] else { continue }
         var prefix = self.prefixes[id] ?? ""
         let starting = current != id
         current = id
@@ -64,8 +105,8 @@ import AppKit
             contentsOf: text.dropFirst(prefix.count).prefix(max(1, (text.count + 54) / 55)))
           self.prefixes[id] = prefix
         }
-        self.draw?(id, prefix)
         if prefix == text { self.queue.removeFirst() }
+        self.draw?(id, prefix)
         try? await Task.sleep(for: .milliseconds(starting ? 230 : 29))
       }
     }
@@ -89,5 +130,119 @@ import AppKit
     return CGPoint(
       x: min(layer.bounds.width, rect.maxX),
       y: min(layer.bounds.height, rect.minY + font.ascender))
+  }
+}
+
+/// A diagram's visible stroke and cursor share the same arc-length parameter.
+/// Preserve the original path and authored fill, including on interruption.
+@MainActor private final class LessonStroke {
+  let layer: CAShapeLayer
+  let path: LessonInkPath
+  private let fill: CGColor?
+  private var start: CFTimeInterval?
+
+  init?(_ layer: CAShapeLayer) {
+    guard layer.lineWidth > 0, (layer.strokeColor?.alpha ?? 0) > 0,
+      let outline = layer.path, let path = LessonInkPath(outline)
+    else { return nil }
+    self.layer = layer
+    self.path = path
+    fill = layer.fillColor
+    paint(0)
+  }
+
+  func finish() { paint(1) }
+
+  func advance(at now: CFTimeInterval) -> (point: CGPoint, finished: Bool) {
+    let origin = start ?? now
+    start = origin
+    // Let the pointer arrive before the first mark, then accelerate and ease out.
+    let duration = min(0.95, max(0.42, path.length / 740))
+    let t = min(1, max(0, (now - origin - 0.21) / duration))
+    let progress = t * t * (3 - 2 * t)
+    paint(progress)
+    return (path.point(at: progress), t >= 1)
+  }
+
+  private func paint(_ progress: CGFloat) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.strokeEnd = progress
+    if let fill {
+      let amount = 0.14 + 0.86 * max(0, (progress - 0.6) / 0.4)
+      layer.fillColor = progress >= 1 ? fill : fill.copy(alpha: fill.alpha * amount)
+    }
+    CATransaction.commit()
+  }
+}
+
+/// Flatten native curves once. Pen lifts between subpaths add no phantom ink.
+struct LessonInkPath {
+  private struct Segment {
+    let from: CGPoint
+    let to: CGPoint
+    let start: CGFloat
+    let end: CGFloat
+  }
+  private let segments: [Segment]
+  let length: CGFloat
+
+  init?(_ path: CGPath) {
+    var pieces: [Segment] = []
+    var distance: CGFloat = 0
+    var last = CGPoint.zero
+    var origin = CGPoint.zero
+    func line(_ end: CGPoint) {
+      defer { last = end }
+      let span = hypot(end.x - last.x, end.y - last.y)
+      guard span > 0 else { return }
+      pieces.append(Segment(from: last, to: end, start: distance, end: distance + span))
+      distance += span
+    }
+    path.applyWithBlock { element in
+      guard pieces.count <= 4096 else { return }
+      let p = element.pointee.points
+      switch element.pointee.type {
+      case .moveToPoint:
+        last = p[0]
+        origin = last
+      case .addLineToPoint: line(p[0])
+      case .closeSubpath: line(origin)
+      case .addQuadCurveToPoint, .addCurveToPoint:
+        let a = last
+        for i in 1...16 {
+          let t = CGFloat(i) / 16
+          let b = Self.mix(a, p[0], t)
+          let c = Self.mix(p[0], p[1], t)
+          let d = Self.mix(b, c, t)
+          if element.pointee.type == .addCurveToPoint {
+            line(Self.mix(d, Self.mix(c, Self.mix(p[1], p[2], t), t), t))
+          } else {
+            line(d)
+          }
+        }
+      @unknown default: break
+      }
+    }
+    guard distance.isFinite, distance > 0, pieces.count <= 4096 else { return nil }
+    segments = pieces
+    length = distance
+  }
+
+  private static func mix(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+    CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+  }
+
+  func point(at fraction: CGFloat) -> CGPoint {
+    let distance = min(1, max(0, fraction)) * length
+    var low = 0
+    var high = segments.count - 1
+    while low < high {
+      let mid = (low + high) / 2
+      if segments[mid].end < distance { low = mid + 1 } else { high = mid }
+    }
+    let segment = segments[low]
+    return Self.mix(
+      segment.from, segment.to, (distance - segment.start) / (segment.end - segment.start))
   }
 }

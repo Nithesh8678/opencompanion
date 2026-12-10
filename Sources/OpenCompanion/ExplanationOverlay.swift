@@ -40,7 +40,8 @@ enum ExplanationOverlayLayout {
       x: visibleFrame.maxX - size.width - 20, y: visibleFrame.minY + 24,
       width: size.width, height: size.height)
     let clear = CGRect(
-      x: stage.maxX - clearSize.width - 10, y: stage.maxY - clearSize.height - 6,
+      x: (visibleFrame.midX - clearSize.width / 2).rounded(),
+      y: visibleFrame.maxY - clearSize.height - 6,
       width: clearSize.width, height: clearSize.height)
     return ExplanationOverlayFrames(stage: stage, clear: clear)
   }
@@ -88,11 +89,20 @@ enum ExplanationOverlayLayout {
 
   private func write(_ point: CGPoint?) {
     guard let generation = writingGeneration, generation == model?.taskGeneration else { return }
-    onWritingPoint?(point, generation)
+    onWritingPoint?(
+      chrome?.isCollapsed == true && boards.isWriting == false ? nil : point, generation)
   }
   private var orbitController: ExplanationOrbitController?
-  private var orbitHint: NSTextField?
-  private var titleLabel: NSTextField?
+  private weak var chrome: LessonWindowChrome?
+  var onPanelsChanged: (() -> Void)?
+  var initialPlacement: ((CGRect, CGRect) -> CGRect)?
+  private var retained = false
+  private var spatial = false
+  var hasPanels: Bool { visualPanel != nil || boards.hasPanels }
+  var ownsTurn: Bool {
+    !retained && writingGeneration != nil && writingGeneration == model?.taskGeneration
+  }
+  private var retainedGeneration: UInt64 = 0
   private let observeOrbitInput: Bool
   private var subscriptions = Set<AnyCancellable>()
   private var refreshScheduled = false
@@ -125,6 +135,10 @@ enum ExplanationOverlayLayout {
     NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
       .sink { [weak self] _ in
         MainActor.assumeIsolated {
+          if let self, self.onPanelsChanged != nil {
+            self.rehome()
+            return
+          }
           self?.revokeUnavailableSurface()
           self?.dismiss()
         }
@@ -142,8 +156,12 @@ enum ExplanationOverlayLayout {
           } else {
             self.availability.sessionActive = false
           }
-          self.revokeUnavailableSurface()
-          self.dismiss()
+          if self.onPanelsChanged != nil {
+            self.orbitController?.refresh()
+          } else {
+            self.revokeUnavailableSurface()
+            self.dismiss()
+          }
         }
       }.store(in: &subscriptions)
     }
@@ -156,9 +174,79 @@ enum ExplanationOverlayLayout {
           } else {
             self.availability.sessionActive = true
           }
+          self.orbitController?.refresh()
+          self.scheduleRefresh()
         }
       }.store(in: &subscriptions)
     }
+  }
+
+  private func rehome() {
+    guard let panel = visualPanel, let screen = panel.screen ?? NSScreen.main else { return }
+    let area = screen.visibleFrame
+    if !area.contains(panel.frame) {
+      panel.setFrame(LessonWindowChrome.fitted(panel.frame, in: area), display: true)
+    }
+    geometryChanged()
+  }
+
+  private func geometryChanged() {
+    displayID =
+      (visualPanel?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+      .uint32Value ?? displayID
+    orbitController?.refresh()
+    if chrome?.isCollapsed == true {
+      endSceneFocus()
+      if !boards.isWriting { write(nil) }
+    } else {
+      canvas?.requestSceneFocusReconciliation()
+    }
+    onPanelsChanged?()
+  }
+
+  /// Retain the rendered surface without letting a later turn drive its clock,
+  /// cursor, narration or note stream. The user can still move and orbit it.
+  func retainPresentation() {
+    guard !retained else { return }
+    retained = true
+    retainedGeneration = writingGeneration ?? 0
+    landingDelay?.cancel()
+    landingDelay = nil
+    endSceneFocus()
+    if let writingGeneration { onWritingPoint?(nil, writingGeneration) }
+    writingGeneration = nil
+    boards.onWritingPoint = nil
+    boards.finishWriting()
+    canvas?.onTimeChange = nil
+    canvas?.lessonWriter?.finishWriting()
+    if let canvas, let documentID {
+      canvas.configureClock(
+        documentID: documentID, time: canvas.currentTime, playing: false, speed: 1, seekRevision: 0)
+    }
+    orbitController?.refresh()
+  }
+
+  func stopOwnedLesson() {
+    if ownsTurn, let documentID {
+      model?.explanationSurfaceBecameUnavailable(documentID: documentID)
+    }
+  }
+
+  private func closeStage() {
+    let stopLesson = ownsTurn
+    retainPresentation()
+    orbitController?.shutdown()
+    orbitController = nil
+    canvas?.stopDisplayLink()
+    canvas = nil
+    visualPanel?.orderOut(nil)
+    visualPanel?.contentView = nil
+    visualPanel?.close()
+    visualPanel = nil
+    if stopLesson, let documentID {
+      model?.explanationSurfaceBecameUnavailable(documentID: documentID)
+    }
+    onPanelsChanged?()
   }
 
   func isVisible(documentID: String) -> Bool {
@@ -168,6 +256,7 @@ enum ExplanationOverlayLayout {
   func show(document: SceneDocument, on screen: NSScreen) {
     dismiss()
     guard availability.canPresent else { return }
+    retained = false
     documentID = document.id
     if let model, model.replayedDrawingID != nil { replayGeneration = model.taskGeneration }
     presentationLease = UUID()
@@ -198,34 +287,31 @@ enum ExplanationOverlayLayout {
       self.write(point)
       if point == nil { self.scheduleRefresh() }
     }
-    let visual = Self.makeVisualPanel(frame: frames.stage, canvas: view)
-    let clear = Self.makeClearPanel(frame: frames.clear) { [weak self] in
-      self?.clearPresentation(lease: lease, documentID: document.id)
-    }
+    let stage = initialPlacement?(frames.stage, screen.visibleFrame) ?? frames.stage
+    let visual = Self.makeVisualPanel(frame: stage, canvas: view)
+    let clear =
+      onPanelsChanged == nil
+      ? Self.makeClearPanel(frame: frames.clear) { [weak self] in
+        self?.clearPresentation(lease: lease, documentID: document.id)
+      } : nil
     canvas = view
     visualPanel = visual
     clearPanel = clear
     view.onSceneFocusProjectionChanged = { [weak self] projection in
       self?.publishSceneFocus(projection)
     }
-    let title = NSTextField(labelWithString: String(document.title.prefix(100)))
-    title.font = .systemFont(ofSize: 12, weight: .semibold)
-    title.textColor = .white
-    title.lineBreakMode = .byTruncatingTail
-    title.frame = CGRect(x: 14, y: 6, width: max(1, view.bounds.width - 108), height: 18)
-    title.autoresizingMask = [.width]
-    title.setAccessibilityIdentifier("explanation.title")
-    view.addSubview(title)
-    titleLabel = title
-    let hint = NSTextField(labelWithString: "Two-finger swipe to rotate")
-    hint.font = .systemFont(ofSize: 10, weight: .medium)
-    hint.textColor = NSColor(white: 0.68, alpha: 1)
-    hint.lineBreakMode = .byTruncatingTail
-    hint.frame = CGRect(x: 14, y: 24, width: max(1, view.bounds.width - 108), height: 15)
-    hint.autoresizingMask = [.width]
-    hint.setAccessibilityIdentifier("explanation.orbit.hint")
-    view.addSubview(hint)
-    orbitHint = hint
+    boards.onChange = { [weak self] in self?.onPanelsChanged?() }
+    chrome = LessonWindowChrome.install(
+      on: visual, title: document.title,
+      minimumSize: CGSize(width: 300, height: 210),
+      onClose: { [weak self] in
+        guard let self, self.presentationLease == lease else { return }
+        if self.onPanelsChanged == nil {
+          self.clearPresentation(lease: lease, documentID: document.id)
+        } else {
+          self.closeStage()
+        }
+      }, onGeometryChange: { [weak self] in self?.geometryChanged() })
     view.setAccessibilityHelp(
       "Swipe with two fingers over this card to rotate the 3D model. Option and drag is also available. Control and Option starts voice."
     )
@@ -241,18 +327,19 @@ enum ExplanationOverlayLayout {
           ].contains(model.voiceInputState)
       },
       onPhaseChange: { [weak self] phase in
-        guard let self, let hint = self.orbitHint else { return }
+        guard let self, let hint = self.chrome, self.spatial else { return }
         if phase != .passive { self.endSceneFocus() }
         switch phase {
-        case .passive: hint.stringValue = "Two-finger swipe to rotate"
-        case .armed: hint.stringValue = "Option + drag to rotate"
-        case .dragging: hint.stringValue = "Rotating · release Option to finish"
-        case .scrolling: hint.stringValue = "Rotating · two-finger swipe"
+        case .passive: hint.subtitle = "Two-finger swipe to rotate"
+        case .armed: hint.subtitle = "Option + drag to rotate"
+        case .dragging: hint.subtitle = "Rotating · release Option to finish"
+        case .scrolling: hint.subtitle = "Rotating · two-finger swipe"
         }
       })
     refresh()
     visual.orderFrontRegardless()
-    clear.orderFrontRegardless()
+    clear?.orderFrontRegardless()
+    onPanelsChanged?()
     // Visibility starts the native clock only after the view is on screen.
     refresh()
   }
@@ -264,6 +351,7 @@ enum ExplanationOverlayLayout {
     submittedNotes = []
     canvas?.lessonWriter?.reset()
     boards.onWritingPoint = nil
+    boards.onChange = nil
     boards.dismiss()
     if let writingGeneration { onWritingPoint?(nil, writingGeneration) }
     writingGeneration = nil
@@ -271,8 +359,8 @@ enum ExplanationOverlayLayout {
     cancelFocusReconciliation()
     orbitController?.shutdown()
     orbitController = nil
-    orbitHint = nil
-    titleLabel = nil
+    chrome = nil
+    spatial = false
     documentID = nil
     replayGeneration = nil
     presentationLease = nil
@@ -372,7 +460,7 @@ enum ExplanationOverlayLayout {
     guard narratedFocus?.authority == authority, presentationLease == authority.presentationLease,
       availability.canPresent, let model, model.explanationFocusIsCurrent(authority),
       let visualPanel, visualPanel.isVisible, let canvas, canvas.window === visualPanel,
-      !canvas.isHiddenOrHasHiddenAncestor,
+      chrome?.isCollapsed != true, !canvas.isHiddenOrHasHiddenAncestor,
       canvas.renderedDocumentID == authority.documentID,
       canvas.renderedDocumentRevision == authority.documentRevision,
       orbitController?.diagnostics.phase == "passive"
@@ -456,7 +544,7 @@ enum ExplanationOverlayLayout {
   }
 
   private func scheduleRefresh() {
-    guard documentID != nil, !refreshScheduled else { return }
+    guard !retained, documentID != nil, !refreshScheduled else { return }
     refreshScheduled = true
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
@@ -467,11 +555,16 @@ enum ExplanationOverlayLayout {
 
   private func refresh() {
     guard let documentID, let model else { return }
+    if retained { return }
+    if onPanelsChanged != nil, canvas != nil, writingGeneration != model.taskGeneration {
+      retainPresentation()
+      return
+    }
     let activeReplay = model.replayedDrawingID == nil ? nil : model.taskGeneration
     guard replayGeneration == activeReplay, let document = model.explanationDisplayDocument,
       document.id == documentID
     else {
-      dismiss()
+      if onPanelsChanged != nil, canvas != nil { retainPresentation() } else { dismiss() }
       return
     }
     if let owned = narratedFocus, !model.explanationFocusIsCurrent(owned.authority) {
@@ -488,13 +581,15 @@ enum ExplanationOverlayLayout {
       }
       return
     }
-    titleLabel?.stringValue = String(document.title.prefix(100))
+    if chrome?.title != document.title { chrome?.title = document.title }
     let spatial = document.nodes.contains { $0.kind == .mesh && $0.spatial3D != nil }
-    if orbitHint?.isHidden == spatial {
-      orbitHint?.isHidden = !spatial
-      canvas.setAccessibilityHelp(spatial
-        ? "Swipe with two fingers over this card to rotate the 3D model. Option and drag is also available. Control and Option starts voice."
-        : "Illustrated explanation. Control and Option starts voice.")
+    if self.spatial != spatial {
+      self.spatial = spatial
+      chrome?.subtitle = spatial ? "Two-finger swipe to rotate" : nil
+      canvas.setAccessibilityHelp(
+        spatial
+          ? "Swipe with two fingers over this card to rotate the 3D model. Option and drag is also available. Control and Option starts voice."
+          : "Illustrated explanation. Control and Option starts voice.")
     }
     if replayGeneration != nil {
       // The fresh overlay owns this clock. Seeking an old answer must never
@@ -510,22 +605,27 @@ enum ExplanationOverlayLayout {
         playing: model.playing && !document.animations.isEmpty,
         speed: model.speed, seekRevision: model.seekRevision)
     }
+    canvas.lessonFocusID = model.explanationPresentation?.focusID
     let submitted = canvas.render(
       document, time: canvas.currentTime, selectedID: nil,
       presentationGeneration: model.taskGeneration)
+    chrome?.bringToFront()
     orbitController?.refresh()
     // This acknowledges native render submission on a mounted visible surface,
     // not GPU completion or acoustic playback. Do not acknowledge pre-mount.
     if submitted, visualPanel?.isVisible == true, let presentation = model.explanationPresentation,
       presentation.document == document
     {
-      if presentation.generation == writingGeneration, presentation.generation == model.taskGeneration {
+      if presentation.generation == writingGeneration,
+        presentation.generation == model.taskGeneration
+      {
         prepareWriting(presentation)
         if landingDelay == nil, canvas.lessonWriter?.isWriting != true,
           let panel = visualPanel, let screen = panel.screen
         {
           submittedNotes = presentation.notes
-          boards.present(presentation.notes, beside: panel.frame, visibleFrame: screen.visibleFrame,
+          boards.present(
+            presentation.notes, beside: panel.frame, visibleFrame: screen.visibleFrame,
             animated: true)
         }
       }
@@ -535,18 +635,16 @@ enum ExplanationOverlayLayout {
 
   private func orbitAuthority() -> ExplanationOrbitState.Authority? {
     guard let lease = presentationLease, let documentID, let displayID, let model,
-      model.explanationDisplayDocument?.id == documentID,
-      model.explanationDisplayDocument?.nodes.contains(where: {
-        $0.kind == .mesh && $0.spatial3D?.geometry != nil
-      })
-        == true,
+      spatial, chrome?.isCollapsed != true,
+      retained || model.explanationDisplayDocument?.id == documentID,
       NSScreen.screens.contains(where: {
         ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
           == displayID
       })
     else { return nil }
     return .init(
-      lease: lease, documentID: documentID, generation: model.taskGeneration, displayID: displayID)
+      lease: lease, documentID: documentID,
+      generation: retained ? retainedGeneration : model.taskGeneration, displayID: displayID)
   }
 
   var orbitDiagnostics: ExplanationOrbitDiagnostics? { orbitController?.diagnostics }
@@ -566,18 +664,21 @@ enum ExplanationOverlayLayout {
     self.action = action
     super.init(frame: frame)
     wantsLayer = true
-    layer?.backgroundColor = NSColor(white: 0.20, alpha: 1).cgColor
-    layer?.cornerRadius = 8
+    layer?.backgroundColor = NSColor(white: 0.055, alpha: 0.98).cgColor
+    layer?.cornerRadius = frame.height / 2
     let button = ExplanationClearButton(title: "Clear", target: self, action: #selector(clear))
+    button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+    button.imagePosition = .imageLeading
+    button.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
     button.frame = bounds
     button.autoresizingMask = [.width, .height]
     button.isBordered = false
-    button.font = .systemFont(ofSize: 11, weight: .medium)
+    button.font = .systemFont(ofSize: 12, weight: .semibold)
     button.contentTintColor = .white
     button.setAccessibilityIdentifier("explanation.clear")
     button.setAccessibilityLabel("Clear explanation")
     button.setAccessibilityHelp(
-      "Stop this response and hide the visual. Keep its notebook document.")
+      "Clear all floating lessons and pictures. Saved documents stay in your library.")
     addSubview(button)
   }
 

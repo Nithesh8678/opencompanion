@@ -77,7 +77,7 @@ import Foundation
       guard
         let panel = NSApp.windows.first(where: {
           $0.identifier?.rawValue == "org.opencompanion.picture" && $0.isVisible
-        }), panel.ignoresMouseEvents, let view = panel.contentView,
+        }), !panel.ignoresMouseEvents, let view = panel.contentView,
         let imageView = view.subviews.compactMap({ $0 as? NSImageView }).first,
         imageView.imageScaling == .scaleProportionallyUpOrDown,
         let image = imageView.image, image.size.width > 0, image.size.height > 0,
@@ -128,14 +128,18 @@ import Foundation
       receipt["mountedImageMatchesProviderPixels"] = true
       guard colors.count >= 4 else { throw Failure.panelImageAreaBlank }
       model.stop()
+      guard panel.isVisible, let clear = NSApp.windows.first(where: {
+        $0.identifier?.rawValue == "org.opencompanion.explanation.clear" && $0.isVisible
+      }), let button = clear.contentView?.subviews.first as? NSButton else { throw Failure.clearDidNotDismiss }
+      button.performClick(nil)
       guard !panel.isVisible,
         !NSApp.windows.contains(where: {
-          $0.identifier?.rawValue == "org.opencompanion.picture.clear" && $0.isVisible
+          $0.identifier?.rawValue == "org.opencompanion.explanation.clear" && $0.isVisible
         })
       else {
-        throw Failure.stopDidNotDismiss
+        throw Failure.clearDidNotDismiss
       }
-      receipt["stopDismissedBothPanels"] = true
+      receipt["clearDismissedBothPanels"] = true
     } catch {
       let reason =
         (error as? Failure)?.rawValue
@@ -148,7 +152,7 @@ import Foundation
 
   private enum Failure: String, Error {
     case turnDeadline, providerOrHostFailed, imageDeliveryIncomplete, mountedImageMismatch
-    case panelRasterUnavailable, panelImageAreaBlank, stopDidNotDismiss
+    case panelRasterUnavailable, panelImageAreaBlank, clearDidNotDismiss
   }
 
   private static func fingerprint(_ image: NSImage) -> Data? {

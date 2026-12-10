@@ -3502,7 +3502,9 @@ struct ResponseInputPlan: Sendable {
     let captionAvailable = onNarrationCaptionStarted?(text, context, false) == true
     beginExplanationFocus(context: context)
     if !captionAvailable {
-      completeExplanationCaption(context: context)
+      // Even with both speech and captions disabled the pen may still be
+      // constructing this step. Use the same bounded visual completion gate.
+      finishSpokenLesson(context)
     }
   }
 

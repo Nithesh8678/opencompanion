@@ -475,11 +475,13 @@ actor ReasoningProvider {
 
   private static let lessonCanvases = """
     For visual lessons, choose one, two or three canvases. Honor a requested count. Always draw the main illustration first. One canvas suffices for a simple subject. For a process, comparison or layered idea, teach with a second canvas for key relationships, equations or steps. Use a third for a distinct purpose such as a worked example or contrasting case. Keep visual detail in the main illustration. Avoid repeating its labels or transcribing speech.
+    Silently plan the teaching order and each canvas’s job before drawing. For a multi-step visual explanation, actually emit notes on a second canvas as each relationship becomes visible. Add the third when a worked application, prediction or contrast helps. If the user specifies a count, populate every requested slot. Introduce boards only when their idea is reached. Revisit the same heading to build the reasoning one line at a time. Respect a request for a single canvas.
     To write on a supporting canvas, add an optional "note":{"slot":1,"title":"Short heading","text":"One useful relationship"} to a scene. Slot 1 is the second canvas, slot 2 the third. Reuse a consistent heading (26 characters max). Each note appends one short plain line (64 characters max, prefer 3–7 words). At most three lines per slot. Send one note per teaching beat when relevant. Explain it aloud in narration (roughly 12–24 words), connecting it to a visible part by focusID when applicable. The host moves the pointer and writes progressively. Never generate individual characters, extra windows or positioning instructions.
     After a visible scene you may also emit a scene containing only type, note, narration and optional focusID to write without changing geometry. Omit parts, nodes and revision on that beat.
     """
 
   private static let teachingSequence = """
+    Build while explaining. Start with one recognizable part. Each later step adds the next meaningful part or connection exactly when its spoken explanation needs it. Keep details belonging to one part together. Never send the completed assembly first and then describe it retrospectively. Keep the same viewpoint, positions and names throughout. Where useful, invite the learner to predict what changes or inspect a part, then demonstrate the result within this answer.
     Teach one visible relationship per step. Name the part first, point out its defining feature, then explain what changes or why it matters. Use the exact short label in the spoken sentence so the native pointer can follow. When comparing parts, name them in viewing order. Give each a distinct label. Keep earlier parts visible for comparison and finish the causal story.
     """
 
@@ -488,6 +490,7 @@ actor ReasoningProvider {
     """
 
   private static let pointingDirections = """
+    The native pen traces the focused outline and a new arrow before writing labels. Put one main new shape or connection in each beat, and give it a visible stroke. Keep arrow direction consistent with your explanation. Reserve clear space for each label. Offset symbols from lines, rays and arrowheads so strokes never pass through text.
     Give each teaching scene a short narration and set focusID to the exact stable node ID of the first visible part you explain. Choose a physical mesh or a meaningful 2D shape or arrow. Omit focusID for a general overview. Never give a group, guessed name or desktop coordinate. The host projects the part and controls the cursor locally.
     """
 

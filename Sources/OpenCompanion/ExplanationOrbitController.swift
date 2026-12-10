@@ -384,7 +384,8 @@ struct ExplanationOrbitDiagnostics: Codable, Sendable {
     canvas?.overlayCameraArmed = accepts
     let surface = surfaceAvailable
     canvas?.overlaySurfaceInteractive = surface
-    panel?.ignoresMouseEvents = !surface
+    // The title bar and resize grip remain usable for flat and collapsed cards.
+    panel?.ignoresMouseEvents = !surface && canvas?.subviews.contains(where: { $0 is LessonWindowChrome }) != true
     if state.phase != .scrolling { cancelScrollTimer() }
     let phaseChanged = state.phase != lastPhase
     lastPhase = state.phase

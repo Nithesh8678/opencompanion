@@ -28,8 +28,8 @@ struct ExplanationOverlayLayoutTests {
     #expect(abs(frames.stage.width / frames.stage.height - 900.0 / 560.0) < 0.000_001)
     #expect(frames.stage.maxX == display.maxX - 20)
     #expect(frames.stage.minY == display.minY + 24)
-    #expect(frames.stage.contains(frames.clear))
-    #expect(frames.clear.minY >= frames.stage.maxY - ExplanationOverlayLayout.headerHeight)
+    #expect(frames.clear.midX == display.midX)
+    #expect(frames.clear.maxY == display.maxY - 6)
     #expect(frames.clear.size == CGSize(width: 74, height: 32))
   }
 
@@ -39,7 +39,7 @@ struct ExplanationOverlayLayoutTests {
       ExplanationOverlayLayout.frames(
         documentSize: CGSize(width: 560, height: 900), visibleFrame: display))
     #expect(display.contains(frames.stage) && display.contains(frames.clear))
-    #expect(frames.stage.contains(frames.clear))
+    #expect(frames.clear.midX == display.midX)
     #expect(frames.stage.width >= 260)
     #expect(frames.stage.width > 0 && frames.stage.height > 0)
   }

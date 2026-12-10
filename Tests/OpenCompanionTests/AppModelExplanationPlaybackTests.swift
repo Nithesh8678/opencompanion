@@ -257,6 +257,28 @@ import Testing
     #expect(finished == [queued.context])
   }
 
+  @Test func silentLessonAlsoWaitsForThePenBeforeTheNextVisual() async throws {
+    let fixture = Fixture()
+    let model = fixture.model
+    defer { model.stop() }
+    model.configuration.speechEnabled = false
+    model.onNarrationCaptionStarted = { _, _, _ in false }
+    var pending = true
+    model.lessonWritingPending = { pending }
+    try fixture.accept(1, narration: "The source.")
+    let first = try #require(model.explanationPresentation)
+    try fixture.accept(2, narration: "The outlet.")
+    model.acknowledgeExplanationRenderSubmitted(first)
+    #expect(model.explanationPresentation == first)
+    #expect(fixture.utterances.isEmpty)
+    pending = false
+    let deadline = ContinuousClock.now + .seconds(2)
+    while model.explanationPresentation == first && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(model.explanationPresentation?.document.revision == 2)
+  }
+
   @Test func stalledWritingHasABoundedDeadline() {
     let model = AppModel(acceptanceMode: true)
     defer { model.stop() }

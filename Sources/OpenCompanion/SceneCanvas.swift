@@ -252,18 +252,28 @@ struct SceneCanvas: NSViewRepresentable {
   private var lastObservedDisplayCallback: Double?
   private var labelReveal = SpatialLabelReveal()
   private(set) var lessonWriter: LessonLabelWriter?
+  var lessonFocusID: String?
 
   func enableLessonWriting(paused: @escaping () -> Bool, point: @escaping (CGPoint?) -> Void) {
     let writer = LessonLabelWriter()
     writer.paused = paused
     writer.finished = { point(nil) }
+    writer.tracePoint = { [weak self] shape, tip in
+      guard let self, !self.shouldReduceMotion, shape.superlayer != nil,
+        let root = self.layer, let window = self.window, window.isVisible else { return }
+      // Convert on each sample so dragging or resizing cannot detach the pen.
+      let local = shape.convert(tip, to: root)
+      guard self.bounds.contains(local) else { return }
+      point(window.convertPoint(toScreen: self.convert(local, to: nil)))
+    }
     writer.draw = { [weak self] id, prefix in
       guard let self, let text = self.nodeLayers[id] as? CATextLayer else { return }
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       text.string = prefix
       CATransaction.commit()
-      guard !self.shouldReduceMotion, !text.isHidden, text.opacity > 0, let root = self.layer,
+      guard self.lessonWriter?.isWriting == true, !self.shouldReduceMotion,
+        !text.isHidden, text.opacity > 0, let root = self.layer,
         let window = self.window, window.isVisible else { return }
       let local = text.convert(LessonLabelWriter.tip(in: text, prefix: prefix), to: root)
       guard self.bounds.contains(local) else { return }
@@ -348,13 +358,15 @@ struct SceneCanvas: NSViewRepresentable {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
   override func hitTest(_ point: NSPoint) -> NSView? {
-    if presentation == .editor { return super.hitTest(point) }
+    let hit = super.hitTest(point)
+    if presentation == .editor { return hit }
+    if let chrome = LessonWindowChrome.interactiveHit(hit) { return chrome }
     if overlaySurfaceInteractive {
       let local = convert(point, from: superview)
       guard bounds.contains(local) else { return nil }
       // Let the tray's native header controls receive clicks. SceneKit input
       // stays routed through this host so it cannot edit/zoom a passive scene.
-      return super.hitTest(point) is NSControl ? super.hitTest(point) : self
+      return hit is NSControl ? hit : self
     }
     guard overlayCameraArmed else { return nil }
     let local = convert(point, from: superview)
@@ -393,6 +405,7 @@ struct SceneCanvas: NSViewRepresentable {
         Task { @MainActor in
           guard let self else { return }
           if self.shouldReduceMotion {
+            self.lessonWriter?.finishWriting()
             self.layer?.removeAllAnimations()
             for node in self.nodeLayers.values { node.removeAllAnimations() }
             for node in self.meshNodes.values { node.removeAllAnimations() }
@@ -636,6 +649,9 @@ struct SceneCanvas: NSViewRepresentable {
     displayRenderCount = min(1_000_000, displayRenderCount + 1)
     renderSubmissionSerial &+= 1
     let documentChanged = self.document != document
+    let previousIDs: Set<String> =
+      documentChanged && lessonWriter != nil && self.document.id == document.id
+      ? Set(self.document.nodes.map(\.id)) : []
     self.document = document
     selection = selectedID
     self.poses = poses
@@ -744,7 +760,19 @@ struct SceneCanvas: NSViewRepresentable {
       target.borderColor = NSColor.systemBlue.cgColor
     }
     // Wait until every sibling shape has its new path, fill and stacking order.
-    if documentChanged { refreshFlatLabelInk() }
+    if documentChanged {
+      refreshFlatLabelInk()
+      // Trace only the explained part and a newly drawn directional link.
+      // Decorative details stay together, even on very dense illustrations.
+      if let lessonWriter, !shouldReduceMotion, presentation == .passiveOverlay {
+        let fresh = nodes.filter { !previousIDs.contains($0.id) && $0.opacity > 0 }
+        let focus = fresh.first { $0.id == lessonFocusID }
+        let arrow = fresh.first { $0.kind == .arrow && $0.id != focus?.id }
+        for node in [focus, arrow].compactMap({ $0 }) {
+          if let shape = nodeLayers[node.id] as? CAShapeLayer { lessonWriter.trace(shape) }
+        }
+      }
+    }
     renderMeshes(nodes.filter(Self.isSpatialBody))
     CATransaction.commit()
     applyLayout()
@@ -863,7 +891,7 @@ struct SceneCanvas: NSViewRepresentable {
         guard let self, self.presentation == .passiveOverlay else { return false }
         return self.onOverlayScrollInteraction?(event) ?? false
       }
-      addSubview(view)
+      addSubview(view, positioned: .below, relativeTo: nil)
       stage = view
     }
     stage?.isHidden = drawing
@@ -877,6 +905,11 @@ struct SceneCanvas: NSViewRepresentable {
     // Create every body before attaching hierarchy; provider order may put a
     // child before its group. Typed transforms are local native 3D transforms.
     var addedMesh = false
+    // Give the narrated part the first entrance. Keep related detailing
+    // together within a short build, preserving authored transforms and orbit.
+    let entries = lessonWriter == nil || shouldReduceMotion ? [:] : Self.lessonEntries(
+      nodes.compactMap { $0.kind == .mesh && meshNodes[$0.id] == nil ? $0.id : nil },
+      focus: lessonFocusID)
     for source in nodes {
       if meshNodes[source.id] == nil {
         let node = SCNNode()
@@ -884,10 +917,14 @@ struct SceneCanvas: NSViewRepresentable {
         meshNodes[source.id] = node
         if source.kind == .mesh { addedMesh = true }
         if source.kind == .mesh, !shouldReduceMotion {
-          let fade = CABasicAnimation(keyPath: "opacity")
-          fade.fromValue = 0
-          fade.toValue = source.opacity
-          fade.duration = Self.partAppearanceDuration
+          let delay = entries[source.id] ?? 0
+          let duration = Self.partAppearanceDuration + delay
+          let fade = CAKeyframeAnimation(keyPath: "opacity")
+          fade.values = delay > 0 ? [0, 0, source.opacity] : [0, source.opacity]
+          fade.keyTimes = delay > 0 ? [0, NSNumber(value: delay / duration), 1] : [0, 1]
+          fade.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut),
+            count: delay > 0 ? 2 : 1)
+          fade.duration = duration
           node.addAnimation(fade, forKey: "partAppear")
         }
       }
@@ -962,20 +999,29 @@ struct SceneCanvas: NSViewRepresentable {
       cameraFitDocumentID = document.id
       cameraFitKeys = fitKeys
     }
-    if addedMesh && presentation == .passiveOverlay { checkNewMeshReadiness() }
+    if addedMesh && presentation == .passiveOverlay {
+      checkNewMeshReadiness(delay: entries.values.max() ?? 0)
+    }
+  }
+
+  static func lessonEntries(_ ids: [String], focus: String?) -> [String: TimeInterval] {
+    let order = ids.filter { $0 == focus } + ids.filter { $0 != focus }
+    let spacing = min(0.105, 0.43 / Double(max(1, order.count - 1)))
+    return Dictionary(
+      uniqueKeysWithValues: order.enumerated().map { ($0.element, Double($0.offset) * spacing) })
   }
 
   /// A streamed revision can add meshes without a window visibility change.
   /// SceneKit can miss all triangles before its first frame, even with motion
   /// reduced. Recheck negative results once after entry, keeping verified hits
   /// and the usual shared ray budget. Reading a projection never schedules work.
-  private func checkNewMeshReadiness() {
+  private func checkNewMeshReadiness(delay: TimeInterval = 0) {
     meshReadinessCheck?.cancel()
     let id = document.id
     let revision = document.revision
     let generation = labelGeneration
     meshReadinessCheck = Task { @MainActor [weak self, weak stage] in
-      do { try await Task.sleep(for: .seconds(Self.partAppearanceDuration + 0.07)) }
+      do { try await Task.sleep(for: .seconds(Self.partAppearanceDuration + delay + 0.07)) }
       catch { return }
       guard !Task.isCancelled, let self else { return }
       self.meshReadinessCheck = nil

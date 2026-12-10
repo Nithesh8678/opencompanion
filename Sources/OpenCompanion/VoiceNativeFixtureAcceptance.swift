@@ -114,6 +114,18 @@ enum VoiceNativeFixtureAcceptance {
     func report(_ name: String, _ start: TimeInterval) {
       print("\(name) \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms")
     }
+    // Transfer activation only to the disposable child we just launched.
+    let deadline = ContinuousClock.now + .seconds(5)
+    while child.isRunning, ContinuousClock.now < deadline {
+      if let practice = NSRunningApplication(processIdentifier: pid),
+        practice.bundleURL == Bundle.main.bundleURL
+      {
+        if practice.isActive { break }
+        NSApp.yieldActivation(to: practice)
+        _ = practice.activate(options: [.activateAllWindows])
+      }
+      try await Task.sleep(for: .milliseconds(80))
+    }
     try await check(.front)
     var start = ProcessInfo.processInfo.systemUptime
     _ = try await executor.type(pid: pid, text: "Public test note")

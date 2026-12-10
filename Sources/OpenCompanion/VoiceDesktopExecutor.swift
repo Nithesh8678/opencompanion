@@ -361,7 +361,11 @@ actor VoiceDesktopExecutor {
     try VoiceAX.check(pid, frame)
     try Task.checkCancellation()
     let action = confirm ? "AXConfirm" : "AXPress"
-    guard AXUIElementPerformAction(frame.elements[index], action as CFString) == .success else {
+    // AXPress may acknowledge only after the native button animation completes.
+    // This bounds a single call. A timeout must never trigger a second press.
+    let element = frame.elements[index]
+    AXUIElementSetMessagingTimeout(element, 0.8)
+    guard AXUIElementPerformAction(element, action as CFString) == .success else {
       throw VoiceDesktopFailure("The app did not confirm the action. Check it before retrying.")
     }
   }

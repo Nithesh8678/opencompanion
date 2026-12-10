@@ -72,6 +72,36 @@ struct VoiceDesktopExecutorTests {
     #expect(try goal.target(in: nodes) == 2)
   }
 
+  @Test func mediaSearchRevealsAccessibleNavigationAndExcludesBrowserAddress() throws {
+    let nodes = [
+      VoiceControl(role: "AXLink", label: "Open Search", press: true),
+      VoiceControl(role: "AXTextField", subrole: "AXSearchField", label: "Search or enter address"),
+      VoiceControl(role: "AXComboBox", label: "What would you like to listen to?"),
+      VoiceControl(role: "AXButton", label: "Search", press: true, enabled: false),
+    ]
+    #expect(try VoiceControlGoal.searchButton.target(in: nodes) == 0)
+    #expect(try VoiceControlGoal.mediaSearchField.target(in: nodes) == 2)
+    #expect(try VoiceControlGoal.searchField.target(in: nodes) == nil)
+  }
+
+  @Test func spokenMediaNeedsArtistEvidenceForPlayAndPause() throws {
+    let play = VoiceControlGoal.media("the Golden Hour song from Blue Echo", playing: false)
+    let pause = VoiceControlGoal.media("Golden Hour by Blue Echo", playing: true)
+    var nodes = [
+      VoiceControl(role: "AXButton", label: "Play Golden Hour by Other", press: true),
+      VoiceControl(role: "AXButton", label: "Pause", press: true),
+      VoiceControl(role: "AXButton", label: "Play Golden Hour (Live) by Blue Echo", press: true),
+      VoiceControl(role: "AXButton", label: "Play Golden Hour, Blue Echo", press: true),
+    ]
+    #expect(try play.target(in: nodes) == 3)
+    #expect(try pause.target(in: nodes) == nil)
+    nodes[3].label = "Pause Golden Hour by Blue Echo"
+    #expect(try play.target(in: nodes) == nil)
+    #expect(try pause.target(in: nodes) == 3)
+    nodes.append(nodes[3])
+    #expect(throws: VoiceDesktopFailure.self) { try pause.target(in: nodes) }
+  }
+
   @Test func resultAloneCannotAuthorizeDraftOrSend() throws {
     var nodes = [
       VoiceControl(role: "AXWindow", label: "Other"),

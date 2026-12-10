@@ -32,7 +32,7 @@ enum VoiceNativeFixtureAcceptance {
 
   // Only a one-byte assertion result crosses back to the parent. No UI values are logged.
   private enum Check: UInt8 {
-    case front = 1, note, search, played, draft, change, clear, sent
+    case front = 1, note, search, played, draft, change, clear, sent, music, requestedSong, nextSong
   }
 
   private static func readByte(_ file: FileHandle) async throws -> UInt8? {
@@ -61,6 +61,13 @@ enum VoiceNativeFixtureAcceptance {
         if ok { fixture.showResult() }
       case .played:
         ok = fixture.playCount == 1 && fixture.play.title == "Pause Copper Skies"
+      case .music:
+        fixture.showMusic()
+        ok = true
+      case .requestedSong:
+        ok = fixture.requestedSongPlaying
+      case .nextSong:
+        ok = fixture.nextSongPlaying
       case .draft:
         ok =
           fixture.message.stringValue == "Hello from the practice window"
@@ -116,10 +123,16 @@ enum VoiceNativeFixtureAcceptance {
     // The production parser, stability interval, session, foreground and AX checks run unchanged.
     let app = URL(fileURLWithPath: "/Applications/Practice Editor.app")
     let started = ProcessInfo.processInfo.systemUptime
+    var reopenCount = 0
     let launcher = VoiceAppLauncher(
       catalog: { [app] },
       launch: { url in
-        guard url == app, !child.isRunning else { throw VoiceDesktopFailure("Unexpected launch.") }
+        guard url == app else { throw VoiceDesktopFailure("Unexpected launch.") }
+        if child.isRunning {
+          try await check(.front)
+          reopenCount += 1
+          return child.processIdentifier
+        }
         try child.run()
         report("Partial to practice process start", started)
         let deadline = ContinuousClock.now + .seconds(5)
@@ -139,7 +152,14 @@ enum VoiceNativeFixtureAcceptance {
         url == app && child.isRunning && pid == child.processIdentifier
           && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
       })
-    let session = VoiceActionSession(launcher: launcher, desktop: executor)
+    let session = VoiceActionSession(
+      launcher: launcher, desktop: executor,
+      foreground: {
+        guard child.isRunning,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == child.processIdentifier
+        else { return nil }
+        return child.processIdentifier
+      })
     defer { session.cancel() }
     var reply: String?
     session.finished = { reply = $0 }
@@ -209,6 +229,47 @@ enum VoiceNativeFixtureAcceptance {
     } catch is VoiceDesktopFailure {}
     try await check(.sent)
     print("Rejected occupied editor, changed draft and approval replay.")
+
+    // Two distinct holds against the same app. Exercise automatic intent routing and
+    // the native session, with no model, personal application or network fallback.
+    try await check(.music)
+    let opened = try await speak("Open Practice Editor", session: session)
+    guard reopenCount == 1, opened == "Opened the app." else {
+      throw VoiceDesktopFailure("The separate open request did not reach the practice app.")
+    }
+    try await check(.front)
+    start = ProcessInfo.processInfo.systemUptime
+    let playback = try await speak("Play the yellow song from Coldplay", session: session)
+    try await check(.requestedSong)
+    guard playback == "The requested item now shows Pause." else {
+      throw VoiceDesktopFailure(
+        "The app did not verify playback after pressing the requested song.")
+    }
+    report("Separate follow-up to verified search, exact artist and simulated playback", start)
+    start = ProcessInfo.processInfo.systemUptime
+    _ = try await speak("Play Northern Lights by River Glass", session: session)
+    try await check(.nextSong)
+    report("Second artist using the same search field", start)
+  }
+
+  private static func speak(_ text: String, session: VoiceActionSession) async throws -> String {
+    guard
+      AutomaticRequest.route(text, policy: .resolve(text: text, screenGuidanceEnabled: true))
+        == .local
+    else { throw VoiceDesktopFailure("The practice request missed automatic native routing.") }
+    var response: String?
+    session.finished = { response = $0 }
+    session.begin()
+    session.partial(text)
+    session.released()
+    session.finish(text, final: true)
+    let deadline = ContinuousClock.now + .seconds(8)
+    while response == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard let response else { throw VoiceDesktopFailure("No follow-up action result.") }
+    print(response)
+    return response
   }
 
   private enum FixtureFailure: LocalizedError {
@@ -229,6 +290,12 @@ private final class VoicePracticeWindow: NSObject {
   private let send = NSButton(title: "Send", target: nil, action: nil)
   private(set) var playCount = 0
   private(set) var deliveries: [String] = []
+  private let reveal = NSButton(title: "Search", target: nil, action: nil)
+  private let otherArtist = NSButton(
+    title: "Play Yellow by Another Artist", target: nil, action: nil)
+  private let requested = NSButton(title: "Play Yellow by Coldplay", target: nil, action: nil)
+  private var revealCount = 0
+  private var selectedSongs: [String] = []
 
   override init() {
     super.init()
@@ -267,6 +334,66 @@ private final class VoicePracticeWindow: NSObject {
   }
 
   func showResult() { window.contentView?.addSubview(play) }
+
+  func showMusic() {
+    window.endEditing(for: nil)
+    window.title = "Practice music"
+    window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 260))
+    search.removeFromSuperview()
+    search.stringValue = ""
+    reveal.frame = NSRect(x: 24, y: 192, width: 120, height: 30)
+    reveal.target = self
+    reveal.action = #selector(revealSearch)
+    window.contentView?.addSubview(reveal)
+  }
+
+  private var correctQuery: Bool {
+    search.stringValue.caseInsensitiveCompare("yellow") == .orderedSame
+  }
+
+  var requestedSongPlaying: Bool {
+    revealCount == 1 && correctQuery && selectedSongs == ["Play Yellow by Coldplay"]
+      && requested.title == "Pause Yellow by Coldplay"
+  }
+
+  var nextSongPlaying: Bool {
+    search.stringValue == "Northern Lights"
+      && selectedSongs == ["Play Yellow by Coldplay", "Play Northern Lights by River Glass"]
+      && requested.title == "Pause Northern Lights by River Glass"
+  }
+
+  @objc private func revealSearch() {
+    revealCount += 1
+    reveal.removeFromSuperview()
+    search.frame = NSRect(x: 24, y: 192, width: 300, height: 26)
+    window.contentView?.addSubview(search)
+    // AX writes need not emit AppKit editing notifications. Poll only this owned
+    // field and publish results asynchronously, like a network-backed search.
+    Task { @MainActor in
+      let end = ContinuousClock.now + .seconds(5)
+      while !correctQuery && ContinuousClock.now < end {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      guard correctQuery else { return }
+      try await Task.sleep(for: .milliseconds(80))
+      for (index, button) in [otherArtist, requested].enumerated() {
+        button.frame = NSRect(x: 24, y: 136 - CGFloat(index) * 44, width: 310, height: 32)
+        button.target = self
+        button.action = #selector(selectSong(_:))
+        window.contentView?.addSubview(button)
+      }
+      while search.stringValue != "Northern Lights" && ContinuousClock.now < end {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      guard search.stringValue == "Northern Lights" else { return }
+      requested.title = "Play Northern Lights by River Glass"
+    }
+  }
+
+  @objc private func selectSong(_ sender: NSButton) {
+    selectedSongs.append(sender.title)
+    sender.title = sender.title.replacingOccurrences(of: "Play ", with: "Pause ")
+  }
 
   func changeDraft(_ text: String) {
     window.endEditing(for: nil)

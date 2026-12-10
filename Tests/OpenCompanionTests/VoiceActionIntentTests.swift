@@ -47,6 +47,29 @@ struct VoiceActionIntentTests {
     }
   }
 
+  @Test func spokenMediaSeparatesSearchTextFromArtistEvidence() {
+    let examples = [
+      ("Play the yellow song from Coldplay.", "yellow", "Coldplay"),
+      ("Please play the track called “Copper Skies” by The Dunes.", "Copper Skies", "The Dunes"),
+      ("Open Sound Station and play The Scientist by Coldplay", "The Scientist", "Coldplay"),
+      ("Play the Aurora track from the artist Blue Echo please", "Aurora", "Blue Echo"),
+      ("Play Letters from Home by The Coast", "Letters from Home", "The Coast"),
+      ("Play “Ég” by “Ása”", "Ég", "Ása"),
+    ]
+    for (words, title, artist) in examples {
+      let value = title + " by " + artist
+      #expect(VoiceActionIntent.parse(words) == .play(value))
+      #expect(VoiceMediaRequest(value).title == title)
+      #expect(VoiceMediaRequest(value).artist == artist)
+    }
+    #expect(VoiceActionIntent.parse("Play “Walking on Air”") == .play("Walking on Air"))
+    #expect(VoiceActionIntent.parse("Play Rain by Echo on Sound Station") == nil)
+    #expect(VoiceActionIntent.parse("Play Rain using Sound Station") == nil)
+    #expect(VoiceActionIntent.parse("Play Rain by Echo then send a message") == nil)
+    #expect(VoiceActionIntent.parse("Search for the yellow song from Coldplay")
+      == .search("the yellow song from Coldplay"))
+  }
+
   @Test func explicitTabPrefixesCanPrecedeOneTerminalCommand() {
     let utterance = "Open Sound Box and select the Library tab then search for Rain"
     #expect(VoiceActionIntent.plan(utterance) == [.select("Library"), .search("Rain")])

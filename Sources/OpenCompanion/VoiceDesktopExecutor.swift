@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import os
 
 struct VoiceSendReview: Identifiable, Sendable, Equatable {
   let id: UUID
@@ -44,7 +45,19 @@ struct VoiceControl: Equatable {
   var name: String { Self.key(label) }
   var field: Bool { ["AXTextArea", "AXTextField", "AXComboBox"].contains(role) }
   var search: Bool {
-    field && (subrole == "AXSearchField" || name == "search" || name.hasPrefix("search "))
+    guard field, !name.contains("address"), !name.contains("url bar"),
+      !name.contains("enter url"), !name.contains("website name")
+    else { return false }
+    return subrole == "AXSearchField" || name == "search" || name.hasPrefix("search ")
+      || name == "search…" || name == "search..."
+  }
+  var mediaSearch: Bool {
+    search
+      || (field
+        && name.range(
+          of:
+            #"^(?:find (?:music|a (?:song|track|podcast))|what (?:do|would) you (?:want|like) to (?:play|listen to))\??$"#,
+          options: .regularExpression) != nil)
   }
   var message: Bool {
     field && !search
@@ -56,7 +69,7 @@ struct VoiceControl: Equatable {
 }
 
 enum VoiceControlGoal {
-  case searchButton, searchField, editor, newDocument
+  case searchButton, searchField, mediaSearchField, editor, newDocument
   case navigate(String)
   case contact(String)
   case composer(String)
@@ -97,12 +110,16 @@ enum VoiceControlGoal {
     default: break
     }
     var rowText = [Int: Set<String>]()
-    if case .media = self {
+    let requestedMedia: VoiceMediaRequest?
+    if case .media(let query, _) = self {
+      requestedMedia = VoiceMediaRequest(VoiceControl.key(query))
       for i in nodes.indices where ["AXStaticText", "AXLink"].contains(nodes[i].role) {
         if let row = ancestor(i, roles: rows) {
           rowText[row, default: []].insert(nodes[i].name)
         }
       }
+    } else {
+      requestedMedia = nil
     }
     var matches = Set<Int>()
     for i in nodes.indices {
@@ -111,9 +128,15 @@ enum VoiceControlGoal {
       let button = n.role == "AXButton" && n.press
       switch self {
       case .searchButton:
-        if button && n.name == "search" { matches.insert(i) }
+        if n.press, ["AXButton", "AXLink", "AXTab"].contains(n.role),
+          ["search", "open search", "show search", "search…", "search..."].contains(n.name)
+        {
+          matches.insert(i)
+        }
       case .searchField:
         if n.search { matches.insert(i) }
+      case .mediaSearchField:
+        if n.mediaSearch { matches.insert(i) }
       case .newDocument:
         if button && n.name == "new document" { matches.insert(i) }
       case .editor:
@@ -150,23 +173,22 @@ enum VoiceControlGoal {
         {
           matches.insert(i)
         }
-      case .media(let query, let playing):
-        guard button else { continue }
+      case .media(_, let playing):
+        guard button, let requestedMedia, !requestedMedia.title.isEmpty else { continue }
         let verb = playing ? "pause" : "play"
-        if exact(verb + " " + query, i) { matches.insert(i) }
-        guard let row = ancestor(i, roles: rows), let labels = rowText[row] else { continue }
-        let requested = VoiceControl.key(query)
-        if n.name == verb && labels.contains(requested) { matches.insert(i) }
-        // Artist evidence must belong to this exact row, never the global player.
-        if let split = requested.range(of: " by ", options: .backwards) {
-          let title = String(requested[..<split.lowerBound])
-          let artist = String(requested[split.upperBound...])
-          if labels.contains(title), labels.contains(artist),
-            n.name == verb || n.name == verb + " " + title
-          {
-            matches.insert(i)
-          }
+        let title = requestedMedia.title
+        if n.name == verb + " " + requestedMedia.query { matches.insert(i) }
+        if let artist = requestedMedia.artist, !artist.isEmpty,
+          [", ", " – ", " - "].contains(where: { n.name == verb + " " + title + $0 + artist })
+        {
+          matches.insert(i)
         }
+        guard let row = ancestor(i, roles: rows), let labels = rowText[row],
+          labels.contains(title), n.name == verb || n.name == verb + " " + title
+        else { continue }
+        // Artist evidence must belong to this exact row, never the global player.
+        if let artist = requestedMedia.artist, !labels.contains(artist) { continue }
+        matches.insert(i)
       }
     }
     guard matches.count <= 1 else {
@@ -183,9 +205,18 @@ private struct VoiceAXFrame {
   var elements: [AXUIElement] = []
   var nodes: [VoiceControl] = []
 
-  func match(_ goal: VoiceControlGoal) throws -> (VoiceAXFrame, Int)? {
-    guard let i = try goal.target(in: nodes) else { return nil }
-    return (self, i)
+  func match(_ goal: VoiceControlGoal, inspectOnMiss pid: pid_t? = nil) throws -> (
+    VoiceAXFrame, Int
+  )? {
+    do {
+      guard let i = try goal.target(in: nodes) else { return nil }
+      return (self, i)
+    } catch let failure as VoiceDesktopFailure {
+      // Two equally labeled results may be distinguishable in the screenshot.
+      // Only callers still looking for a target can request this fallback.
+      guard let pid else { throw failure }
+      throw MissingVoiceControl(pid, failure.localizedDescription)
+    }
   }
 }
 
@@ -207,6 +238,22 @@ enum VoiceAX {
     return (value as! AXUIElement)
   }
 
+  // Chromium-based apps may expose only the window until an accessibility
+  // client requests their tree. This app-level hint grants no system permission.
+  // Some implementations support the setter without enumerating the attribute.
+  private static let lastTreeRequest = OSAllocatedUnfairLock(
+    initialState: (pid: pid_t(0), until: ContinuousClock.now))
+
+  private static func requestTree(_ app: AXUIElement, pid: pid_t) {
+    let shouldRequest = lastTreeRequest.withLock { last in
+      guard last.pid != pid || ContinuousClock.now >= last.until else { return false }
+      last = (pid, .now + .seconds(5))
+      return true
+    }
+    guard shouldRequest else { return }
+    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+  }
+
   static func window(_ pid: pid_t) throws -> AXUIElement {
     try Task.checkCancellation()
     guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else {
@@ -219,6 +266,7 @@ enum VoiceAX {
       AXUIElementGetPid(app, &actual) == .success, actual == pid
     else { throw VoiceDesktopFailure("Keep the requested app and its window in front.") }
     AXUIElementSetMessagingTimeout(app, 0.12)
+    requestTree(app, pid: pid)
     guard let window = element(app, "AXFocusedWindow") else { throw WaitingForWindow() }
     return window
   }
@@ -267,7 +315,7 @@ enum VoiceAX {
       var actions: CFArray?
       if enabled
         && [
-          "AXButton", "AXRadioButton", "AXTab", "AXRow", "AXListItem",
+          "AXButton", "AXLink", "AXRadioButton", "AXTab", "AXRow", "AXListItem",
           "AXTextField", "AXTextArea", "AXComboBox",
         ].contains(role)
       {
@@ -321,6 +369,16 @@ actor VoiceDesktopExecutor {
     let expires: ContinuousClock.Instant
   }
 
+  // Only replace a previous media query written by this executor, in the same
+  // field, while its value is unchanged. Never clear arbitrary user input.
+  private struct MediaSearch {
+    let pid: pid_t
+    let window: AXUIElement
+    let field: AXUIElement
+    let value: String
+    let expires: ContinuousClock.Instant
+  }
+  private var lastMediaSearch: MediaSearch?
   private var pending: Pending?
   private var busy = false
 
@@ -359,8 +417,10 @@ actor VoiceDesktopExecutor {
   {
     let deadline = ContinuousClock.now + .milliseconds(wait)
     repeat {
-      let frame = try await readyFrame(pid)
-      if let match = try frame.match(goal) { return match }
+      let inspect: pid_t?
+      if case .mediaSearchField = goal { inspect = pid } else { inspect = nil }
+      let frame = try await lookupFrame(pid, inspectOnMiss: inspect != nil)
+      if let match = try frame.match(goal, inspectOnMiss: inspect) { return match }
       if ContinuousClock.now >= deadline { return nil }
       try await Task.sleep(for: .milliseconds(65))
     } while true
@@ -383,10 +443,10 @@ actor VoiceDesktopExecutor {
 
   private func write(
     _ pid: pid_t, _ frame: VoiceAXFrame, _ index: Int, _ text: String,
-    goal: VoiceControlGoal
+    goal: VoiceControlGoal, replacing expected: String = ""
   ) throws {
     let field = frame.elements[index]
-    guard VoiceAX.attribute(field, "AXValue") as? String == "" else {
+    guard VoiceAX.attribute(field, "AXValue") as? String == expected else {
       throw VoiceDesktopFailure("I need a blank, readable field. Existing text stays untouched.")
     }
     try VoiceAX.check(pid, frame)
@@ -397,7 +457,7 @@ actor VoiceDesktopExecutor {
     guard CFEqual(frame.window, fresh.window), let current = try goal.target(in: fresh.nodes),
       CFEqual(field, fresh.elements[current]),
       let focused = VoiceAX.element(AXUIElementCreateSystemWide(), "AXFocusedUIElement"),
-      CFEqual(field, focused), VoiceAX.attribute(field, "AXValue") as? String == ""
+      CFEqual(field, focused), VoiceAX.attribute(field, "AXValue") as? String == expected
     else { throw VoiceDesktopFailure("The field changed or already contains text. I stopped.") }
     try VoiceAX.check(pid, fresh)
     try Task.checkCancellation()
@@ -409,32 +469,54 @@ actor VoiceDesktopExecutor {
     try VoiceAX.check(pid, fresh)
   }
 
-  private func enterSearch(_ pid: pid_t, _ query: String, initial: VoiceAXFrame) async throws {
+  private func enterSearch(
+    _ pid: pid_t, _ query: String, initial: VoiceAXFrame, media: Bool = false
+  ) async throws {
+    let goal: VoiceControlGoal = media ? .mediaSearchField : .searchField
     var current = initial
     try validate(query)
     var field: (VoiceAXFrame, Int)?
-    let ready = ContinuousClock.now + .milliseconds(1_500)
+    let ready = ContinuousClock.now + .milliseconds(media ? 240 : 1_500)
     repeat {
-      field = try current.match(.searchField)
+      try VoiceAX.check(pid, initial)
+      field = try current.match(goal, inspectOnMiss: media ? pid : nil)
       if field != nil { break }
-      if let (frame, button) = try current.match(.searchButton) {
+      if let (frame, button) = try current.match(.searchButton, inspectOnMiss: media ? pid : nil) {
         try press(pid, frame, button)
-        field = try await find(pid, .searchField, wait: 1_200)
+        field = try await find(pid, goal, wait: media ? 480 : 1_200)
         break
       }
       if ContinuousClock.now >= ready { break }
       try await Task.sleep(for: .milliseconds(80))
-      current = try await readyFrame(pid)
+      current = try await lookupFrame(pid, inspectOnMiss: media)
     } while true
     guard let (frame, index) = field else {
       throw MissingVoiceControl(pid, "Open a searchable view with one accessible search field.")
     }
+    try VoiceAX.check(pid, initial)
     let element = frame.elements[index]
-    if VoiceAX.attribute(element, "AXValue") as? String != query {
-      try write(pid, frame, index, query, goal: .searchField)
+    let previous = VoiceAX.attribute(element, "AXValue") as? String
+    if previous != query {
+      guard let previous else { throw MissingVoiceControl(pid, "The search field is unreadable.") }
+      if !previous.isEmpty {
+        guard media, let prior = lastMediaSearch, prior.pid == pid, prior.expires > .now,
+          CFEqual(frame.window, prior.window), CFEqual(element, prior.field),
+          previous == prior.value
+        else {
+          lastMediaSearch = nil
+          throw MissingVoiceControl(pid, "The search field already contains other text.")
+        }
+      }
+      lastMediaSearch = nil
+      try write(pid, frame, index, query, goal: goal, replacing: previous)
+      if media {
+        lastMediaSearch = MediaSearch(
+          pid: pid, window: frame.window, field: element,
+          value: query, expires: .now + .seconds(600))
+      }
     }
     if frame.nodes[index].confirm {
-      guard let (fresh, i) = try await find(pid, .searchField), fresh.nodes[i].confirm,
+      guard let (fresh, i) = try await find(pid, goal), fresh.nodes[i].confirm,
         CFEqual(frame.window, fresh.window), CFEqual(element, fresh.elements[i]),
         VoiceAX.attribute(element, "AXValue") as? String == query
       else { throw VoiceDesktopFailure("The search changed. Check the results in the app.") }
@@ -501,25 +583,74 @@ actor VoiceDesktopExecutor {
     defer { busy = false }
     pending = nil
     try validate(query)
-    let play = VoiceControlGoal.media(query, playing: false)
-    let pause = VoiceControlGoal.media(query, playing: true)
-    let initial = try await readyFrame(pid)
-    if try initial.match(pause) != nil { return "The requested item already shows Pause." }
-    var match = try initial.match(play)
+    let media = VoiceMediaRequest(query)
+    try validate(media.title)
+    if let artist = media.artist { try validate(artist) }
+    let play = VoiceControlGoal.media(media.query, playing: false)
+    let pause = VoiceControlGoal.media(media.query, playing: true)
+    // A difficult or lazy accessibility tree should yield to visual planning
+    // before Play. An uncertain press must never be retried by either path.
+    let initial = try await lookupFrame(pid, inspectOnMiss: true)
+    if try initial.match(pause, inspectOnMiss: pid) != nil {
+      return "The requested item already shows Pause."
+    }
+    var match = try initial.match(play, inspectOnMiss: pid)
     if match == nil {
-      try await enterSearch(pid, query, initial: initial)
-      match = try await find(pid, play, wait: 2_500)
+      try await enterSearch(pid, media.title, initial: initial, media: true)
+      let deadline = ContinuousClock.now + .milliseconds(650)
+      repeat {
+        let updated = try await lookupFrame(pid, inspectOnMiss: true)
+        guard CFEqual(initial.window, updated.window) else {
+          throw VoiceDesktopFailure("The playback window changed. I stopped.")
+        }
+        if try updated.match(pause, inspectOnMiss: pid) != nil {
+          return "The requested item already shows Pause."
+        }
+        match = try updated.match(play, inspectOnMiss: pid)
+        if match != nil || ContinuousClock.now >= deadline { break }
+        try await Task.sleep(for: .milliseconds(50))
+      } while true
     }
     guard let (frame, i) = match else {
-      throw MissingVoiceControl(
-        pid,
-        "I couldn't match a Play control to that exact title. Check the results.")
+      throw MissingVoiceControl(pid, "I couldn't match a Play control to the requested item.")
     }
-    try press(pid, frame, i)
-    if try await find(pid, pause, wait: 1_000) != nil {
-      return "The requested item now shows Pause."
+    // Search results can reorder or rebind controls while loading. Resolve
+    // the exact title and artist again and require the same native element.
+    let fresh = try await lookupFrame(pid, inspectOnMiss: true)
+    guard CFEqual(frame.window, fresh.window) else {
+      throw VoiceDesktopFailure("The playback window changed. I stopped.")
+    }
+    if try fresh.match(pause, inspectOnMiss: pid) != nil {
+      return "The requested item already shows Pause."
+    }
+    guard let (_, index) = try fresh.match(play, inspectOnMiss: pid),
+      CFEqual(frame.elements[i], fresh.elements[index])
+    else { throw MissingVoiceControl(pid, "The media results changed before playback.") }
+    try press(pid, fresh, index)
+    do {
+      if let (updated, _) = try await find(pid, pause, wait: 1_000),
+        CFEqual(fresh.window, updated.window)
+      {
+        return "The requested item now shows Pause."
+      }
+    } catch {
+      try Task.checkCancellation()
+      // Never propagate a lookup miss after the effect.
     }
     return "I pressed Play once. Playback is unverified."
+  }
+
+  private func lookupFrame(_ pid: pid_t, inspectOnMiss: Bool) async throws -> VoiceAXFrame {
+    do {
+      return try await readyFrame(pid)
+    } catch let failure as VoiceDesktopFailure {
+      guard inspectOnMiss else { throw failure }
+      try Task.checkCancellation()
+      // Preserve permission and foreground failures. A still-focused complex
+      // window can be inspected by the bounded screenshot planner instead.
+      _ = try VoiceAX.window(pid)
+      throw MissingVoiceControl(pid, failure.localizedDescription)
+    }
   }
 
   func draft(pid: pid_t, recipient: String, body: String) async throws -> VoiceSendReview {

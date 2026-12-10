@@ -99,14 +99,23 @@ enum VoiceActionIntent: Equatable, Sendable {
   }
 
   private static func followUp(_ text: String) -> Self? {
-    let play = #"^play\s+(?:(?:the\s+)?(?:song|track)\s+(?:(?:called|named)\s+)?)?"#
+    let play = #"^play\s+"#
     let search = #"^(?:(?:search|look)\s+for|search|look up|find)\s+"#
     let select = #"^(?:select|show(?: the)? tab|show(?= .+ tab[.!?]?$)|go to)\s+"#
     let type = #"^(?:type|dictate|write)\s+"#
     if text.matches(play) || text.matches(search) {
       let playing = text.matches(play)
       let value = text.removing(playing ? play : search).removing(#"[.!?]+$"#)
-      guard let query = payload(value), query.count <= 256,
+      // A trailing destination can name a different app. Let interpretation
+      // resolve it before choosing a window instead of searching the foreground.
+      if playing, value.matches(#"\s+(?:on|using|via|in)\s+\S"#),
+        !(value.hasPrefix("“") && value.hasSuffix("”")),
+        !(value.hasPrefix("\"") && value.hasSuffix("\""))
+      { return nil }
+      // Parse the media framing before validating the payload so separately
+      // quoted titles and performers are ordinary words, never extra actions.
+      let candidate = playing ? VoiceMediaRequest(value).query : value
+      guard let query = payload(candidate), query.count <= 256,
         !query.matches(#"^(?:it|that|something|for|(?:a |the )?(?:song|track)|music)$"#)
       else { return nil }
       return playing ? .play(query) : .search(query)
@@ -179,6 +188,45 @@ enum VoiceActionIntent: Equatable, Sendable {
       value.rangeOfCharacter(from: .alphanumerics.union(.symbols)) != nil
     else { return nil }
     return value
+  }
+}
+
+/// Separate the text to type from the evidence required to choose a result.
+/// Keep artist words out of the search field, but require them on the result.
+/// This also handles requests originating from the model rather than dictation.
+struct VoiceMediaRequest: Equatable, Sendable {
+  let title: String
+  let artist: String?
+
+  var query: String { artist.map { title + " by " + $0 } ?? title }
+
+  init(_ raw: String) {
+    let text = raw.trimmed
+      .removing(#"^(?:the\s+)?(?:song|track)\s+(?:(?:called|named)\s+)?"#)
+      .removing(#"[, ]+please$"#)
+    let divider =
+      text.range(of: #"\s+by\s+"#, options: [.regularExpression, .caseInsensitive, .backwards])
+      ?? text.range(of: #"\s+from\s+"#, options: [.regularExpression, .caseInsensitive, .backwards])
+    guard let divider else {
+      title = Self.unquote(text)
+      artist = nil
+      return
+    }
+    var name = String(text[..<divider.lowerBound]).trimmed
+    // Only discard a leading article when it introduces an explicit filler.
+    // The article in a title such as “The Scientist” must survive.
+    if name.matches(#"^the\s+.+\s+(?:song|track)$"#) {
+      name = name.removing(#"^the\s+"#).removing(#"\s+(?:song|track)$"#)
+    }
+    title = Self.unquote(name)
+    artist = Self.unquote(String(text[divider.upperBound...]).removing(#"^the\s+(?:artist|band)\s+"#))
+  }
+
+  private static func unquote(_ value: String) -> String {
+    guard value.count >= 2,
+      (value.first == "“" && value.last == "”") || (value.first == "\"" && value.last == "\"")
+    else { return value }
+    return String(value.dropFirst().dropLast()).trimmed
   }
 }
 
